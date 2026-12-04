@@ -1,0 +1,16 @@
+[package]
+name = "snipv-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust + GTK4 Windows-style Snipping Tool UI (overlay + editor) for GNOME Wayland"
+
+[[bin]]
+name = "snipv"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+serde_json = "1"
+snipv-core = { path = "../snipv-core" }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_20"] }

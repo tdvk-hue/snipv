@@ -1,0 +1,11 @@
+{
+  "uuid": "snipv@thomasdavik",
+  "name": "SnipV",
+  "description": "Minimal GNOME Shell bridge for SnipV: Windows-style Win+Shift+S capture & frosted-glass editor.",
+  "shell-version": [
+    "50",
+    "51"
+  ],
+  "settings-schema": "org.gnome.shell.extensions.snipv",
+  "version-name": "0.1.0"
+}

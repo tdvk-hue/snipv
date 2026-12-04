@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.snipv" path="/org/gnome/shell/extensions/snipv/">
+    <key name="snipv-capture-shortcut" type="as">
+      <default>['&lt;Shift&gt;&lt;Super&gt;s']</default>
+      <summary>Shortcut to start SnipV screen capture</summary>
+    </key>
+    <key name="snipv-video-shortcut" type="as">
+      <default>['&lt;Shift&gt;&lt;Super&gt;r']</default>
+      <summary>Shortcut reserved for SnipV screen recording (Phase 3)</summary>
+    </key>
+    <key name="keep-resident" type="b">
+      <default>true</default>
+      <summary>Prewarm snipv hidden at login so Super+Shift+S opens instantly</summary>
+    </key>
+    <key name="glass-blur" type="b">
+      <default>true</default>
+      <summary>Enable compositor Dual Kawase frosted glass behind SnipV</summary>
+    </key>
+    <key name="glass-blur-radius" type="i">
+      <default>32</default>
+      <summary>Blur radius in pixels</summary>
+    </key>
+    <key name="glass-edges" type="b">
+      <default>true</default>
+      <summary>Enable subtle edge refraction on glass</summary>
+    </key>
+    <key name="glass-edge-strength" type="d">
+      <default>0.6</default>
+      <summary>Rim refraction strength</summary>
+    </key>
+    <key name="glass-vibrancy" type="d">
+      <default>1.18</default>
+      <summary>Color vibrancy behind frosted glass</summary>
+    </key>
+  </schema>
+</schemalist>

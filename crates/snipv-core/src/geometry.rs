@@ -1,0 +1,262 @@
+use serde::{Deserialize, Serialize};
+
+use crate::pixel_ops::RectI;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureMode {
+    Rectangle,
+    Window,
+    Fullscreen,
+    Freeform,
+}
+
+impl CaptureMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptureMode::Rectangle => "Rectangle",
+            CaptureMode::Window => "Window",
+            CaptureMode::Fullscreen => "Fullscreen",
+            CaptureMode::Freeform => "Freeform",
+        }
+    }
+}
+
+/// Top-level window geometry exported by the GNOME Shell bridge in stage pixel coordinates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub title: String,
+    pub app_id: String,
+}
+
+impl WindowRect {
+    pub fn to_rect_i(&self) -> RectI {
+        RectI::new(self.x, self.y, self.w, self.h)
+    }
+
+    pub fn contains(&self, px: f64, py: f64) -> bool {
+        px >= self.x as f64
+            && px < (self.x + self.w) as f64
+            && py >= self.y as f64
+            && py < (self.y + self.h) as f64
+    }
+}
+
+/// Returns the topmost (first) window containing `(x, y)`.
+pub fn hit_test_window(windows: &[WindowRect], x: f64, y: f64) -> Option<usize> {
+    windows.iter().position(|w| w.w > 0 && w.h > 0 && w.contains(x, y))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropHandle {
+    Nw,
+    N,
+    Ne,
+    E,
+    Se,
+    S,
+    Sw,
+    W,
+    Move,
+    None,
+}
+
+pub fn hit_test_crop_handle(
+    crop: RectI,
+    img_pt: (f64, f64),
+    handle_radius: f64,
+) -> CropHandle {
+    let x0 = crop.x as f64;
+    let y0 = crop.y as f64;
+    let x1 = crop.right() as f64;
+    let y1 = crop.bottom() as f64;
+    let xm = (x0 + x1) * 0.5;
+    let ym = (y0 + y1) * 0.5;
+
+    let near = |ax: f64, ay: f64| -> bool {
+        (img_pt.0 - ax).abs() <= handle_radius && (img_pt.1 - ay).abs() <= handle_radius
+    };
+
+    if near(x0, y0) {
+        CropHandle::Nw
+    } else if near(x1, y0) {
+        CropHandle::Ne
+    } else if near(x1, y1) {
+        CropHandle::Se
+    } else if near(x0, y1) {
+        CropHandle::Sw
+    } else if near(xm, y0) {
+        CropHandle::N
+    } else if near(x1, ym) {
+        CropHandle::E
+    } else if near(xm, y1) {
+        CropHandle::S
+    } else if near(x0, ym) {
+        CropHandle::W
+    } else if img_pt.0 >= x0 && img_pt.0 <= x1 && img_pt.1 >= y0 && img_pt.1 <= y1 {
+        CropHandle::Move
+    } else {
+        CropHandle::None
+    }
+}
+
+pub const MIN_CROP_SIZE: i32 = 16;
+
+/// Applies a drag delta `(dx, dy)` to `start_crop` for `handle`, clamping strictly inside
+/// `[0..img_w, 0..img_h]` with at least `MIN_CROP_SIZE × MIN_CROP_SIZE`.
+pub fn apply_crop_drag(
+    start_crop: RectI,
+    handle: CropHandle,
+    dx: i32,
+    dy: i32,
+    img_w: u32,
+    img_h: u32,
+) -> RectI {
+    let max_w = (img_w as i32).max(MIN_CROP_SIZE);
+    let max_h = (img_h as i32).max(MIN_CROP_SIZE);
+    let min_w = MIN_CROP_SIZE.min(img_w as i32);
+    let min_h = MIN_CROP_SIZE.min(img_h as i32);
+
+    if handle == CropHandle::Move {
+        let nx = start_crop.x.saturating_add(dx).clamp(0, (max_w - start_crop.w).max(0));
+        let ny = start_crop.y.saturating_add(dy).clamp(0, (max_h - start_crop.h).max(0));
+        return RectI::new(nx, ny, start_crop.w, start_crop.h);
+    }
+
+    let mut left = start_crop.x;
+    let mut top = start_crop.y;
+    let mut right = start_crop.right();
+    let mut bottom = start_crop.bottom();
+
+    match handle {
+        CropHandle::Nw => {
+            left = (left + dx).clamp(0, right - min_w);
+            top = (top + dy).clamp(0, bottom - min_h);
+        }
+        CropHandle::N => {
+            top = (top + dy).clamp(0, bottom - min_h);
+        }
+        CropHandle::Ne => {
+            right = (right + dx).clamp(left + min_w, img_w as i32);
+            top = (top + dy).clamp(0, bottom - min_h);
+        }
+        CropHandle::E => {
+            right = (right + dx).clamp(left + min_w, img_w as i32);
+        }
+        CropHandle::Se => {
+            right = (right + dx).clamp(left + min_w, img_w as i32);
+            bottom = (bottom + dy).clamp(top + min_h, img_h as i32);
+        }
+        CropHandle::S => {
+            bottom = (bottom + dy).clamp(top + min_h, img_h as i32);
+        }
+        CropHandle::Sw => {
+            left = (left + dx).clamp(0, right - min_w);
+            bottom = (bottom + dy).clamp(top + min_h, img_h as i32);
+        }
+        CropHandle::W => {
+            left = (left + dx).clamp(0, right - min_w);
+        }
+        CropHandle::Move | CropHandle::None => {}
+    }
+
+    RectI::new(left, top, right - left, bottom - top)
+}
+
+/// Snaps a line or arrow endpoint to 15-degree increments when `Shift` is held.
+pub fn constrain_shift_line(start: (f64, f64), end: (f64, f64)) -> (f64, f64) {
+    let dx = end.0 - start.0;
+    let dy = end.1 - start.1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-6 {
+        return end;
+    }
+    let angle = dy.atan2(dx);
+    let step = std::f64::consts::PI / 12.0; // 15°
+    let snapped = (angle / step).round() * step;
+    (start.0 + len * snapped.cos(), start.1 + len * snapped.sin())
+}
+
+/// Snaps a rectangle or ellipse drag endpoint to a square/circle when `Shift` is held.
+pub fn constrain_shift_rect(start: (f64, f64), end: (f64, f64)) -> (f64, f64) {
+    let dx = end.0 - start.0;
+    let dy = end.1 - start.1;
+    let side = dx.abs().max(dy.abs());
+    let sx = if dx >= 0.0 { 1.0 } else { -1.0 };
+    let sy = if dy >= 0.0 { 1.0 } else { -1.0 };
+    (start.0 + side * sx, start.1 + side * sy)
+}
+
+/// Maps between image coordinates `(0..img_w, 0..img_h)` and widget coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportTransform {
+    pub img_w: f64,
+    pub img_h: f64,
+    pub widget_w: f64,
+    pub widget_h: f64,
+    pub scale: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
+}
+
+impl ViewportTransform {
+    /// Computes a centered transform fitting the image cleanly inside the widget at `zoom = 1.0`,
+    /// or scaled by `zoom` with `pan` offset in widget pixels.
+    pub fn compute(
+        img_w: u32,
+        img_h: u32,
+        widget_w: f64,
+        widget_h: f64,
+        padding: f64,
+        zoom: f64,
+        pan: (f64, f64),
+    ) -> Self {
+        let iw = (img_w as f64).max(1.0);
+        let ih = (img_h as f64).max(1.0);
+        let avail_w = (widget_w - padding * 2.0).max(1.0);
+        let avail_h = (widget_h - padding * 2.0).max(1.0);
+        let fit_scale = (avail_w / iw).min(avail_h / ih).min(1.0);
+        let scale = (fit_scale * zoom.clamp(0.1, 8.0)).max(0.05);
+        let draw_w = iw * scale;
+        let draw_h = ih * scale;
+        let offset_x = (widget_w - draw_w) * 0.5 + pan.0;
+        let offset_y = (widget_h - draw_h) * 0.5 + pan.1;
+        Self {
+            img_w: iw,
+            img_h: ih,
+            widget_w,
+            widget_h,
+            scale,
+            offset_x,
+            offset_y,
+        }
+    }
+
+    #[inline]
+    pub fn image_to_widget(&self, pt: (f64, f64)) -> (f64, f64) {
+        (
+            self.offset_x + pt.0 * self.scale,
+            self.offset_y + pt.1 * self.scale,
+        )
+    }
+
+    #[inline]
+    pub fn widget_to_image(&self, pt: (f64, f64)) -> (f64, f64) {
+        (
+            (pt.0 - self.offset_x) / self.scale,
+            (pt.1 - self.offset_y) / self.scale,
+        )
+    }
+
+    pub fn image_rect_on_widget(&self) -> (f64, f64, f64, f64) {
+        (
+            self.offset_x,
+            self.offset_y,
+            self.img_w * self.scale,
+            self.img_h * self.scale,
+        )
+    }
+}

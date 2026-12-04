@@ -1,0 +1,5 @@
+/target
+**/gschemas.compiled
+HANDOVER.md
+_work/
+*.png

@@ -1,0 +1,552 @@
+use gtk::prelude::*;
+use gtk::{cairo, gdk, gdk_pixbuf, glib};
+use snipv_core::{
+    Annotation, Color, RgbaBuffer, SnipDocument, box_blur_region, pixelate_region,
+};
+use std::path::Path;
+
+/// Loads any PNG/JPEG file into a tightly packed RGBA8 buffer via GdkPixbuf.
+pub fn load_rgba_from_file(path: &Path) -> Result<RgbaBuffer, String> {
+    let pb = gdk_pixbuf::Pixbuf::from_file(path)
+        .map_err(|e| format!("Failed to load image {}: {e}", path.display()))?;
+    let w = pb.width() as u32;
+    let h = pb.height() as u32;
+    let ch = pb.n_channels() as usize;
+    let stride = pb.rowstride() as usize;
+    let bytes = pb.read_pixel_bytes();
+    let src = bytes.as_ref();
+    let mut out = RgbaBuffer::new_empty(w, h);
+    for y in 0..(h as usize) {
+        let row_off = y * stride;
+        for x in 0..(w as usize) {
+            let s = row_off + x * ch;
+            let rgba = if ch >= 4 {
+                [src[s], src[s + 1], src[s + 2], src[s + 3]]
+            } else {
+                [src[s], src[s + 1], src[s + 2], 255]
+            };
+            out.set_pixel(x as u32, y as u32, rgba);
+        }
+    }
+    Ok(out)
+}
+
+/// Converts straight RGBA8 pixels into a premultiplied Cairo ARgb32 ImageSurface
+/// (little-endian BGRA premultiplied).
+pub fn rgba_to_cairo_surface(buf: &RgbaBuffer) -> Result<cairo::ImageSurface, String> {
+    let w = buf.width as i32;
+    let h = buf.height as i32;
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)
+        .map_err(|e| format!("cairo surface create: {e}"))?;
+    {
+        let stride = surface.stride() as usize;
+        let mut data = surface
+            .data()
+            .map_err(|e| format!("cairo surface lock: {e}"))?;
+        for y in 0..(buf.height as usize) {
+            let src_row = y * (buf.width as usize) * 4;
+            let dst_row = y * stride;
+            for x in 0..(buf.width as usize) {
+                let s = src_row + x * 4;
+                let d = dst_row + x * 4;
+                let r = buf.data[s] as u16;
+                let g = buf.data[s + 1] as u16;
+                let b = buf.data[s + 2] as u16;
+                let a = buf.data[s + 3] as u16;
+                let pr = ((r * a + 127) / 255) as u8;
+                let pg = ((g * a + 127) / 255) as u8;
+                let pb = ((b * a + 127) / 255) as u8;
+                data[d] = pb;
+                data[d + 1] = pg;
+                data[d + 2] = pr;
+                data[d + 3] = a as u8;
+            }
+        }
+    }
+    surface.mark_dirty();
+    Ok(surface)
+}
+
+pub fn rgba_to_gdk_texture(buf: &RgbaBuffer) -> gdk::Texture {
+    let stride = (buf.width as usize) * 4;
+    let bytes = glib::Bytes::from(&buf.data);
+    gdk::MemoryTexture::new(
+        buf.width as i32,
+        buf.height as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &bytes,
+        stride,
+    )
+    .into()
+}
+
+/// Builds a working base buffer with all active Blur/Pixelate annotations baked in.
+pub fn bake_redactions(
+    base: &RgbaBuffer,
+    annotations: &[Annotation],
+    preview: Option<&Annotation>,
+) -> RgbaBuffer {
+    let mut out = base.clone();
+    for ann in annotations.iter().chain(preview.into_iter()) {
+        match ann {
+            Annotation::Blur { rect, radius } => {
+                box_blur_region(&mut out, rect.to_rect_i(), *radius);
+            }
+            Annotation::Pixelate { rect, block_size } => {
+                pixelate_region(&mut out, rect.to_rect_i(), *block_size);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Renders the full document (base + blur/pixelate + vector ink/shapes/text/steps)
+/// to an offscreen Cairo surface for both clipboard copy and PNG/JPEG export.
+pub fn render_document_surface(
+    doc: &SnipDocument,
+    preview: Option<&Annotation>,
+) -> Result<cairo::ImageSurface, String> {
+    let baked = bake_redactions(&doc.base, &doc.annotations, preview);
+    let base_surf = rgba_to_cairo_surface(&baked)?;
+    let out = cairo::ImageSurface::create(
+        cairo::Format::ARgb32,
+        doc.width() as i32,
+        doc.height() as i32,
+    )
+    .map_err(|e| format!("create output surface: {e}"))?;
+    let cr = cairo::Context::new(&out).map_err(|e| format!("cairo context: {e}"))?;
+    cr.set_source_surface(&base_surf, 0.0, 0.0)
+        .map_err(|e| format!("set_source_surface: {e}"))?;
+    cr.paint().map_err(|e| format!("paint base: {e}"))?;
+
+    for ann in &doc.annotations {
+        paint_annotation(&cr, ann, false, Some(&baked))?;
+    }
+    if let Some(p) = preview {
+        paint_annotation(&cr, p, false, Some(&baked))?;
+    }
+    drop(cr);
+    out.flush();
+    Ok(out)
+}
+
+/// Renders `doc` to straight RGBA8 bytes (matching `RgbaBuffer`) and encodes to PNG bytes.
+pub fn export_document_png_bytes(doc: &SnipDocument) -> Result<Vec<u8>, String> {
+    let mut surf = render_document_surface(doc, None)?;
+    let rgba = cairo_surface_to_rgba(&mut surf)?;
+    let tex = rgba_to_gdk_texture(&rgba);
+    Ok(tex.save_to_png_bytes().to_vec())
+}
+
+pub fn save_document_to_file(doc: &SnipDocument, path: &Path) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string());
+
+    let mut surf = render_document_surface(doc, None)?;
+    let rgba = cairo_surface_to_rgba(&mut surf)?;
+    if ext == "jpg" || ext == "jpeg" {
+        let bytes = glib::Bytes::from(&rgba.data);
+        let pb = gdk_pixbuf::Pixbuf::from_bytes(
+            &bytes,
+            gdk_pixbuf::Colorspace::Rgb,
+            true,
+            8,
+            rgba.width as i32,
+            rgba.height as i32,
+            (rgba.width * 4) as i32,
+        );
+        pb.savev(path, "jpeg", &[("quality", "95")])
+            .map_err(|e| format!("save jpeg: {e}"))?;
+    } else {
+        let tex = rgba_to_gdk_texture(&rgba);
+        tex.save_to_png(path)
+            .map_err(|e| format!("save png: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Paints all non-raster annotations onto `cr` in image pixel coordinates.
+pub fn paint_annotation(
+    cr: &cairo::Context,
+    ann: &Annotation,
+    selected: bool,
+    base: Option<&RgbaBuffer>,
+) -> Result<(), String> {
+    let _ = cr.save();
+    match ann {
+        Annotation::Pen { points, color, width } => {
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.set_line_width(*width);
+            set_color(cr, *color);
+            trace_smooth_stroke(cr, points);
+            let _ = cr.stroke();
+        }
+        Annotation::Highlighter { points, color, width } => {
+            let light_bg = base.is_none_or(|b| average_stroke_luminance(b, points) > 0.45);
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.set_line_width(*width);
+            if light_bg {
+                cr.set_operator(cairo::Operator::Multiply);
+                let rgb = Color::rgb(
+                    1.0 - (1.0 - color.r) * color.a,
+                    1.0 - (1.0 - color.g) * color.a,
+                    1.0 - (1.0 - color.b) * color.a,
+                );
+                set_color(cr, rgb);
+            } else {
+                cr.set_operator(cairo::Operator::Over);
+                set_color(
+                    cr,
+                    Color::rgba(color.r, color.g, color.b, color.a.clamp(0.30, 0.38)),
+                );
+            }
+            trace_smooth_stroke(cr, points);
+            let _ = cr.stroke();
+        }
+        Annotation::Line { start, end, color, width } => {
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_line_width(*width);
+            set_color(cr, *color);
+            cr.move_to(start.0, start.1);
+            cr.line_to(end.0, end.1);
+            let _ = cr.stroke();
+        }
+        Annotation::Arrow { start, end, color, width } => {
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.set_line_width(*width);
+            set_color(cr, *color);
+            let dx = end.0 - start.0;
+            let dy = end.1 - start.1;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 1.0 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let head_len = (width * 3.8).clamp(14.0, len * 0.55);
+                let head_half_w = head_len * 0.52;
+                let shaft_end = (end.0 - ux * (head_len * 0.65), end.1 - uy * (head_len * 0.65));
+                cr.move_to(start.0, start.1);
+                cr.line_to(shaft_end.0, shaft_end.1);
+                let _ = cr.stroke();
+
+                let px = -uy;
+                let py = ux;
+                let base_x = end.0 - ux * head_len;
+                let base_y = end.1 - uy * head_len;
+                cr.move_to(end.0, end.1);
+                cr.line_to(base_x + px * head_half_w, base_y + py * head_half_w);
+                cr.line_to(base_x - px * head_half_w, base_y - py * head_half_w);
+                cr.close_path();
+                let _ = cr.fill();
+            }
+        }
+        Annotation::Rectangle {
+            rect,
+            color,
+            width,
+            fill,
+            radius,
+        } => {
+            trace_rounded_rect(cr, rect.x, rect.y, rect.w, rect.h, *radius);
+            if let Some(fc) = fill {
+                set_color(cr, *fc);
+                let _ = cr.fill_preserve();
+            }
+            cr.set_line_width(*width);
+            set_color(cr, *color);
+            let _ = cr.stroke();
+        }
+        Annotation::Ellipse {
+            rect,
+            color,
+            width,
+            fill,
+        } => {
+            if rect.w >= 1.0 && rect.h >= 1.0 {
+                let _ = cr.save();
+                cr.translate(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+                cr.scale(rect.w * 0.5, rect.h * 0.5);
+                cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+                let _ = cr.restore();
+                if let Some(fc) = fill {
+                    set_color(cr, *fc);
+                    let _ = cr.fill_preserve();
+                }
+                cr.set_line_width(*width);
+                set_color(cr, *color);
+                let _ = cr.stroke();
+            }
+        }
+        Annotation::Text {
+            pos,
+            text,
+            color,
+            font_size,
+            pill_bg,
+        } => {
+            if !text.is_empty() {
+                cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+                cr.set_font_size(*font_size);
+                let lines: Vec<&str> = text.lines().collect();
+                let line_h = font_size * 1.32;
+                let mut max_w = 0.0f64;
+                for l in &lines {
+                    if let Ok(ext) = cr.text_extents(l) {
+                        max_w = max_w.max(ext.x_advance());
+                    }
+                }
+                let total_h = (lines.len().max(1) as f64) * line_h;
+                if *pill_bg {
+                    let pad_x = 10.0;
+                    let pad_y = 5.0;
+                    let lum = 0.299 * color.r + 0.587 * color.g + 0.114 * color.b;
+                    let bg = if lum > 0.55 {
+                        Color::rgba(0.05, 0.07, 0.11, 0.78)
+                    } else {
+                        Color::rgba(1.0, 1.0, 1.0, 0.88)
+                    };
+                    trace_rounded_rect(
+                        cr,
+                        pos.0 - pad_x,
+                        pos.1 - pad_y,
+                        max_w + pad_x * 2.0,
+                        total_h + pad_y * 2.0,
+                        8.0,
+                    );
+                    set_color(cr, bg);
+                    let _ = cr.fill();
+                }
+                set_color(cr, *color);
+                for (i, line) in lines.iter().enumerate() {
+                    cr.move_to(pos.0, pos.1 + font_size + (i as f64) * line_h);
+                    let _ = cr.show_text(line);
+                }
+            }
+        }
+        Annotation::StepNumber {
+            center,
+            number,
+            color,
+            radius,
+        } => {
+            // Subtle drop shadow
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.32);
+            cr.arc(center.0, center.1 + 1.5, *radius + 1.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+
+            set_color(cr, *color);
+            cr.arc(center.0, center.1, *radius, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill_preserve();
+
+            cr.set_line_width(2.0);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.92);
+            let _ = cr.stroke();
+
+            cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+            cr.set_font_size(radius * 1.15);
+            let label = number.to_string();
+            if let Ok(ext) = cr.text_extents(&label) {
+                cr.move_to(
+                    center.0 - ext.width() * 0.5 - ext.x_bearing(),
+                    center.1 - ext.height() * 0.5 - ext.y_bearing(),
+                );
+                cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                let _ = cr.show_text(&label);
+            }
+        }
+        Annotation::Blur { .. } | Annotation::Pixelate { .. } => {
+            // Pixels already baked into base; draw subtle outline only if selected.
+        }
+    }
+    let _ = cr.restore();
+
+    if selected {
+        let bb = ann.bounding_box();
+        let _ = cr.save();
+        cr.set_source_rgba(0.23, 0.51, 0.96, 0.95);
+        cr.set_line_width(1.5);
+        cr.set_dash(&[5.0, 4.0], 0.0);
+        cr.rectangle(bb.x - 4.0, bb.y - 4.0, bb.w + 8.0, bb.h + 8.0);
+        let _ = cr.stroke();
+        let _ = cr.restore();
+    }
+    Ok(())
+}
+
+fn set_color(cr: &cairo::Context, c: Color) {
+    cr.set_source_rgba(c.r, c.g, c.b, c.a);
+}
+
+fn average_stroke_luminance(buf: &RgbaBuffer, pts: &[(f64, f64)]) -> f64 {
+    if pts.is_empty() || buf.is_empty() {
+        return 1.0;
+    }
+    let step = (pts.len() / 16).max(1);
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for &(px, py) in pts.iter().step_by(step) {
+        let x = (px.round() as i32).clamp(0, buf.width as i32 - 1) as u32;
+        let y = (py.round() as i32).clamp(0, buf.height as i32 - 1) as u32;
+        let [r, g, b, _] = buf.pixel(x, y);
+        sum += (0.299 * (r as f64) + 0.587 * (g as f64) + 0.114 * (b as f64)) / 255.0;
+        count += 1;
+    }
+    if count == 0 { 1.0 } else { sum / count as f64 }
+}
+
+fn trace_smooth_stroke(cr: &cairo::Context, pts: &[(f64, f64)]) {
+    if pts.is_empty() {
+        return;
+    }
+    if pts.len() == 1 {
+        cr.move_to(pts[0].0, pts[0].1);
+        cr.line_to(pts[0].0 + 0.1, pts[0].1 + 0.1);
+        return;
+    }
+    cr.move_to(pts[0].0, pts[0].1);
+    for i in 1..pts.len() - 1 {
+        let mid_x = (pts[i].0 + pts[i + 1].0) * 0.5;
+        let mid_y = (pts[i].1 + pts[i + 1].1) * 0.5;
+        cr.curve_to(pts[i].0, pts[i].1, pts[i].0, pts[i].1, mid_x, mid_y);
+    }
+    let last = pts[pts.len() - 1];
+    cr.line_to(last.0, last.1);
+}
+
+pub fn trace_rounded_rect(
+    cr: &cairo::Context,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+) {
+    let r = radius.clamp(0.0, w.min(h) * 0.5);
+    if r <= 0.1 {
+        cr.rectangle(x, y, w, h);
+        return;
+    }
+    let deg = std::f64::consts::PI / 180.0;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -90.0 * deg, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, 90.0 * deg);
+    cr.arc(x + r, y + h - r, r, 90.0 * deg, 180.0 * deg);
+    cr.arc(x + r, y + r, r, 180.0 * deg, 270.0 * deg);
+    cr.close_path();
+}
+
+/// Generates a crisp synthetic desktop screenshot for headless visual verification (`--render-preview`)
+/// and unit/render testing.
+pub fn generate_sample_desktop_rgba(w: u32, h: u32, is_dark: bool) -> RgbaBuffer {
+    let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32)
+        .expect("sample surface");
+    let cr = cairo::Context::new(&surf).expect("sample context");
+
+    // Wallpaper gradient
+    let pat = cairo::LinearGradient::new(0.0, 0.0, w as f64, h as f64);
+    if is_dark {
+        pat.add_color_stop_rgb(0.0, 0.06, 0.09, 0.16);
+        pat.add_color_stop_rgb(0.55, 0.11, 0.15, 0.28);
+        pat.add_color_stop_rgb(1.0, 0.04, 0.06, 0.11);
+    } else {
+        pat.add_color_stop_rgb(0.0, 0.85, 0.91, 0.99);
+        pat.add_color_stop_rgb(1.0, 0.92, 0.95, 0.99);
+    }
+    let _ = cr.set_source(&pat);
+    let _ = cr.paint();
+
+    // Sample app window card inside the screenshot
+    let wx = (w as f64) * 0.10;
+    let wy = (h as f64) * 0.12;
+    let ww = (w as f64) * 0.80;
+    let wh = (h as f64) * 0.76;
+    trace_rounded_rect(&cr, wx, wy, ww, wh, 14.0);
+    if is_dark {
+        cr.set_source_rgba(0.11, 0.13, 0.18, 0.96);
+    } else {
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.97);
+    }
+    let _ = cr.fill_preserve();
+    cr.set_line_width(1.5);
+    cr.set_source_rgba(0.5, 0.55, 0.65, 0.35);
+    let _ = cr.stroke();
+
+    // Titlebar dots + text
+    for (i, (r, g, b)) in [(0.94, 0.33, 0.31), (0.96, 0.75, 0.26), (0.24, 0.78, 0.42)]
+        .into_iter()
+        .enumerate()
+    {
+        cr.set_source_rgb(r, g, b);
+        cr.arc(wx + 24.0 + (i as f64) * 18.0, wy + 22.0, 5.5, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+    }
+
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(22.0);
+    if is_dark {
+        cr.set_source_rgb(0.95, 0.96, 0.98);
+    } else {
+        cr.set_source_rgb(0.08, 0.11, 0.18);
+    }
+    cr.move_to(wx + 32.0, wy + 78.0);
+    let _ = cr.show_text("Quarterly Release Notes — Stue-PC");
+
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    cr.set_font_size(15.0);
+    if is_dark {
+        cr.set_source_rgb(0.80, 0.84, 0.90);
+    } else {
+        cr.set_source_rgb(0.22, 0.27, 0.36);
+    }
+    let sample_lines = [
+        "• Highlighted text stays crisp and easy to read.",
+        "• Secret code: SNIPV-4821-9034 (blurred below)",
+        "• Crop updates the active photo while keeping ink intact.",
+    ];
+    for (idx, line) in sample_lines.iter().enumerate() {
+        cr.move_to(wx + 32.0, wy + 122.0 + (idx as f64) * 26.0);
+        let _ = cr.show_text(line);
+    }
+
+    drop(cr);
+    surf.flush();
+    cairo_surface_to_rgba(&mut surf).expect("sample surface rgba")
+}
+
+pub fn cairo_surface_to_rgba(surf: &mut cairo::ImageSurface) -> Result<RgbaBuffer, String> {
+    let w = surf.width() as u32;
+    let h = surf.height() as u32;
+    let stride = surf.stride() as usize;
+    let data = surf.data().map_err(|e| format!("surface data: {e}"))?;
+    let mut out = RgbaBuffer::new_empty(w, h);
+    for y in 0..(h as usize) {
+        let row = y * stride;
+        for x in 0..(w as usize) {
+            let s = row + x * 4;
+            let b = data[s] as u16;
+            let g = data[s + 1] as u16;
+            let r = data[s + 2] as u16;
+            let a = data[s + 3] as u16;
+            let rgba = if a == 0 {
+                [0, 0, 0, 0]
+            } else if a == 255 {
+                [r as u8, g as u8, b as u8, 255]
+            } else {
+                [
+                    ((r * 255) / a).min(255) as u8,
+                    ((g * 255) / a).min(255) as u8,
+                    ((b * 255) / a).min(255) as u8,
+                    a as u8,
+                ]
+            };
+            out.set_pixel(x as u32, y as u32, rgba);
+        }
+    }
+    Ok(out)
+}
