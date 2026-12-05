@@ -231,6 +231,44 @@ export default class SnipVBridge extends Extension {
     _attachGlass(win) {
         this._glassWin = win;
         this._glass?.setWindow(win);
+        this._watchOnScreen(win);
+    }
+
+    // The editor resizes itself to hug the picture (snip, crop, crop undo). A window grows
+    // from its top-left corner, so near the right or bottom edge it would end up partly
+    // off the screen. If it was fully on screen before it changed size, slide it back in.
+    // A window the user deliberately parked half off-screen is left where it is.
+    _watchOnScreen(win) {
+        const inside = () => {
+            const f = win.get_frame_rect();
+            const a = Main.layoutManager.getWorkAreaForMonitor(win.get_monitor());
+            return f.x >= a.x && f.y >= a.y &&
+                f.x + f.width <= a.x + a.width && f.y + f.height <= a.y + a.height;
+        };
+        let wasInside = inside();
+        win.connectObject(
+            'position-changed', () => {
+                wasInside = inside();
+            },
+            'size-changed', () => {
+                try {
+                    if (win.fullscreen || win.maximized_horizontally || win.maximized_vertically)
+                        return;
+                    if (wasInside && !inside()) {
+                        const f = win.get_frame_rect();
+                        const a = Main.layoutManager.getWorkAreaForMonitor(win.get_monitor());
+                        const x = Math.max(a.x, Math.min(f.x, a.x + a.width - f.width));
+                        const y = Math.max(a.y, Math.min(f.y, a.y + a.height - f.height));
+                        if (x !== f.x || y !== f.y)
+                            win.move_frame(true, x, y);
+                    }
+                    wasInside = inside();
+                } catch (e) {
+                    console.warn(`Snippit: could not keep the window on screen: ${e.message}`);
+                }
+            },
+            this,
+        );
     }
 
     _detachGlass(win) {

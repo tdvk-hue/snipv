@@ -1,26 +1,43 @@
 # Real-input scenario for tools/headless/run.sh (see docs/ARCHITECTURE.md).
-# Prints "alive"/"DEAD" after each step; screenshots land in _work/headless/last/out/.
+# Records an area with sound, stops with the hotkey, trims by dragging both handles, plays,
+# saves two trimmed copies (the second must not overwrite the first). Picture-only keys
+# must do nothing while the video shows. Aims by name, not by screen coordinates.
 import sys, os, subprocess, glob
 sys.path.insert(0, os.environ['BASE'])
 from drv import *
 theme = os.environ.get('THEME', 'dark')
 app = start(theme)
 key('super', 'shift', 'r'); wait(2.0)
+shot(f'{theme}-v01-overlay')
 drag(420, 200, 1300, 700); wait(1.0)
+shot(f'{theme}-v02-bar')
 for i in range(24):
-    move(500 + (i%10)*70, 300 + (i%2)*250, 8)
+    move(500 + (i % 10) * 70, 300 + (i % 2) * 250, 8)
 key('super', 'shift', 'r'); wait(3.5)
-# trim: pull the start handle right and the end handle left
-drag(494, 835, 760, 835, 10); wait(0.4)
-drag(1230, 835, 1100, 835, 8); wait(0.4)
+check('review opened with the real length known', layout()['video'] and
+      any(i['name'].startswith('Saves only the part') for i in layout()['items']))
+
+def track():
+    lay = layout(); t = [i for i in lay['items'] if i['name'] == 'trim-track'][0]
+    _, wx, wy, _, _, _ = win()
+    return (wx + t['x'], wy + t['y'] + t['h'] / 2, t['w'])
+tx, ty, tw = track()
+drag(tx + 12, ty, tx + tw * 0.38, ty, 10); wait(0.4)        # start handle to the right
+drag(tx + tw - 12, ty, tx + tw * 0.82, ty, 8); wait(0.4)   # end handle to the left
 shot(f'{theme}-t01-trimmed')
-# picture-only keys must do nothing here
-key('p'); key('ctrl', 'z'); key('delete'); key('c'); wait(0.3)
-key('space'); wait(1.2); shot(f'{theme}-t02-playing'); 
-click(1382, 873); wait(4.0)
+key('p'); key('ctrl', 'z'); key('delete'); key('c'); wait(0.3)   # must do nothing here
+key('space'); wait(1.2); shot(f'{theme}-t02-playing')
+click_on('Saves only the part'); wait(4.0)
 shot(f'{theme}-t03-saved')
-click(1382, 873); wait(3.0)      # second save must not overwrite the first
+click_on('Saves only the part'); wait(3.0)
 say('alive:', alive(app))
-for v in sorted(glob.glob(os.environ['HS'] + '/vids/Screencasts/*')):
-    d = subprocess.run(['ffprobe','-v','error','-show_entries','format=duration','-of','csv=p=0',v],capture_output=True,text=True).stdout.strip()
-    say(os.path.basename(v), d)
+files = sorted(glob.glob(os.environ['HS'] + '/vids/Screencasts/*'))
+durs = {}
+for v in files:
+    d = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', v],
+                       capture_output=True, text=True).stdout.strip()
+    durs[os.path.basename(v)] = float(d or 0); say(os.path.basename(v), d)
+full = max(durs.values())
+trimmed = [d for n, d in durs.items() if 'trimmed' in n]
+check('two trimmed copies, neither overwritten', len(trimmed) == 2, list(durs))
+check('trimmed copies are shorter than the original', all(0.3 < d < full * 0.7 for d in trimmed), durs)

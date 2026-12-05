@@ -1,0 +1,7 @@
+{
+  "uuid": "snippit-test@local",
+  "name": "Snippit test helper",
+  "description": "Test-only: tells tools/headless where windows are. Never installed for real use.",
+  "shell-version": ["50", "51"],
+  "version": 1
+}

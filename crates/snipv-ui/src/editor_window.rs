@@ -102,6 +102,10 @@ pub struct EditorWindow {
     copy_debounce: Rc<RefCell<Option<glib::SourceId>>>,
     copy_gen: Arc<AtomicU64>,
     ocr_gen: Rc<Cell<u64>>,
+    /// The size we last asked the window to take, and the size it then really got. If the
+    /// window is no longer either of those, the user resized it by hand.
+    auto_size_asked: Cell<Option<(i32, i32)>>,
+    auto_size_got: Rc<Cell<Option<(i32, i32)>>>,
     /// (tools that light this control up, the control)
     tool_marks: Rc<RefCell<Vec<(Vec<ToolKind>, gtk::Widget)>>>,
     shape_icon: IconView,
@@ -156,11 +160,13 @@ impl EditorWindow {
         frame.add_css_class("snipv-frame");
         frame.set_overflow(gtk::Overflow::Hidden);
 
-        // Floating crop confirmation bar
+        // Crop size + Cancel / Crop. These sit in the bottom bar (in place of the hint), not
+        // floating over the picture: floating, they covered the bottom-middle crop handle
+        // and a grab for that handle pressed Cancel instead.
         let crop_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        crop_bar.add_css_class("crop-confirm-bar");
+        crop_bar.add_css_class("crop-inline");
         crop_bar.set_halign(gtk::Align::Center);
-        crop_bar.set_valign(gtk::Align::End);
+        crop_bar.set_valign(gtk::Align::Center);
         crop_bar.set_visible(false);
 
         let crop_size_lbl = gtk::Label::new(Some("0 × 0"));
@@ -168,10 +174,12 @@ impl EditorWindow {
         let crop_cancel_btn = icon_label_button(Icon::Close, "Cancel");
         crop_cancel_btn.add_css_class("sv-secondary");
         crop_cancel_btn.add_css_class("compact");
+        crop_cancel_btn.add_css_class("inline");
         crop_cancel_btn.set_tooltip_text(Some("Keep the whole picture (Esc)"));
         let crop_apply_btn = icon_label_button(Icon::Check, "Crop");
         crop_apply_btn.add_css_class("sv-primary");
         crop_apply_btn.add_css_class("compact");
+        crop_apply_btn.add_css_class("inline");
         crop_apply_btn.set_tooltip_text(Some("Crop to the selected area (Enter)"));
         crop_bar.append(&crop_size_lbl);
         crop_bar.append(&crop_cancel_btn);
@@ -285,7 +293,6 @@ impl EditorWindow {
                 width: s.snip_border_width,
             });
         }
-        canvas.overlay.add_overlay(&crop_bar);
         canvas.overlay.add_overlay(&text_bar);
 
         let body_stack = gtk::Stack::new();
@@ -350,7 +357,10 @@ impl EditorWindow {
         zoom_box.append(&zoom_in);
 
         statusbar.set_start_widget(Some(&dim_lbl));
-        statusbar.set_center_widget(Some(&hint_lbl));
+        let status_center = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        status_center.append(&hint_lbl);
+        status_center.append(&crop_bar);
+        statusbar.set_center_widget(Some(&status_center));
         statusbar.set_end_widget(Some(&zoom_box));
 
         let photo_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -406,6 +416,8 @@ impl EditorWindow {
             copy_debounce,
             copy_gen,
             ocr_gen,
+            auto_size_asked: Cell::new(None),
+            auto_size_got: Rc::new(Cell::new(None)),
             tool_marks,
             shape_icon,
             redact_icon,
@@ -620,7 +632,80 @@ impl EditorWindow {
 
         ed.select_tool(ToolKind::Pen);
         ed.sync_status();
+        ed.publish_layout_for_tests();
         ed
+    }
+
+    /// Test runs only (`SNIPV_TEST_LAYOUT=<file>`, set by tools/headless/run.sh): a few times
+    /// a second, writes where every named control and the picture are inside the window, so
+    /// real-input scenarios can click "Crop" or a spot on the picture instead of guessing
+    /// screen coordinates. Does nothing in normal use.
+    fn publish_layout_for_tests(self: &Rc<Self>) {
+        let Some(path) = std::env::var_os("SNIPV_TEST_LAYOUT") else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
+            let Some(ed) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !ed.win.is_mapped() {
+                return glib::ControlFlow::Continue;
+            }
+            let mut items = Vec::new();
+            let mut stack: Vec<gtk::Widget> = vec![ed.frame.clone().upcast()];
+            while let Some(w) = stack.pop() {
+                if !w.is_mapped() {
+                    continue;
+                }
+                let mut child = w.first_child();
+                while let Some(c) = child {
+                    child = c.next_sibling();
+                    stack.push(c);
+                }
+                // Tooltip, else a button's label, else a name given on purpose in the code.
+                let name = w
+                    .tooltip_text()
+                    .map(|t| t.to_string())
+                    .or_else(|| {
+                        w.downcast_ref::<gtk::Button>()
+                            .and_then(|b| b.label())
+                            .map(|l| l.to_string())
+                    })
+                    .or_else(|| {
+                        let n = w.widget_name().to_string();
+                        (!n.starts_with("Gtk") && !n.is_empty()).then_some(n)
+                    });
+                let Some(name) = name.filter(|n| !n.is_empty()) else {
+                    continue;
+                };
+                if let Some(b) = w.compute_bounds(&ed.win) {
+                    items.push(serde_json::json!({
+                        "name": name, "x": b.x(), "y": b.y(), "w": b.width(), "h": b.height(),
+                    }));
+                }
+            }
+            let (image, zoom) = {
+                let s = ed.canvas.state.borrow();
+                let (cw, ch) = (ed.canvas.da.width() as f64, ed.canvas.da.height() as f64);
+                (s.viewport(cw, ch).image_rect_on_widget(), s.zoom_percent(cw, ch))
+            };
+            let canvas = ed.canvas.da.compute_bounds(&ed.win);
+            let (cx, cy) = canvas.map(|b| (b.x() as f64, b.y() as f64)).unwrap_or((0.0, 0.0));
+            let doc = serde_json::json!({
+                "window": { "w": ed.win.width(), "h": ed.win.height(),
+                            "maximized": ed.win.is_maximized() },
+                "video": ed.is_video(),
+                "zoom": zoom,
+                "image": { "x": cx + image.0, "y": cy + image.1, "w": image.2, "h": image.3 },
+                "items": items,
+            });
+            let tmp = std::path::PathBuf::from(&path).with_extension("tmp");
+            if std::fs::write(&tmp, doc.to_string()).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     /// A fresh snip arrives: show it, and (like Windows) copy it and file it in Screenshots
@@ -650,17 +735,25 @@ impl EditorWindow {
         self.body_stack.visible_child_name().as_deref() == Some("video")
     }
 
+    /// Cancel / Crop take the hint's place in the bottom bar while cropping.
+    fn show_crop_controls(&self, on: bool) {
+        self.crop_bar.set_visible(on);
+        self.hint_lbl.set_visible(!on);
+    }
+
     pub fn load_video(&self, path: &std::path::Path) {
         self.close_text_actions();
-        self.crop_bar.set_visible(false);
+        self.show_crop_controls(false);
         self.photo_strip.set_visible(false);
         for w in &self.photo_actions {
             w.set_visible(false);
         }
         self.body_stack.set_visible_child_name("video");
         self.video_review.load_file(path);
-        if !self.win.is_visible() && !self.win.is_maximized() {
-            self.win.set_default_size(EDITOR_W, EDITOR_H);
+        // A video needs room whatever picture was open before (the window may be hugging
+        // a tiny snip).
+        if self.window_may_be_resized() {
+            self.request_window_size(EDITOR_W, EDITOR_H);
         }
         self.present();
         let name = path
@@ -695,9 +788,9 @@ impl EditorWindow {
                 s.session.tool
             }
         };
-        self.crop_bar.set_visible(false);
+        self.show_crop_controls(false);
         self.select_tool(tool);
-        self.size_window_for_image(img_w, img_h);
+        self.size_window_for_image(img_w, img_h, true);
         self.canvas.queue_draw();
         self.sync_status();
         self.present();
@@ -824,17 +917,82 @@ impl EditorWindow {
         }
     }
 
-    /// Hugs the picture tightly (just like Windows Snipping Tool) on open, crop, and crop undo,
-    /// shrinking both dimensions when capped and staying compact for short/wide snips.
-    fn size_window_for_image(&self, img_w: u32, img_h: u32) {
+    /// The window is left alone while it is maximized, full-screen or snapped to a side:
+    /// its size then belongs to the desktop, not to us.
+    fn window_may_be_resized(&self) -> bool {
         if self.win.is_maximized() || self.win.is_fullscreen() {
+            return false;
+        }
+        let tiled = self
+            .win
+            .surface()
+            .and_then(|s| s.downcast::<gdk::Toplevel>().ok())
+            .is_some_and(|t| {
+                t.state().intersects(
+                    gdk::ToplevelState::TILED
+                        | gdk::ToplevelState::LEFT_TILED
+                        | gdk::ToplevelState::RIGHT_TILED
+                        | gdk::ToplevelState::TOP_TILED
+                        | gdk::ToplevelState::BOTTOM_TILED,
+                )
+            });
+        !tiled
+    }
+
+    /// Did the user give the window a size of their own since we last sized it?
+    fn user_resized_window(&self) -> bool {
+        if !self.win.is_visible() {
+            return false;
+        }
+        let now = (self.win.width(), self.win.height());
+        let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2;
+        match (self.auto_size_asked.get(), self.auto_size_got.get()) {
+            (None, _) => false,
+            (Some(asked), None) => !near(now, asked) && now.0 > 0,
+            (Some(asked), Some(got)) => !near(now, asked) && !near(now, got),
+        }
+    }
+
+    fn request_window_size(&self, w: i32, h: i32) {
+        self.win.set_default_size(w, h);
+        self.auto_size_asked.set(Some((w, h)));
+        self.auto_size_got.set(None);
+        // Shortly after, note the size the window really got (the desktop may round or
+        // limit it), so that is not mistaken for a resize by hand.
+        let got = Rc::clone(&self.auto_size_got);
+        let win = self.win.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
+            if win.is_visible() && got.get().is_none() {
+                got.set(Some((win.width(), win.height())));
+            }
+        });
+    }
+
+    /// Makes the window hug the picture, like Windows Snipping Tool.
+    ///
+    /// `fresh` = a new picture arrived (snip, opened file): always hug. Otherwise (crop,
+    /// crop undo/redo) hug only if the user has not resized the window by hand; a size they
+    /// chose is kept, and the picture simply fills it.
+    fn size_window_for_image(&self, img_w: u32, img_h: u32, fresh: bool) {
+        if !self.window_may_be_resized() {
+            return;
+        }
+        if !fresh && self.user_resized_window() {
             return;
         }
         let display = gtk::prelude::WidgetExt::display(&self.win);
-        let (mon_w, mon_h, scale) = display
-            .monitors()
-            .item(0)
-            .and_then(|m| m.downcast::<gdk::Monitor>().ok())
+        // The screen the window is on (falls back to the first one before it is shown).
+        let monitor = self
+            .win
+            .surface()
+            .and_then(|s| display.monitor_at_surface(&s))
+            .or_else(|| {
+                display
+                    .monitors()
+                    .item(0)
+                    .and_then(|m| m.downcast::<gdk::Monitor>().ok())
+            });
+        let (mon_w, mon_h, scale) = monitor
             .map(|m| {
                 let g = m.geometry();
                 (g.width(), g.height(), m.scale())
@@ -849,7 +1007,7 @@ impl EditorWindow {
         let (w, h) = snipv_core::fit_window_for_image(
             img_w, img_h, scale, mon_w, mon_h, min_w, min_h, pad, chrome_h,
         );
-        self.win.set_default_size(w, h);
+        self.request_window_size(w, h);
     }
 
     pub fn present(&self) {
@@ -886,7 +1044,7 @@ impl EditorWindow {
                 self.crop_size_lbl.set_text(&format!("{} × {}", r.w, r.h));
             }
         }
-        self.crop_bar.set_visible(tool == ToolKind::Crop);
+        self.show_crop_controls(tool == ToolKind::Crop);
 
         for (tools, widget) in self.tool_marks.borrow().iter() {
             if tools.contains(&tool) {
@@ -927,7 +1085,7 @@ impl EditorWindow {
         };
         self.select_tool(return_tool);
         if applied {
-            self.size_window_for_image(doc_w, doc_h);
+            self.size_window_for_image(doc_w, doc_h, false);
             self.show_toast("Cropped · Ctrl+Z brings the full picture back");
             self.schedule_auto_copy();
         }
@@ -993,7 +1151,7 @@ impl EditorWindow {
                     let s = self.canvas.state.borrow();
                     (s.session.doc.width(), s.session.doc.height())
                 };
-                self.size_window_for_image(doc_w, doc_h);
+                self.size_window_for_image(doc_w, doc_h, false);
                 self.show_toast(if forward {
                     "Cropped again"
                 } else {

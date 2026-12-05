@@ -85,3 +85,80 @@ def start(theme=None):
     if theme: set_theme(theme)
     app = spawn('--background'); wait(1.2)
     return app
+
+
+# ---------------------------------------------------------------------------------------
+# Aiming by name instead of by screen coordinates.
+# The app publishes where its controls and the picture are (SNIPV_TEST_LAYOUT), and the
+# test-only Shell helper (snippit-test@local) says where the window is on screen.
+# ---------------------------------------------------------------------------------------
+import json
+
+def windows():
+    """[(title, x, y, w, h, maximized)] of every window on the invisible screen."""
+    return call('local.SnipV.Test', '/local/SnipV/Test', 'local.SnipV.Test', 'Windows').unpack()[0]
+
+def win(title='Snippit'):
+    for w in windows():
+        if w[0] == title:
+            return w
+    raise RuntimeError(f'no window titled {title!r}: {[w[0] for w in windows()]}')
+
+def has_win(title):
+    return any(w[0] == title for w in windows())
+
+def layout():
+    time.sleep(0.4)          # the app refreshes the file every 150 ms
+    with open(os.environ['SNIPV_TEST_LAYOUT']) as f:
+        return json.load(f)
+
+def at(name, title='Snippit'):
+    """Screen position of the middle of the control whose tooltip/label starts with `name`."""
+    lay = layout()
+    hits = [i for i in lay['items'] if i['name'].startswith(name)]
+    if not hits:
+        raise RuntimeError(f'no control named {name!r}: {sorted(i["name"] for i in lay["items"])}')
+    i = min(hits, key=lambda i: len(i['name']))
+    _, wx, wy, _, _, _ = win(title)
+    return (wx + i['x'] + i['w'] / 2, wy + i['y'] + i['h'] / 2)
+
+def img(fx, fy, title='Snippit'):
+    """Screen position of a spot on the picture: (0,0) top-left … (1,1) bottom-right."""
+    lay = layout()
+    _, wx, wy, _, _, _ = win(title)
+    r = lay['image']
+    return (wx + r['x'] + r['w'] * fx, wy + r['y'] + r['h'] * fy)
+
+def click_on(name): click(*at(name))
+def click_img(fx, fy): click(*img(fx, fy))
+def drag_img(fx0, fy0, fx1, fy1, steps=14):
+    a = img(fx0, fy0); b = img(fx1, fy1)
+    drag(a[0], a[1], b[0], b[1], steps)
+
+def state():
+    """Window size, zoom percent, picture size on screen, maximized, video-or-photo."""
+    lay = layout()
+    t, x, y, w, h, mx = win()
+    return {'win': (w, h), 'pos': (x, y), 'zoom': lay['zoom'], 'video': lay['video'],
+            'image': (round(lay['image']['w']), round(lay['image']['h'])), 'maximized': mx}
+
+def maximize(on=True, title='Snippit'):
+    call('local.SnipV.Test', '/local/SnipV/Test', 'local.SnipV.Test', 'Maximize',
+         GLib.Variant('(sb)', (title, on))); time.sleep(0.6)
+
+def move_win(x, y, title='Snippit'):
+    call('local.SnipV.Test', '/local/SnipV/Test', 'local.SnipV.Test', 'Move',
+         GLib.Variant('(sii)', (title, x, y))); time.sleep(0.4)
+
+def resize_win(w, h, title='Snippit'):
+    call('local.SnipV.Test', '/local/SnipV/Test', 'local.SnipV.Test', 'Resize',
+         GLib.Variant('(sii)', (title, w, h))); time.sleep(0.6)
+
+def snip(x0=420, y0=260, x1=1300, y1=800):
+    """Win+Shift+S, then drag an area on the frozen screen."""
+    key('super', 'shift', 's'); wait(1.5)
+    drag(x0, y0, x1, y1); wait(1.5)
+
+def check(label, ok, detail=''):
+    say(('PASS ' if ok else 'FAIL ') + label + (f'  [{detail}]' if detail else ''))
+    return ok

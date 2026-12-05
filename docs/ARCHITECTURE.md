@@ -18,7 +18,8 @@ reasonably possible.
 | `snipv-core` | `crates/snipv-core` | Pure Rust, no UI. Pixels (crop, blur, pixelate, freeform mask), drawing items (`Annotation`), document + undo/redo (`SnipDocument`), pure-Rust pointer/crop/undo state machine (`interaction.rs` / `EditorSession`), OCR TSV + sensitive-data detection (`ocr.rs`), recording geometry/trim/ffmpeg builders (`recording.rs`), geometry (crop handles, Shift snapping, viewport), settings. Fully unit-tested; put logic here whenever it does not need GTK. |
 | `snipv-ui` | `crates/snipv-ui` | Rust + GTK4 app (`snipv`). Capture screen, editor, video review, rendering, D-Bus calls. |
 | Shell bridge | `extension/snipv@thomasdavik` | The only JavaScript, because GNOME Shell extensions must be JS. Hotkeys (`Win+Shift+S` and `Win+Shift+R`), silent screen grab, window list, glass blur, clipboard, and placing the recording bar (only the compositor can place a window). Keep it thin; never move app logic here. Note: on Wayland a window is announced before it has an app id or title, so the bridge identifies windows when those arrive (`_trackWindow`). |
-| Test tool | `tools/headless` | Invisible GNOME Shell + real pointer/keyboard driver + scenarios. See "Checking your work". |
+| Test tool | `tools/headless` | Invisible GNOME Shell + real pointer/keyboard driver that aims by name + scenarios. See "Checking your work". |
+| README pictures | `docs/screenshots` | The only PNGs in Git (`.gitignore` exception). Taken by the test tool; refresh them from `_work/headless/` after a visible change. |
 
 ### `snipv-ui` files
 - `main.rs` — start-up, single-instance handling, `start_capture(use_delay, kind)`, `--capture-video`, and the headless `--render-preview` screenshot mode.
@@ -64,6 +65,10 @@ reasonably possible.
 - Exports (trimmed copy, GIF) never overwrite an earlier file (`unique_file_name`).
 - While a video is showing, picture-only shortcuts and actions do nothing to the hidden picture (`EditorWindow::is_video`). Space plays/pauses, Ctrl+C copies the video file. Play previews exactly the trimmed part.
 - A failure is always shown to the user (toast, or a desktop notification when no window is up), never only printed.
+- The trim bar is locked ("Reading the video…", no handles, no export) until the video's real length is known. The length is read in the background (`ffprobe`), with the player's own value as fallback; never trim against a guessed length, or a handle the user is dragging jumps when the real one arrives.
+
+**Quick redact** (`ocr.rs`)
+- When unsure, hide it: wrongly hiding something is harmless, missing a phone number is not. Dates (`05.12.2026`, `2026-12-05`) and real IP addresses are left alone, but four dotted pairs (`22.33.44.55`) are a phone number. `ocr_tests.rs` lists the formats that must be caught and those that must not.
 
 **Never panic** (the release build aborts on panic)
 - `clamp(min, max)` panics when `min > max`. With sizes that depend on the picture or a drag, use `snipv_core::clamp_safe` or `.max().min()`. (A 1–25 px arrow used to kill the app this way.)
@@ -71,7 +76,11 @@ reasonably possible.
 
 **The picture fills the window, and the window hugs the picture** (`CanvasState::viewport`, `EditorWindow::size_window_for_image`, `fit_window_for_image`)
 - Every picture is shown as large as the window allows: big ones shrink to fit, small ones are enlarged (up to 4×). A crop is treated exactly like a fresh snip of that size, so right after cropping the UI looks as if the crop had been the original screenshot.
-- When not maximized or fullscreen, the editor window itself resizes cleanly on every new snip, crop, crop undo, and crop redo to hug the photo's aspect ratio without leaving wasted empty space around tall or wide snips (down to the toolbar minimum width / compact 300 px height).
+- The editor window resizes itself to hug the picture (down to the toolbar's minimum width and a compact 300 px height): always for a new picture (snip, opened file), and on crop / crop undo / crop redo **unless the user has resized the window by hand**. A size the user chose is theirs: it is kept and the picture simply fills it; the next new snip hugs again. (`user_resized_window` compares the window with the size we last asked for and the size it then really got.)
+- The window is never resized while maximized, full-screen or snapped to a side.
+- A video always gets a roomy window (`EDITOR_W × EDITOR_H`), whatever picture was open before.
+- A window grows from its top-left corner, so near the right or bottom edge it would end up partly off-screen when a crop is undone. The bridge slides it back in (`_watchOnScreen`), but only if it was fully on screen before; a window the user parked half off-screen is left alone.
+- Nothing may float over the picture's edges while cropping: Cancel / Crop sit in the bottom bar in place of the hint. (Floating over the canvas they covered the bottom-middle crop handle once the window hugged the picture, and a grab for that handle pressed Cancel.)
 - Undoing a crop (Ctrl+Z) shows the full picture filling the window again; redo (Ctrl+Y) shows the crop filling again. Back and forth as often as wanted; the view and window size adapt every time.
 - If filling would land within 8 % of true size, it is shown at exactly 100 % (sharp beats a hair bigger).
 - The zoom number (or Ctrl+0) switches between "fill" and true size. Copy and save always use the true-size picture.
@@ -85,7 +94,7 @@ reasonably possible.
 - Colours come from the `--sv-*` tokens at the top of `theme.rs`. No hard-coded colours in widgets; every token has a dark and a light value.
 - One top bar: the toolbar is the title bar (drag to move). Left: New + delay. Centre: tools in Windows order (pen, highlighter, eraser, shapes, … crop) then undo/redo. Right: Copy, Save, ⋯, close.
 - Buttons are icon-only with a tooltip that names the shortcut. Text only where the action is the main one (New, Copy, Crop, Cancel).
-- The bottom bar shows: picture size · one plain sentence about the active tool · zoom. No shortcut lists there (they live under ⋯).
+- The bottom bar shows: picture size · one plain sentence about the active tool · zoom. While cropping, the crop size and Cancel / Crop take the sentence's place. No shortcut lists there (they live under ⋯).
 - Wording is plain and friendly, sentence case, no jargon ("picture", not "buffer"; "Crop", not "Apply crop operation").
 - Destructive actions say how to get back ("Ctrl+Z brings it back").
 
@@ -108,15 +117,29 @@ Nothing shows on the TV and the real session's settings are untouched.
 ```
 tools/headless/run.sh python3 tools/headless/scenario_draw_crop_undo.py
 tools/headless/run.sh python3 tools/headless/scenario_crop_fills.py
+tools/headless/run.sh python3 tools/headless/scenario_window_fit.py
 tools/headless/run.sh python3 tools/headless/scenario_menus_text.py
 tools/headless/run.sh python3 tools/headless/scenario_record_trim.py        # THEME=light|dark
 tools/headless/run.sh python3 tools/headless/scenario_fullscreen_record.py
 ```
-Each prints `alive`/`DEAD` per step; look at `_work/headless/last/out/*.png`, `app.log`
-(panics) and `shell.log` (`JS ERROR`). `drv.py` has the helpers (`drag`, `click`, `key`,
-`typ`, `shot`); copy a scenario to test something new. This is how the short-arrow crash,
-the dead recording start, the dead system-sound capture and the bridge never recognising
-its windows were found; none of them were visible from reading code or from renders.
+Each prints `PASS`/`FAIL` for its checks and `alive`/`DEAD` per step; also look at
+`_work/headless/last/out/*.png`, `app.log` (panics) and `shell.log` (`JS ERROR`).
+A run that only says "alive" proves little: add a `check(...)` for what should have happened.
+
+**Aim by name, never by screen coordinates.** The window resizes and moves, so fixed pixel
+positions silently click the wrong thing. In test runs the app publishes where its controls
+and the picture are (`SNIPV_TEST_LAYOUT`, written by `publish_layout_for_tests`), and a
+test-only Shell helper (`tools/headless/snippit-test@local`, never installed for real use)
+reports where windows are and can maximize, move or resize one. `drv.py` builds on both:
+`click_on('Crop')` (start of a tooltip or label), `drag_img(0.1, 0.1, 0.5, 0.5)` (fractions
+of the picture), `at(name)`, `img(fx, fy)`, `state()` (window size, zoom, picture size,
+maximized, video or photo), `maximize()`, `move_win()`, `resize_win()`, `snip()`,
+`check(label, ok)`. Give a widget a name with `set_widget_name` if it has no tooltip.
+
+This tool is how the short-arrow crash, the dead recording start, the dead system-sound
+capture, the bridge never recognising its windows, the crop handle hidden under the Cancel
+button and the window growing off-screen were found; none were visible from reading code or
+from static renders. The README pictures in `docs/screenshots/` come from these runs.
 
 **3. Static renders** — fast look at a layout in both themes (no input, no Shell).
 ```

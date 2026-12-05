@@ -17,15 +17,19 @@ HS="$(mktemp -d "$WORK/runs/run-XXXXXX")"
 ln -sfn "$HS" "$WORK/last"
 mkdir -p "$HS/config" "$HS/data/gnome-shell/extensions" "$HS/pics" "$HS/vids" "$HS/out"
 cp -r "$REPO/extension/snipv@thomasdavik" "$HS/data/gnome-shell/extensions/"
+cp -r "$BASE/snippit-test@local" "$HS/data/gnome-shell/extensions/"
 glib-compile-schemas "$HS/data/gnome-shell/extensions/snipv@thomasdavik/schemas"
 export XDG_CONFIG_HOME="$HS/config" XDG_DATA_HOME="$HS/data" XDG_PICTURES_DIR="$HS/pics" XDG_VIDEOS_DIR="$HS/vids"
 export GTK_A11Y=none HS REPO BASE
 export SNIPV_BIN="$REPO/target/release/snipv"
+# The app writes where its buttons and the picture are (test runs only), so scenarios can
+# click things by name: see at()/img() in drv.py.
+export SNIPV_TEST_LAYOUT="$HS/out/layout.json"
 dbus-run-session -- bash -c '
   gsettings set org.gnome.shell welcome-dialog-last-shown-version "999"
   gsettings set org.gnome.desktop.interface enable-animations false
   gsettings set org.gnome.shell disable-user-extensions false
-  gsettings set org.gnome.shell enabled-extensions "[\"snipv@thomasdavik\"]"
+  gsettings set org.gnome.shell enabled-extensions "[\"snipv@thomasdavik\", \"snippit-test@local\"]"
   gsettings --schemadir "$HS/data/gnome-shell/extensions/snipv@thomasdavik/schemas" set org.gnome.shell.extensions.snipv keep-resident false
   gnome-shell --headless --wayland --no-x11 --wayland-display snipv-hs --virtual-monitor 1920x1080 >"$HS/out/shell.log" 2>&1 &
   SHELL_PID=$!

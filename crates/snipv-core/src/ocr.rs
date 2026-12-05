@@ -244,7 +244,12 @@ fn looks_like_date(s: &str) -> bool {
 
 fn looks_like_ipv4(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
+    if parts.len() != 4 || !parts.iter().all(|p| !p.is_empty() && p.parse::<u8>().is_ok()) {
+        return false;
+    }
+    // "22.33.44.55" is how Norwegian phone numbers are often written (four pairs). When in
+    // doubt, hide it: wrongly hiding an address is harmless, missing a phone number is not.
+    !parts.iter().all(|p| p.len() == 2)
 }
 
 fn is_phone_token(raw: &str) -> bool {

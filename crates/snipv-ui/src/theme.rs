@@ -193,6 +193,14 @@ button.sv-primary.compact, button.sv-secondary.compact {
   min-height: 30px;
   border-radius: 8px;
 }
+/* Cancel / Crop in the bottom bar: same height as the zoom buttons so the bar never grows */
+button.sv-primary.inline, button.sv-secondary.inline {
+  min-height: 26px;
+  border-radius: 7px;
+  padding: 0 11px 0 8px;
+  font-size: 12.5px;
+}
+.crop-inline .sv-status-label { margin: 0 6px 0 0; }
 
 /* ==================== CANVAS ==================== */
 .canvas-well { background-color: var(--sv-well); }
@@ -221,7 +229,7 @@ button.sv-primary.compact, button.sv-secondary.compact {
   margin: 6px 12px 16px;
 }
 
-.capture-pill, .crop-confirm-bar, .inline-text-box {
+.capture-pill, .inline-text-box {
   border-radius: 13px;
   padding: 5px;
   background-color: var(--sv-pop);
@@ -235,7 +243,6 @@ button.sv-primary.compact, button.sv-secondary.compact {
 }
 .capture-pill button.sv-btn { padding: 0 12px 0 9px; font-weight: 600; }
 .capture-pill button.sv-btn.icon-only { padding: 0; }
-.crop-confirm-bar .sv-status-label { margin: 0 8px 0 10px; }
 
 .capture-hint {
   padding: 5px 13px;

@@ -3,3 +3,6 @@
 HANDOVER.md
 _work/
 *.png
+# Curated pictures for the README are the one exception to "no PNGs in Git"
+!docs/screenshots/*.png
+__pycache__/

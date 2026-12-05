@@ -603,7 +603,8 @@ pub fn show_recording_bar(
     RecordingHandle { stop: stop_fn }
 }
 
-fn probe_duration_secs(path: &Path) -> f64 {
+/// How long the video is, or `None` if it cannot be read (broken or empty file).
+fn probe_duration_secs(path: &Path) -> Option<f64> {
     let out = Command::new("ffprobe")
         .args([
             "-v",
@@ -614,17 +615,17 @@ fn probe_duration_secs(path: &Path) -> f64 {
             "default=noprint_wrappers=1:nokey=1",
         ])
         .arg(path)
-        .output();
-    if let Ok(o) = out {
-        if o.status.success() {
-            if let Ok(val) = String::from_utf8_lossy(&o.stdout).trim().parse::<f64>() {
-                if val.is_finite() && val > 0.2 {
-                    return val;
-                }
-            }
-        }
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    10.0
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.05)
 }
 
 /// Puts the video *file* on the clipboard, so it can be pasted into a chat, mail or folder.
@@ -659,10 +660,13 @@ pub struct VideoReviewBox {
     path: RefCell<Option<PathBuf>>,
     trim: Cell<TrimRange>,
     load_gen: Cell<u64>,
+    /// False until the video's real length is known; the trim bar is locked meanwhile.
+    duration_known: Cell<bool>,
     exporting: Cell<bool>,
     /// Which end is being dragged: 0 = start, 1 = end, 2 = just scrubbing the playhead.
     grabbed: Cell<u8>,
     drag_origin_x: Cell<f64>,
+    dragging: Cell<bool>,
     notify: Rc<dyn Fn(&str)>,
 }
 
@@ -698,6 +702,7 @@ impl VideoReviewBox {
         track.set_content_height(30);
         track.set_hexpand(true);
         track.add_css_class("trim-track");
+        track.set_widget_name("trim-track");
         track.set_cursor_from_name(Some("pointer"));
         trim_row.append(&track);
 
@@ -743,9 +748,11 @@ impl VideoReviewBox {
             path: RefCell::new(None),
             trim: Cell::new(TrimRange::full(10.0)),
             load_gen: Cell::new(0),
+            duration_known: Cell::new(false),
             exporting: Cell::new(false),
             grabbed: Cell::new(2),
             drag_origin_x: Cell::new(0.0),
+            dragging: Cell::new(false),
             notify,
         });
 
@@ -761,6 +768,10 @@ impl VideoReviewBox {
             let drag = gtk::GestureDrag::new();
             let m = me.clone();
             drag.connect_drag_begin(move |_, x, _| {
+                m.dragging.set(m.duration_known.get());
+                if !m.dragging.get() {
+                    return;
+                }
                 let tr = m.trim.get();
                 let w = m.track.width() as f64;
                 let (sx, ex) = (m.time_to_x(tr.start_secs, w), m.time_to_x(tr.end_secs, w));
@@ -780,7 +791,13 @@ impl VideoReviewBox {
                 m.drag_to(x);
             });
             let m = me.clone();
-            drag.connect_drag_update(move |_, dx, _| m.drag_to(m.drag_origin_x.get() + dx));
+            drag.connect_drag_update(move |_, dx, _| {
+                if m.dragging.get() {
+                    m.drag_to(m.drag_origin_x.get() + dx);
+                }
+            });
+            let m = me.clone();
+            drag.connect_drag_end(move |_, _, _| m.dragging.set(false));
             me.track.add_controller(drag);
         }
         {
@@ -792,6 +809,16 @@ impl VideoReviewBox {
                 };
                 if m.root.is_mapped() {
                     if let Some(stream) = m.video.media_stream() {
+                        // Fallback when the file's length could not be read up front: take it
+                        // from the player once it has opened the video.
+                        if !m.duration_known.get() && stream.is_prepared() {
+                            let d = stream.duration() as f64 / 1_000_000.0;
+                            if d > 0.05 {
+                                m.set_duration(d);
+                            } else if stream.error().is_some() {
+                                m.readout.set_text("This video could not be opened");
+                            }
+                        }
                         if stream.is_playing() {
                             let tr = m.trim.get();
                             let now = stream.timestamp() as f64 / 1_000_000.0;
@@ -884,11 +911,14 @@ impl VideoReviewBox {
         self.load_gen.set(next_gen);
         *self.path.borrow_mut() = Some(path.to_path_buf());
         self.video.set_file(Some(&gio::File::for_path(path)));
-        self.trim.set(TrimRange::full(10.0));
+        // Until the real length is known the trim bar is locked: a handle dragged against
+        // a guessed length would jump (or be thrown away) when the real one arrives.
+        self.duration_known.set(false);
+        self.trim.set(TrimRange::full(1.0));
         self.sync();
 
         let probe_path = path.to_path_buf();
-        let (tx, rx) = mpsc::channel::<f64>();
+        let (tx, rx) = mpsc::channel::<Option<f64>>();
         std::thread::spawn(move || {
             let _ = tx.send(probe_duration_secs(&probe_path));
         });
@@ -896,9 +926,12 @@ impl VideoReviewBox {
         glib::timeout_add_local(Duration::from_millis(30), move || match rx.try_recv() {
             Ok(dur) => {
                 if let Some(me) = weak.upgrade() {
-                    if me.load_gen.get() == next_gen {
-                        me.trim.set(TrimRange::full(dur));
-                        me.sync();
+                    // Only for the video still on screen, and only if nothing else (the
+                    // player itself) has supplied the length in the meantime.
+                    if me.load_gen.get() == next_gen && !me.duration_known.get() {
+                        if let Some(d) = dur {
+                            me.set_duration(d);
+                        }
                     }
                 }
                 glib::ControlFlow::Break
@@ -906,6 +939,12 @@ impl VideoReviewBox {
             Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
             Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
         });
+    }
+
+    fn set_duration(&self, secs: f64) {
+        self.trim.set(TrimRange::full(secs));
+        self.duration_known.set(true);
+        self.sync();
     }
 
     fn time_to_x(&self, secs: f64, width: f64) -> f64 {
@@ -943,6 +982,12 @@ impl VideoReviewBox {
     }
 
     fn sync(&self) {
+        if !self.duration_known.get() {
+            self.readout.set_text("Reading the video…");
+            self.save_trim_btn.set_sensitive(false);
+            self.track.queue_draw();
+            return;
+        }
         let tr = self.trim.get();
         let trimmed = tr.start_secs > 0.05 || tr.end_secs < tr.duration_secs - 0.05;
         self.readout.set_text(&if trimmed {
@@ -987,7 +1032,11 @@ impl VideoReviewBox {
         );
         let _ = cr.fill();
 
-        pill(cr, sx, mid - 3.0, (ex - sx).max(1.0), 6.0, 3.0);
+        if self.duration_known.get() {
+            pill(cr, sx, mid - 3.0, (ex - sx).max(1.0), 6.0, 3.0);
+        } else {
+            cr.new_path();
+        }
         cr.set_source_rgba(
             accent.red() as f64,
             accent.green() as f64,
@@ -1014,6 +1063,9 @@ impl VideoReviewBox {
             }
         }
 
+        if !self.duration_known.get() {
+            return; // no handles until the length is known
+        }
         for hx in [sx, ex] {
             pill(cr, hx - 6.5, mid - 11.5 + 1.0, 13.0, 23.0, 5.0);
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.22);
@@ -1045,6 +1097,10 @@ impl VideoReviewBox {
         let Some(src) = self.path.borrow().clone() else {
             return;
         };
+        if !self.duration_known.get() {
+            (self.notify)("The video is still loading");
+            return;
+        }
         self.exporting.set(true);
         let tr = self.trim.get();
         let parent = src.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
