@@ -138,7 +138,7 @@ impl EditorWindow {
             .decorated(true)
             .hide_on_close(true)
             .build();
-        win.set_size_request(760, 420);
+        win.set_size_request(760, 280);
         if let Some(a) = app {
             win.set_application(Some(a));
         }
@@ -682,7 +682,6 @@ impl EditorWindow {
             w.set_visible(true);
         }
         self.body_stack.set_visible_child_name("photo");
-        let was_visible = self.win.is_visible();
         let (img_w, img_h) = (buf.width, buf.height);
         let tool = {
             let mut s = self.canvas.state.borrow_mut();
@@ -698,9 +697,7 @@ impl EditorWindow {
         };
         self.crop_bar.set_visible(false);
         self.select_tool(tool);
-        if !was_visible && !self.win.is_maximized() {
-            self.size_window_for_image(img_w, img_h);
-        }
+        self.size_window_for_image(img_w, img_h);
         self.canvas.queue_draw();
         self.sync_status();
         self.present();
@@ -827,9 +824,12 @@ impl EditorWindow {
         }
     }
 
-    /// Opens the window just big enough to show the snip at full sharpness (like Windows does),
-    /// within sensible limits for the screen.
+    /// Hugs the picture tightly (just like Windows Snipping Tool) on open, crop, and crop undo,
+    /// shrinking both dimensions when capped and staying compact for short/wide snips.
     fn size_window_for_image(&self, img_w: u32, img_h: u32) {
+        if self.win.is_maximized() || self.win.is_fullscreen() {
+            return;
+        }
         let display = gtk::prelude::WidgetExt::display(&self.win);
         let (mon_w, mon_h, scale) = display
             .monitors()
@@ -843,12 +843,12 @@ impl EditorWindow {
         // Toolbar (57) + status bar (35) + frame border, so a snip that fits opens at 100 %.
         let chrome_h = 57 + 35 + 4;
         let pad = (crate::canvas::CANVAS_PADDING * 2.0) as i32 + 2;
-        let want_w = (img_w as f64 / scale).ceil() as i32 + pad;
-        let want_h = (img_h as f64 / scale).ceil() as i32 + pad + chrome_h;
-        let max_w = ((mon_w as f64) * 0.88) as i32;
-        let max_h = ((mon_h as f64) * 0.86) as i32;
-        let w = want_w.clamp(EDITOR_W.min(max_w), max_w.max(EDITOR_W.min(max_w)));
-        let h = want_h.clamp(EDITOR_H.min(max_h).min(600), max_h.max(480));
+        let (tb_min_w, _, _, _) = self.frame.measure(gtk::Orientation::Horizontal, -1);
+        let min_w = tb_min_w.max(780);
+        let min_h = 300;
+        let (w, h) = snipv_core::fit_window_for_image(
+            img_w, img_h, scale, mon_w, mon_h, min_w, min_h, pad, chrome_h,
+        );
         self.win.set_default_size(w, h);
     }
 
@@ -917,14 +917,22 @@ impl EditorWindow {
     pub fn apply_crop(&self) {
         self.canvas.commit_pending_text();
         let applied = self.canvas.state.borrow_mut().apply_active_crop();
-        let return_tool = self.canvas.state.borrow().session.tool_before_crop;
+        let (return_tool, doc_w, doc_h) = {
+            let s = self.canvas.state.borrow();
+            (
+                s.session.tool_before_crop,
+                s.session.doc.width(),
+                s.session.doc.height(),
+            )
+        };
         self.select_tool(return_tool);
-        self.canvas.queue_draw();
-        self.sync_status();
         if applied {
+            self.size_window_for_image(doc_w, doc_h);
             self.show_toast("Cropped · Ctrl+Z brings the full picture back");
             self.schedule_auto_copy();
         }
+        self.canvas.queue_draw();
+        self.sync_status();
     }
 
     pub fn cancel_crop(&self) {
@@ -980,16 +988,21 @@ impl EditorWindow {
             self.select_tool(next_tool);
         }
         if changed {
-            self.canvas.queue_draw();
-            self.sync_status();
-            self.schedule_auto_copy();
             if base_changed {
+                let (doc_w, doc_h) = {
+                    let s = self.canvas.state.borrow();
+                    (s.session.doc.width(), s.session.doc.height())
+                };
+                self.size_window_for_image(doc_w, doc_h);
                 self.show_toast(if forward {
                     "Cropped again"
                 } else {
                     "Crop undone · full picture is back"
                 });
             }
+            self.canvas.queue_draw();
+            self.sync_status();
+            self.schedule_auto_copy();
         }
     }
 

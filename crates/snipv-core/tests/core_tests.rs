@@ -376,3 +376,27 @@ fn short_arrows_and_tiny_crops_never_panic() {
         }
     }
 }
+
+#[test]
+fn window_hugs_image_aspect_ratio_without_wasted_space() {
+    use snipv_core::fit_window_for_image;
+    let (pad, chrome_h) = (58, 96);
+
+    // Wide short banner (1400x180 at 125% scaling on 4K logical 3072x1728): stays short instead of 600px+
+    let (bw, bh) = fit_window_for_image(1400, 180, 1.25, 3072, 1728, 780, 300, pad, chrome_h);
+    assert!(bh <= 340, "expected compact height for wide banner, got {bh}");
+    assert!(bw >= 1100 && bw <= 1220, "unexpected width for banner: {bw}");
+
+    // Tall / large 4:3 screenshot (3200x2400 at 125% -> logical 2560x1920): shrinks BOTH width & height
+    let (lw, lh) = fit_window_for_image(3200, 2400, 1.25, 3072, 1728, 780, 300, pad, chrome_h);
+    assert!(lw < 2100, "4:3 image should shrink width to avoid empty sidebars, got {lw}x{lh}");
+
+    // Cropping from large (1400x900) down to smaller (900x320) shrinks window cleanly
+    let (full_w, full_h) = fit_window_for_image(1400, 900, 1.0, 1920, 1080, 780, 300, pad, chrome_h);
+    let (crop_w, crop_h) = fit_window_for_image(900, 320, 1.0, 1920, 1080, 780, 300, pad, chrome_h);
+    assert!(crop_w < full_w && crop_h < full_h);
+
+    // Tiny image and NaN scale never panic and respect toolbar minimums
+    let (tw, th) = fit_window_for_image(0, 0, f64::NAN, 1920, 1080, 780, 300, pad, chrome_h);
+    assert!(tw >= 780 && th >= 300);
+}

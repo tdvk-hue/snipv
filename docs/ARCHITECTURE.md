@@ -69,9 +69,10 @@ reasonably possible.
 - `clamp(min, max)` panics when `min > max`. With sizes that depend on the picture or a drag, use `snipv_core::clamp_safe` or `.max().min()`. (A 1–25 px arrow used to kill the app this way.)
 - Drop every `RefCell` borrow of the canvas state before calling a callback or a GTK method that can re-enter.
 
-**The picture fills the window** (`CanvasState::viewport`)
+**The picture fills the window, and the window hugs the picture** (`CanvasState::viewport`, `EditorWindow::size_window_for_image`, `fit_window_for_image`)
 - Every picture is shown as large as the window allows: big ones shrink to fit, small ones are enlarged (up to 4×). A crop is treated exactly like a fresh snip of that size, so right after cropping the UI looks as if the crop had been the original screenshot.
-- Undoing a crop (Ctrl+Z) shows the full picture filling the window again; redo (Ctrl+Y) shows the crop filling again. Back and forth as often as wanted; the view is re-fitted every time the picture changes.
+- When not maximized or fullscreen, the editor window itself resizes cleanly on every new snip, crop, crop undo, and crop redo to hug the photo's aspect ratio without leaving wasted empty space around tall or wide snips (down to the toolbar minimum width / compact 300 px height).
+- Undoing a crop (Ctrl+Z) shows the full picture filling the window again; redo (Ctrl+Y) shows the crop filling again. Back and forth as often as wanted; the view and window size adapt every time.
 - If filling would land within 8 % of true size, it is shown at exactly 100 % (sharp beats a hair bigger).
 - The zoom number (or Ctrl+0) switches between "fill" and true size. Copy and save always use the true-size picture.
 

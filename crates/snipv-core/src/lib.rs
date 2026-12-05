@@ -13,8 +13,8 @@ pub use annotations::{
 pub use document::{DocSnapshot, SnipDocument};
 pub use geometry::{
     CaptureMode, CropHandle, ViewportTransform, WindowRect, apply_crop_drag, arrow_head_len,
-    clamp_safe,
-    constrain_shift_line, constrain_shift_rect, hit_test_crop_handle, hit_test_window,
+    clamp_safe, constrain_shift_line, constrain_shift_rect, fit_window_for_image,
+    hit_test_crop_handle, hit_test_window,
 };
 pub use interaction::{DragState, EditorSession, PointerEventResult, tool_edits_shapes};
 pub use ocr::{OcrDocument, OcrWord, parse_tesseract_tsv, sample_ocr_document};

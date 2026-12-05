@@ -321,3 +321,38 @@ impl ViewportTransform {
         )
     }
 }
+
+/// Computes the ideal logical `(width, height)` for the editor window so it hugs the picture
+/// without empty side/top bars on tall, wide, or freshly cropped snips.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_window_for_image(
+    img_w: u32,
+    img_h: u32,
+    scale: f64,
+    mon_w: i32,
+    mon_h: i32,
+    min_w: i32,
+    min_h: i32,
+    pad: i32,
+    chrome_h: i32,
+) -> (i32, i32) {
+    let s = if scale.is_finite() { scale.max(0.25) } else { 1.0 };
+    let max_w = ((mon_w as f64) * 0.88).round().max(320.0) as i32;
+    let max_h = ((mon_h as f64) * 0.86).round().max(260.0) as i32;
+    let eff_min_w = clamp_safe(min_w, 320, max_w);
+    let eff_min_h = clamp_safe(min_h, 260, max_h);
+
+    let avail_max_w = (max_w - pad).max(64) as f64;
+    let avail_max_h = (max_h - pad - chrome_h).max(64) as f64;
+
+    let lw = (img_w.max(1) as f64) / s;
+    let lh = (img_h.max(1) as f64) / s;
+    let fit = (avail_max_w / lw).min(avail_max_h / lh).min(1.0);
+
+    let draw_w = (lw * fit).ceil() as i32;
+    let draw_h = (lh * fit).ceil() as i32;
+
+    let w = clamp_safe(draw_w.saturating_add(pad), eff_min_w, max_w);
+    let h = clamp_safe(draw_h.saturating_add(pad).saturating_add(chrome_h), eff_min_h, max_h);
+    (w, h)
+}
