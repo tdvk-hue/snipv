@@ -79,6 +79,8 @@ echo "== Installing GNOME Shell 50/51 bridge extension"
 mkdir -p "$EXT/schemas"
 install -m 644 extension/snipv@thomasdavik/extension.js \
     extension/snipv@thomasdavik/glass.js \
+    extension/snipv@thomasdavik/overlay.js \
+    extension/snipv@thomasdavik/stylesheet.css \
     extension/snipv@thomasdavik/metadata.json "$EXT/"
 install -m 644 extension/snipv@thomasdavik/schemas/*.gschema.xml "$EXT/schemas/"
 glib-compile-schemas --strict "$EXT/schemas"

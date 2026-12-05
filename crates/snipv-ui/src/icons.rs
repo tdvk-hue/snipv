@@ -40,16 +40,10 @@ pub enum Icon {
     Trash,
     Folder,
     Print,
-    ModeRect,
-    ModeWindow,
-    ModeFullscreen,
-    ModeFreeform,
     Timer,
     Share,
     Image,
     TextScan,
-    Camera,
-    Video,
     Speaker,
     Mic,
     Stop,
@@ -440,35 +434,6 @@ pub fn draw_icon(cr: &cairo::Context, kind: Icon) {
             rounded(cr, 6.2, 11.2, 7.6, 5.4, 0.8);
             let _ = cr.stroke();
         }
-        Icon::ModeRect => {
-            rounded(cr, 3.2, 4.8, 13.6, 10.4, 2.0);
-            cr.set_dash(&[2.1, 2.5], 0.0);
-            let _ = cr.stroke();
-            cr.set_dash(&[], 0.0);
-        }
-        Icon::ModeWindow => {
-            rounded(cr, 3.2, 4.2, 13.6, 11.6, 2.2);
-            poly(cr, &[(3.4, 7.8), (16.6, 7.8)], false);
-            let _ = cr.stroke();
-        }
-        Icon::ModeFullscreen => {
-            poly(cr, &[(3.8, 7.4), (3.8, 3.8), (7.4, 3.8)], false);
-            poly(cr, &[(12.6, 3.8), (16.2, 3.8), (16.2, 7.4)], false);
-            poly(cr, &[(16.2, 12.6), (16.2, 16.2), (12.6, 16.2)], false);
-            poly(cr, &[(7.4, 16.2), (3.8, 16.2), (3.8, 12.6)], false);
-            let _ = cr.stroke();
-        }
-        Icon::ModeFreeform => {
-            cr.move_to(10.2, 3.6);
-            cr.curve_to(14.8, 3.4, 17.4, 6.6, 16.4, 9.8);
-            cr.curve_to(15.4, 13.0, 11.6, 12.4, 9.8, 14.6);
-            cr.curve_to(8.0, 16.8, 3.6, 16.0, 3.6, 11.4);
-            cr.curve_to(3.6, 7.2, 5.8, 3.8, 10.2, 3.6);
-            cr.close_path();
-            cr.set_dash(&[2.1, 2.5], 0.0);
-            let _ = cr.stroke();
-            cr.set_dash(&[], 0.0);
-        }
         Icon::Timer => {
             dot(cr, 10.0, 11.2, 5.8);
             poly(cr, &[(10.0, 11.2), (10.0, 8.0)], false);
@@ -502,31 +467,6 @@ pub fn draw_icon(cr: &cairo::Context, kind: Icon) {
             poly(cr, &[(6.4, 7.6), (13.6, 7.6)], false);
             poly(cr, &[(6.4, 10.2), (13.6, 10.2)], false);
             poly(cr, &[(6.4, 12.8), (11.2, 12.8)], false);
-            let _ = cr.stroke();
-        }
-        Icon::Camera => {
-            // Classic camera body with top bump and lens
-            poly(
-                cr,
-                &[
-                    (3.2, 6.6),
-                    (6.6, 6.6),
-                    (7.8, 4.4),
-                    (12.2, 4.4),
-                    (13.4, 6.6),
-                    (16.8, 6.6),
-                    (16.8, 15.6),
-                    (3.2, 15.6),
-                ],
-                true,
-            );
-            let _ = cr.stroke();
-            dot(cr, 10.0, 11.0, 2.7);
-            let _ = cr.stroke();
-        }
-        Icon::Video => {
-            rounded(cr, 3.0, 5.8, 9.6, 8.4, 1.8);
-            poly(cr, &[(12.8, 8.4), (17.0, 6.0), (17.0, 14.0), (12.8, 11.6)], true);
             let _ = cr.stroke();
         }
         Icon::Speaker => {

@@ -8,7 +8,7 @@ app = start('dark')
 # Open a real editor window first so there is an active window on screen
 snip(); wait(0.5)
 key('super', 'shift', 'r'); wait(2.0)
-click_on('Full screen', title='Snippit Capture'); wait(2.0)
+click_bar('Full screen'); wait(2.0)
 shot('f01-fullscreen-recording')
 pw_count = subprocess.run(['pgrep', '-c', 'pw-record'], capture_output=True, text=True).stdout.strip()
 say('recording:', alive(app), '| pw-record', pw_count)
@@ -28,4 +28,6 @@ check('fullscreen 1920x1080 video recorded and review opened',
 # photo overlay open check
 key('super', 'shift', 's'); wait(1.5)
 shot('f03-photo-overlay')
+check('capture layer opens again after a recording', layer_open())
+key('esc'); wait(0.4)
 check('app alive after fullscreen recording flow', alive(app))

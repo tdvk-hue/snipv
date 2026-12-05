@@ -4,7 +4,9 @@ Windows 11 Snipping Tool for GNOME on Wayland — same workflow, only better. Ru
 
 ![Editor with arrows, numbered steps, a box, highlighter, text and a blurred area](docs/screenshots/editor-drawing-tools.png)
 
-- **Win + Shift + S** freezes the screen: pick a Rectangle, Window, Full screen or Freeform area.
+- **Win + Shift + S** freezes the screen and floats a capture bar above everything, the way
+  GNOME's own screenshot tool does (no window opens): pick a Rectangle, Window, Full screen
+  or Freeform area.
 - The snip opens in the editor, is copied to the clipboard and saved to `Pictures/Screenshots`.
 - Mark it up: pen, highlighter, eraser, arrows / lines / boxes / ovals / numbered steps, text,
   blur or pixelate private details, crop, colour picker. Shapes can be adjusted afterwards.

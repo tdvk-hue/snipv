@@ -8,6 +8,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {Glass} from './glass.js';
+import {CaptureOverlay} from './overlay.js';
 
 Gio._promisify(Shell.Screenshot.prototype, 'screenshot_stage_to_content');
 Gio._promisify(Shell.Screenshot, 'composite_to_stream');
@@ -26,6 +27,9 @@ const IFACE = `
       <arg type="s" direction="out" name="png_path"/>
       <arg type="d" direction="out" name="scale"/>
       <arg type="a(iiiiss)" direction="out" name="windows"/>
+    </method>
+    <method name="BeginCapture">
+      <arg type="s" direction="in" name="kind"/>
     </method>
     <method name="SetGlass">
       <arg type="a(dddddd)" direction="in" name="panes"/>
@@ -46,6 +50,12 @@ export default class SnipVBridge extends Extension {
     enable() {
         this._settings = this.getSettings(SCHEMA);
         this._glass = new Glass(this._settings);
+        // The capture screen: a Shell layer, not a window (see overlay.js).
+        this._overlay = new CaptureOverlay({
+            settings: this._settings,
+            runtimeDir: GLib.build_filenamev([GLib.get_user_runtime_dir(), 'snipv']),
+            sendToApp: args => this._startUi(args),
+        });
         this._uiOwner = null;
         this._recArea = null;
         this._glassWin = null;
@@ -89,7 +99,9 @@ export default class SnipVBridge extends Extension {
             this._settings,
             Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
             Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
-            () => this._launchCapture(),
+            // Straight into the capture layer: no round trip through the app, so it is
+            // on screen the moment the key is pressed.
+            () => this._overlay?.open('photo', false),
         );
         Main.wm.addKeybinding(
             'snipv-video-shortcut',
@@ -120,6 +132,8 @@ export default class SnipVBridge extends Extension {
         }
         global.display.disconnectObject(this);
         global.get_window_actors().forEach(a => a.meta_window.disconnectObject(this));
+        this._overlay?.destroy();
+        this._overlay = null;
         this._glass?.destroy();
         this._glass = null;
         if (this._watchId) {
@@ -157,7 +171,7 @@ export default class SnipVBridge extends Extension {
                 return false;
             win._snippitSeen = true;
             win.disconnectObject(this);
-            if (what === 'other' || what === 'Snippit Capture')
+            if (what === 'other')
                 return true;
             if (what === 'Snippit Recording') {
                 this._parkRecordingBar(win);
@@ -292,6 +306,11 @@ export default class SnipVBridge extends Extension {
         win.disconnectObject(this);
     }
 
+    // The app asks for the capture screen (its New button, after any delay).
+    BeginCapture(kind) {
+        this._overlay?.open(kind === 'video' ? 'video' : 'photo', true);
+    }
+
     SetGlass(panes) {
         this._glass?.setRects(panes ?? []);
     }
@@ -380,27 +399,10 @@ export default class SnipVBridge extends Extension {
         }
     }
 
-    _launchCapture() {
-        if (this._uiOwner) {
-            Gio.DBus.session.call(
-                UI_APP_ID,
-                UI_APP_PATH,
-                'org.freedesktop.Application',
-                'Activate',
-                new GLib.Variant('(a{sv})', [{}]),
-                null,
-                Gio.DBusCallFlags.NONE,
-                1000,
-                null,
-                null,
-            );
-            return;
-        }
-        this._startUi(['--capture']);
-    }
-
     _startUi(args) {
-        const bin = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'snipv']);
+        // SNIPV_BIN lets the test tool (tools/headless) run the freshly built app.
+        const bin = GLib.getenv('SNIPV_BIN') ??
+            GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'snipv']);
         if (!GLib.file_test(bin, GLib.FileTest.IS_EXECUTABLE))
             return;
         try {

@@ -1,6 +1,6 @@
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use snipv_core::{RecordArea, WindowRect};
+use snipv_core::RecordArea;
 use std::cell::RefCell;
 use std::process::Command;
 use std::rc::Rc;
@@ -9,13 +9,6 @@ const BUS: &str = "local.SnipV.Shell";
 const PATH: &str = "/local/SnipV/Shell";
 const SCREENCAST_BUS: &str = "org.gnome.Shell.Screencast";
 const SCREENCAST_PATH: &str = "/org/gnome/Shell/Screencast";
-
-#[derive(Debug, Clone)]
-pub struct StageCapture {
-    pub png_path: String,
-    pub scale: f64,
-    pub windows: Vec<WindowRect>,
-}
 
 #[derive(Clone)]
 pub struct ShellBridge {
@@ -31,46 +24,6 @@ impl ShellBridge {
 
     pub fn disconnected() -> Self {
         Self { bus: None }
-    }
-
-    /// Asks the GNOME Shell 50/51 bridge to capture the compositor stage silently
-    /// (zero portal dialog, zero orange recording indicator) and list open windows.
-    pub fn capture_stage(&self) -> Option<StageCapture> {
-        let bus = self.bus.as_ref()?;
-        let reply = bus
-            .call_sync(
-                Some(BUS),
-                PATH,
-                BUS,
-                "CaptureStage",
-                None,
-                Some(glib::VariantTy::new("(sda(iiiiss))").unwrap()),
-                gio::DBusCallFlags::NO_AUTO_START,
-                2500,
-                gio::Cancellable::NONE,
-            )
-            .ok()?;
-        let (png_path, scale, raw_windows): (
-            String,
-            f64,
-            Vec<(i32, i32, i32, i32, String, String)>,
-        ) = reply.get()?;
-        let windows = raw_windows
-            .into_iter()
-            .map(|(x, y, w, h, title, app_id)| WindowRect {
-                x,
-                y,
-                w,
-                h,
-                title,
-                app_id,
-            })
-            .collect();
-        Some(StageCapture {
-            png_path,
-            scale: if scale > 0.1 { scale } else { 1.0 },
-            windows,
-        })
     }
 
     pub fn set_glass(
@@ -134,6 +87,24 @@ impl ShellBridge {
             display.clipboard().set_text(text);
         }
         copy_bytes_fallback("text/plain;charset=utf-8", text.as_bytes())
+    }
+
+    /// Asks the Shell to show its capture layer (`kind`: "photo" or "video"). Returns false
+    /// if the Shell helper is not there to ask.
+    pub fn begin_capture(&self, kind: &str) -> bool {
+        let Some(bus) = &self.bus else { return false };
+        bus.call_sync(
+            Some(BUS),
+            PATH,
+            BUS,
+            "BeginCapture",
+            Some(&(kind,).to_variant()),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            1500,
+            gio::Cancellable::NONE,
+        )
+        .is_ok()
     }
 
     /// Tells the Shell bridge which part of the screen is about to be recorded (logical

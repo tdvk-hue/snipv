@@ -107,8 +107,6 @@ def has_win(title):
 def layout(title='Snippit'):
     time.sleep(0.4)          # the app refreshes the file every 150 ms
     p = os.environ['SNIPV_TEST_LAYOUT']
-    if title == 'Snippit Capture':
-        p = os.path.splitext(p)[0] + '.capture.json'
     with open(p) as f:
         return json.load(f)
 
@@ -162,3 +160,21 @@ def snip(x0=420, y0=260, x1=1300, y1=800):
 def check(label, ok, detail=''):
     say(('PASS ' if ok else 'FAIL ') + label + (f'  [{detail}]' if detail else ''))
     return ok
+
+
+def bar_buttons():
+    """{name: (x, y, w, h)} of the capture bar's buttons (drawn by the Shell, not a window)."""
+    rows = call('local.SnipV.Test', '/local/SnipV/Test', 'local.SnipV.Test', 'Controls').unpack()[0]
+    return {r[0]: r[1:] for r in rows}
+
+def click_bar(name):
+    """Clicks a capture-bar button: 'Rectangle', 'Window', 'Full screen', 'Freeform',
+    'Take a picture', 'Record a video', "Record the PC's sound", 'Record the microphone', 'Cancel'."""
+    b = bar_buttons()
+    if name not in b:
+        raise RuntimeError(f'no capture-bar button {name!r}: {sorted(b)}')
+    x, y, w, h = b[name]
+    click(x + w / 2, y + h / 2); time.sleep(0.3)
+
+def layer_open():
+    return 'Cancel' in bar_buttons()

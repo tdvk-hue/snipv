@@ -5,14 +5,19 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
+import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const IFACE = `
 <node>
   <interface name="local.SnipV.Test">
     <method name="Windows">
       <arg type="a(siiiib)" direction="out" name="windows"/>
+    </method>
+    <method name="Controls">
+      <arg type="a(siiii)" direction="out" name="controls"/>
     </method>
     <method name="Maximize">
       <arg type="s" direction="in" name="title"/>
@@ -59,6 +64,25 @@ export default class SnippitTestHelper extends Extension {
             const r = w.get_frame_rect();
             return [w.get_title() ?? '', r.x, r.y, r.width, r.height, w.is_maximized?.() ?? false];
         });
+    }
+
+    // Every visible, named button the Shell itself draws above the windows (the capture
+    // bar lives there), with where it is on screen.
+    Controls() {
+        const out = [];
+        const walk = actor => {
+            if (!actor.mapped)
+                return;
+            if (actor instanceof St.Button && actor.accessible_name) {
+                const [x, y] = actor.get_transformed_position();
+                const [w, h] = actor.get_transformed_size();
+                if (actor.get_paint_opacity() > 0)
+                    out.push([actor.accessible_name, Math.round(x), Math.round(y), Math.round(w), Math.round(h)]);
+            }
+            actor.get_children().forEach(walk);
+        };
+        walk(Main.layoutManager.screenshotUIGroup ?? Main.uiGroup);
+        return out;
     }
 
     Maximize(title, on) {

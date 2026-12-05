@@ -17,13 +17,13 @@ reasonably possible.
 |---|---|---|
 | `snipv-core` | `crates/snipv-core` | Pure Rust, no UI. Pixels (crop, blur, pixelate, freeform mask), drawing items (`Annotation`), document + undo/redo (`SnipDocument`), pure-Rust pointer/crop/undo state machine (`interaction.rs` / `EditorSession`), OCR TSV + sensitive-data detection (`ocr.rs`), recording geometry/trim/ffmpeg builders (`recording.rs`), geometry (crop handles, Shift snapping, viewport), settings. Fully unit-tested; put logic here whenever it does not need GTK. |
 | `snipv-ui` | `crates/snipv-ui` | Rust + GTK4 app (`snipv`). Capture screen, editor, video review, rendering, D-Bus calls. |
-| Shell bridge | `extension/snipv@thomasdavik` | The only JavaScript, because GNOME Shell extensions must be JS. Hotkeys (`Win+Shift+S` and `Win+Shift+R`), silent screen grab, window list, glass blur, clipboard, and placing the recording bar (only the compositor can place a window). Keep it thin; never move app logic here. Note: on Wayland a window is announced before it has an app id or title, so the bridge identifies windows when those arrive (`_trackWindow`). |
+| Shell bridge | `extension/snipv@thomasdavik` | The only JavaScript, because GNOME Shell extensions must be JS. Hotkeys (`Win+Shift+S` and `Win+Shift+R`), **the capture screen itself (`overlay.js` + `stylesheet.css`)**, glass blur, clipboard, and placing the recording bar. It holds exactly what only the compositor can do; what happens with a snip or recording is the Rust app's job. Never move app logic here. Note: on Wayland a window is announced before it has an app id or title, so the bridge identifies windows when those arrive (`_trackWindow`). |
 | Test tool | `tools/headless` | Invisible GNOME Shell + real pointer/keyboard driver that aims by name + scenarios. See "Checking your work". |
 | README pictures | `docs/screenshots` | The only PNGs in Git (`.gitignore` exception). Taken by the test tool; refresh them from `_work/headless/` after a visible change. |
 
 ### `snipv-ui` files
 - `main.rs` — start-up, single-instance handling, `start_capture(use_delay, kind)`, `--open` (pictures and videos), `--capture-video`, and the headless `--render-preview` screenshot mode.
-- `capture_overlay.rs` — the frozen full-screen capture screen with Photo/Video switch, mode bar (Rectangle · Window · Full screen · Freeform), and System Audio / Microphone toggles.
+- (The capture screen is **not** in the app: see `extension/.../overlay.js` and the "Capture" rules below.)
 - `recorder.rs` — screen recording controller (`org.gnome.Shell.Screencast` D-Bus + `pw-record` PipeWire audio + `ffmpeg` muxing), the floating recording bar, and `VideoReviewBox` (`gtk::Video`, one trim track with two handles, Save trimmed copy, Save as GIF, Copy, Show in folder, Share).
 - `editor_window.rs` — the editor: toolbar, photo/video `gtk::Stack`, menus, shortcuts, undo/redo policy (`step_history`), copy/save/open/share/print, Text actions OCR overlay, toasts, status bar.
 - `canvas.rs` — the drawing area: delegates pointer/drag/crop/undo to `EditorSession`, renders annotations/selection handles/crop frame/live OCR word highlights cleanly without holding `RefCell` borrows across GTK calls.
@@ -42,7 +42,12 @@ reasonably possible.
 - Undo snapshots share the screenshot pixels (`Arc<RgbaBuffer>`); only a crop stores new pixels. Do not go back to copying the picture per step (a 4K capture is 33 MB).
 - Delete/Backspace only removes the selected item when the selection is visible.
 
-**Capture**
+**Capture** (`extension/snipv@thomasdavik/overlay.js`)
+- **The capture screen is a layer of the Shell, never a window.** It works the way GNOME's own screenshot tool does (`js/ui/screenshot.js`): grab the stage into a texture, show it frozen in `Main.layoutManager.screenshotUIGroup`, take a modal grab, cut the chosen part out of the same texture. Only the compositor can float above everything (top bar, menus, full-screen apps) without a window opening, animating in, taking focus or showing up in Alt+Tab. The first versions did this with a full-screen GTK window showing a screenshot; on a real screen that looks and feels like "a photo of the desktop opens in a window", and it must not come back.
+- The hotkey opens the layer directly in the Shell, with no round trip through the app. The app only asks for it (`BeginCapture` on the bridge) from its New button.
+- The layer hands its result to the app on the command line: `--shell-snip <png> [--shell-polygon <json>]`, `--shell-record x y w h sys mic stageW stageH` (all zero size = whole screen), `--shell-cancel` (only when the app asked for the capture). Coordinates are logical pixels; the PNG is in physical pixels.
+- Shell API facts learned the hard way (GNOME 51): `Main.pushModal` returns a grab with no `get_seat_state`; the pointer shape is set with `actor.set_cursor_type(Clutter.CursorType.…)`, not on the display; stopping a press/release event on a parent cancels its `St.Button` children's `clicked` (filter by `stage.get_event_actor(ev)` instead); a `BindConstraint` size is not applied until the next layout, so use `global.stage.width/height`; an `async` handler's failure only logs "Unhandled promise rejection", so wrap it and always release the layer.
+- Last capture mode and the sound toggles live in the extension's GSettings (`capture-mode`, `record-system-audio`, `record-mic`).
 - Hotkey = instant, never delayed. The delay (next to New) applies only to the New button.
 - A new snip is copied and saved to Screenshots automatically (both can be turned off under ⋯).
 - If the screen cannot be grabbed (bridge not loaded yet), show the notice picture or keep the current picture. Never show, copy or save a fake screenshot.
@@ -69,6 +74,9 @@ reasonably possible.
 
 **Quick redact** (`ocr.rs`)
 - When unsure, hide it: wrongly hiding something is harmless, missing a phone number is not. Dates (`05.12.2026`, `2026-12-05`) and real IP addresses are left alone, but four dotted pairs (`22.33.44.55`) are a phone number. `ocr_tests.rs` lists the formats that must be caught and those that must not.
+
+**What a headless screenshot cannot tell you**
+- A still picture of a full-screen window showing a screenshot is identical to a real overlay. Whether something is a window, animates in, steals focus or appears in Alt+Tab is invisible in stills. Check that kind of thing by asking the Shell (`windows()` in `drv.py`: `scenario_capture_layer.py` asserts no window is created) and by reasoning about how it would feel on a real screen.
 
 **Never panic** (the release build aborts on panic)
 - `clamp(min, max)` panics when `min > max`. With sizes that depend on the picture or a drag, use `snipv_core::clamp_safe` or `.max().min()`. (A 1–25 px arrow used to kill the app this way.)
@@ -117,6 +125,7 @@ Nothing shows on the TV and the real session's settings are untouched.
 ```
 tools/headless/run.sh python3 tools/headless/scenario_draw_crop_undo.py
 tools/headless/run.sh python3 tools/headless/scenario_crop_fills.py
+tools/headless/run.sh python3 tools/headless/scenario_capture_layer.py
 tools/headless/run.sh python3 tools/headless/scenario_window_fit.py
 tools/headless/run.sh python3 tools/headless/scenario_menus_text.py
 tools/headless/run.sh python3 tools/headless/scenario_record_trim.py        # THEME=light|dark
@@ -136,6 +145,8 @@ reports where windows are and can maximize, move or resize one. `drv.py` builds 
 of the picture), `at(name)`, `img(fx, fy)`, `state()` (window size, zoom, picture size,
 maximized, video or photo), `maximize()`, `move_win()`, `resize_win()`, `snip()`,
 `check(label, ok)`. Give a widget a name with `set_widget_name` if it has no tooltip.
+The capture bar is drawn by the Shell, so it has its own helpers: `click_bar('Window')`,
+`bar_buttons()`, `layer_open()`.
 
 This tool is how the short-arrow crash, the dead recording start, the dead system-sound
 capture, the bridge never recognising its windows, the crop handle hidden under the Cancel
@@ -149,8 +160,6 @@ GTK_A11Y=none dbus-run-session -- bash -c '
   sleep 2.5; export WAYLAND_DISPLAY=snipv-test
   target/release/snipv --render-preview /tmp/out.png --dark                  # editor
   target/release/snipv --render-preview /tmp/out.png --light --crop          # crop mode
-  target/release/snipv --render-preview /tmp/out.png --dark --overlay        # photo capture screen
-  target/release/snipv --render-preview /tmp/out.png --dark --video-overlay  # video capture screen
   target/release/snipv --render-preview /tmp/out.png --dark --recording-bar  # floating rec bar
   target/release/snipv --render-preview /tmp/out.png --dark --text-actions   # OCR overlay + bar
   target/release/snipv --render-preview /tmp/out.png --dark --tool a --menu shapes

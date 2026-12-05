@@ -1,0 +1,86 @@
+/* Snippit capture layer (overlay.js). Colours mirror the --sv-* tokens in
+   crates/snipv-ui/src/theme.rs so the capture bar and the editor look like one product.
+   Dark is the default; `.snippit-light` switches to the light values. */
+
+.snippit-dim { background-color: rgba(0, 0, 0, 0.44); }
+
+.snippit-frame {
+  border: 1.5px solid rgba(255, 255, 255, 0.98);
+  box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.28);
+}
+
+.snippit-bar {
+  border-radius: 13px;
+  padding: 5px;
+  spacing: 2px;
+  background-color: #25262C;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  color: #ECEEF2;
+  font-size: 13px;
+  font-weight: 600;
+}
+.snippit-bar.snippit-light {
+  background-color: #FFFFFF;
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
+  color: #1B1F26;
+}
+
+.snippit-seg {
+  border-radius: 9px;
+  padding: 2px;
+  spacing: 2px;
+  background-color: rgba(255, 255, 255, 0.09);
+}
+.snippit-light .snippit-seg { background-color: rgba(15, 23, 42, 0.07); }
+
+.snippit-sep {
+  width: 1px;
+  margin: 7px 5px;
+  background-color: rgba(255, 255, 255, 0.12);
+}
+.snippit-light .snippit-sep { background-color: rgba(15, 23, 42, 0.12); }
+
+.snippit-btn {
+  min-height: 34px;
+  padding: 0 12px 0 9px;
+  border-radius: 8px;
+  color: #ECEEF2;
+  transition-duration: 110ms;
+}
+.snippit-btn-icon { padding: 0 7px; }
+.snippit-seg .snippit-btn { min-height: 30px; border-radius: 7px; }
+.snippit-btn-box { spacing: 7px; }
+.snippit-btn:hover { background-color: rgba(255, 255, 255, 0.09); }
+.snippit-btn:active { background-color: rgba(255, 255, 255, 0.14); }
+.snippit-btn:checked {
+  background-color: rgba(77, 141, 255, 0.24);
+  color: #D6E5FF;
+}
+.snippit-light .snippit-btn { color: #1B1F26; }
+.snippit-light .snippit-btn:hover { background-color: rgba(15, 23, 42, 0.07); }
+.snippit-light .snippit-btn:active { background-color: rgba(15, 23, 42, 0.12); }
+.snippit-light .snippit-btn:checked {
+  background-color: rgba(36, 99, 219, 0.14);
+  color: #1A4FB5;
+}
+
+.snippit-hint {
+  padding: 5px 13px;
+  border-radius: 999px;
+  background-color: rgba(18, 19, 24, 0.78);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.snippit-badge {
+  padding: 4px 9px;
+  border-radius: 7px;
+  background-color: rgba(20, 23, 33, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: rgba(245, 247, 252, 0.98);
+  font-size: 12px;
+  font-weight: 700;
+}

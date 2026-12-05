@@ -4,7 +4,7 @@
 - **Purpose:** Byte-for-byte Windows 11 Snipping Tool behavior on Linux (GNOME Wayland, 4K @ 125% scaling) — improved with blur/pixelate redaction, step badges, color picker, and seamless ClipV integration.
 - **Start here:** `docs/ARCHITECTURE.md` — the map of the code, the behaviour and design rules that must not regress, and the Windows-parity checklist (what is done, what is missing). Update it when you change behaviour.
 - **Goal:** every feature of Windows 11 Snipping Tool as a minimum, same workflow and behaviour, only better. Simple and friendly; undo and the drawing tools matter most to Thomas.
-- **Architecture:** Maximum Rust (`snipv-core`, `snipv-ui`), with only a paper-thin GNOME Shell 50/51 bridge (`extension/snipv@thomasdavik/`) for global `Super+Shift+S`, instant silent stage capture (`Shell.Screenshot`), window frame enumeration, Dual Kawase frosted glass, and clipboard handoff.
+- **Architecture:** Maximum Rust (`snipv-core`, `snipv-ui`) plus a GNOME Shell 50/51 bridge (`extension/snipv@thomasdavik/`) that holds only what the compositor must do: the global hotkeys (`Super+Shift+S`, `Super+Shift+R`), **the capture screen itself as a Shell layer floating above everything (like GNOME's own screenshot tool; never an app window)**, frosted glass, clipboard handoff and placing the recording bar. What happens with a snip or recording is the Rust app's job.
 - **Privacy & Security:**
   - Zero network access. All capture, annotation, and redaction happen locally.
   - Never put secrets, keys, tokens, or personal data in git-tracked files.

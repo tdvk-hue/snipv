@@ -1,5 +1,4 @@
 mod canvas;
-mod capture_overlay;
 mod editor_window;
 mod icons;
 mod recorder;
@@ -7,10 +6,6 @@ mod render;
 mod shell;
 mod theme;
 
-use capture_overlay::{
-    CaptureOutcome, build_overlay_preview_widget, build_video_overlay_preview_widget,
-    show_capture_overlay,
-};
 use editor_window::{EditorWindow, sample_annotated_document};
 use gtk::prelude::*;
 use gtk::{gio, glib, gsk};
@@ -18,10 +13,11 @@ use recorder::{
     RecordingHandle, build_recording_bar_preview, default_video_dir, show_recording_bar,
     start_recording,
 };
-use render::{generate_sample_desktop_rgba, generate_setup_notice_rgba, load_rgba_from_file};
+use render::{generate_setup_notice_rgba, load_rgba_from_file};
 use shell::ShellBridge;
 use snipv_core::{
-    CaptureKind, RecordingAudio, RectI, RgbaBuffer, SnipDocument, SnipSettings, ToolKind,
+    CaptureKind, RecordArea, RecordingAudio, RectI, SnipDocument, SnipSettings, ToolKind,
+    freeform_mask_crop, stage_rect_to_logical,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -73,20 +69,15 @@ fn main() -> glib::ExitCode {
     }
 
     let background = args.iter().any(|a| a == "--background");
-    let open_path = args
-        .iter()
-        .position(|a| a == "--open")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
     let capture_arg = args.iter().any(|a| a == "--capture");
     let capture_video_arg = args.iter().any(|a| a == "--capture-video");
 
-    // `--open` and `--capture-video` forward to the primary instance via GApplication.
-    if !background
-        && !capture_video_arg
-        && open_path.is_none()
-        && activate_running(APP_ID, capture_arg, None)
-    {
+    // A plain start (no arguments, or just `--capture`) only needs to poke the running copy.
+    // Everything else (`--open`, `--capture-video`, the `--shell-…` results from the capture
+    // layer) carries information and is forwarded whole by GApplication below.
+    let _ = capture_video_arg;
+    let plain_start = args.iter().all(|a| a == "--capture");
+    if !background && plain_start && activate_running(APP_ID, capture_arg, None) {
         return glib::ExitCode::SUCCESS;
     }
 
@@ -139,6 +130,33 @@ fn main() -> glib::ExitCode {
                         ui.open_file(&full.to_string_lossy());
                         return glib::ExitCode::SUCCESS;
                     }
+                }
+                // What the Shell's capture layer hands back (see extension/overlay.js).
+                let arg_after = |flag: &str| {
+                    cmd_args
+                        .iter()
+                        .position(|a| a == flag)
+                        .and_then(|i| cmd_args.get(i + 1))
+                        .cloned()
+                };
+                if let Some(png) = arg_after("--shell-snip") {
+                    ui.snip_from_shell(&png, arg_after("--shell-polygon").as_deref());
+                    return glib::ExitCode::SUCCESS;
+                }
+                if let Some(pos) = cmd_args.iter().position(|a| a == "--shell-record") {
+                    let nums: Vec<i32> = cmd_args[pos + 1..]
+                        .iter()
+                        .take(8)
+                        .filter_map(|a| a.parse().ok())
+                        .collect();
+                    if let [x, y, w, h, sys, mic, stage_w, stage_h] = nums[..] {
+                        ui.record_from_shell((x, y, w, h), sys != 0, mic != 0, (stage_w, stage_h));
+                    }
+                    return glib::ExitCode::SUCCESS;
+                }
+                if cmd_args.iter().any(|a| a == "--shell-cancel") {
+                    ui.capture_cancelled();
+                    return glib::ExitCode::SUCCESS;
                 }
                 if cmd_args.iter().any(|a| a == "--capture-video") {
                     ui.start_capture(false, CaptureKind::Video);
@@ -218,7 +236,8 @@ struct SnipVApp {
     settings: Rc<RefCell<SnipSettings>>,
     dyn_css: gtk::CssProvider,
     editor: RefCell<Option<Rc<EditorWindow>>>,
-    capturing: Rc<RefCell<bool>>,
+    /// The editor was hidden so it would not be in the picture; bring it back on cancel.
+    editor_hidden_for_capture: std::cell::Cell<bool>,
     /// Set while the screen is being recorded.
     recording: RefCell<Option<RecordingHandle>>,
 }
@@ -238,7 +257,7 @@ impl SnipVApp {
             settings,
             dyn_css,
             editor: RefCell::new(None),
-            capturing: Rc::new(RefCell::new(false)),
+            editor_hidden_for_capture: std::cell::Cell::new(false),
             recording: RefCell::new(None),
         })
     }
@@ -284,7 +303,7 @@ impl SnipVApp {
             .and_then(|e| e.to_str())
             .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "webm" | "mkv" | "mov"));
         if is_video {
-            let placeholder = RgbaBuffer::new_empty(64, 64);
+            let placeholder = snipv_core::RgbaBuffer::new_empty(64, 64);
             let ed = self.ensure_editor(SnipDocument::new(placeholder));
             ed.load_video(p);
             return;
@@ -298,8 +317,11 @@ impl SnipVApp {
         }
     }
 
+    /// Asks the Shell to show its capture layer (see `extension/overlay.js`). The capture
+    /// screen is not a window of ours: only the compositor can float above everything.
+    ///
     /// `use_delay`: true for the editor's New button (honours the chosen delay, so a menu can
-    /// be opened first); false for the Win+Shift+S / Win+Shift+R hotkey, which is always instant.
+    /// be opened first); false for a hotkey or command, which is always instant.
     fn start_capture(self: &Rc<Self>, use_delay: bool, kind: CaptureKind) {
         // Win+Shift+R while recording = stop and save (the same key starts and stops).
         if kind == CaptureKind::Video {
@@ -309,21 +331,12 @@ impl SnipVApp {
                 return;
             }
         }
-        if *self.capturing.borrow() {
-            return;
-        }
-        *self.capturing.borrow_mut() = true;
 
-        // Hide existing editor temporarily so it doesn't appear inside the stage capture
-        let editor_was_visible = self
-            .editor
-            .borrow()
-            .as_ref()
-            .is_some_and(|ed| ed.win.is_visible());
-        if editor_was_visible {
-            if let Some(ed) = self.editor.borrow().as_ref() {
-                ed.win.set_visible(false);
-            }
+        // Keep the editor out of the picture.
+        let editor = self.editor.borrow().clone();
+        if let Some(ed) = editor.filter(|ed| ed.win.is_visible()) {
+            ed.win.set_visible(false);
+            self.editor_hidden_for_capture.set(true);
         }
 
         let me = Rc::clone(self);
@@ -333,125 +346,121 @@ impl SnipVApp {
             0
         };
         let run = move || {
-            let Some(cap) = me.shell.capture_stage() else {
-                *me.capturing.borrow_mut() = false;
-                // No fake screenshot: if a picture is already open, keep it; otherwise show
-                // a plain notice. Neither is copied or saved.
-                if let Some(ed) = me.editor.borrow().as_ref() {
-                    ed.present();
-                    ed.show_toast("Could not grab the screen · log out and in once to finish setup");
-                    return;
-                }
-                let notice =
-                    generate_setup_notice_rgba(resolve_is_dark(me.settings.borrow().theme));
-                let ed = me.ensure_editor(SnipDocument::new(notice.clone()));
-                ed.load_picture(notice);
+            let kind_name = if kind == CaptureKind::Video { "video" } else { "photo" };
+            if me.shell.begin_capture(kind_name) {
                 return;
-            };
-
-            let stage_path = PathBuf::from(&cap.png_path);
-            let loaded = load_rgba_from_file(&stage_path);
-            let _ = std::fs::remove_file(&stage_path);
-            let Ok(stage_buf) = loaded else {
-                *me.capturing.borrow_mut() = false;
+            }
+            // The Shell helper is not loaded (first install, before logging out and in).
+            // No fake screenshot: keep the current picture, or show a plain notice.
+            me.editor_hidden_for_capture.set(false);
+            if let Some(ed) = me.editor.borrow().as_ref() {
+                ed.present();
+                ed.show_toast("Could not grab the screen · log out and in once to finish setup");
                 return;
-            };
-
-            let (is_dark, mode, delay_secs, init_audio) = {
-                let s = me.settings.borrow();
-                (
-                    resolve_is_dark(s.theme),
-                    s.last_capture_mode,
-                    s.delay_secs,
-                    RecordingAudio {
-                        system: s.record_system_audio,
-                        mic: s.record_mic_audio,
-                    },
-                )
-            };
-            let me_done = Rc::clone(&me);
-            show_capture_overlay(
-                &me.app,
-                stage_buf,
-                cap.windows,
-                cap.scale,
-                kind,
-                mode,
-                delay_secs,
-                init_audio,
-                is_dark,
-                Rc::new(move |outcome, chosen_mode, _chosen_delay, chosen_audio| {
-                    *me_done.capturing.borrow_mut() = false;
-                    {
-                        let mut s = me_done.settings.borrow_mut();
-                        s.last_capture_mode = chosen_mode;
-                        s.record_system_audio = chosen_audio.system;
-                        s.record_mic_audio = chosen_audio.mic;
-                        let _ = s.save();
-                    }
-                    match outcome {
-                        Some(CaptureOutcome::Photo(buf)) => {
-                            let ed = me_done.ensure_editor(SnipDocument::new(buf.clone()));
-                            ed.load_capture(buf);
-                        }
-                        Some(CaptureOutcome::Video { area, audio }) => {
-                            let dest_dir =
-                                default_video_dir(&me_done.settings.borrow().video_save_dir);
-                            me_done.shell.set_recording_area(area);
-                            match start_recording(&me_done.shell, area, audio, dest_dir) {
-                                Ok(rec) => {
-                                    let me_rec = Rc::clone(&me_done);
-                                    let handle = show_recording_bar(
-                                        &me_done.app,
-                                        rec,
-                                        is_dark,
-                                        move |path, err| {
-                                            *me_rec.recording.borrow_mut() = None;
-                                            if let Some(p) = path {
-                                                // The picture pane stays empty behind the
-                                                // video; never a made-up screenshot.
-                                                let blank = snipv_core::RgbaBuffer::new_empty(64, 36);
-                                                let ed =
-                                                    me_rec.ensure_editor(SnipDocument::new(blank));
-                                                ed.load_video(&p);
-                                            } else if let Some(msg) = err {
-                                                me_rec.tell(&msg);
-                                            } else if editor_was_visible {
-                                                if let Some(ed) = me_rec.editor.borrow().as_ref() {
-                                                    ed.present();
-                                                }
-                                            }
-                                        },
-                                    );
-                                    *me_done.recording.borrow_mut() = Some(handle);
-                                }
-                                Err(msg) => {
-                                    eprintln!("snipv start recording failed: {msg}");
-                                    if editor_was_visible {
-                                        if let Some(ed) = me_done.editor.borrow().as_ref() {
-                                            ed.present();
-                                        }
-                                    }
-                                    me_done.tell("The screen recording could not start");
-                                }
-                            }
-                        }
-                        None => {
-                            if editor_was_visible {
-                                if let Some(ed) = me_done.editor.borrow().as_ref() {
-                                    ed.present();
-                                }
-                            }
-                        }
-                    }
-                }),
-            );
+            }
+            let notice = generate_setup_notice_rgba(resolve_is_dark(me.settings.borrow().theme));
+            let ed = me.ensure_editor(SnipDocument::new(notice.clone()));
+            ed.load_picture(notice);
         };
 
         if delay > 0 {
             glib::timeout_add_local_once(Duration::from_secs(delay as u64), run);
         } else {
-            glib::timeout_add_local_once(Duration::from_millis(80), run);
+            // A moment for the hidden editor to really be gone from the screen.
+            glib::timeout_add_local_once(Duration::from_millis(60), run);
+        }
+    }
+
+    /// The capture layer was closed without choosing anything.
+    fn capture_cancelled(&self) {
+        if self.editor_hidden_for_capture.replace(false) {
+            if let Some(ed) = self.editor.borrow().as_ref() {
+                ed.present();
+            }
+        }
+    }
+
+    /// The Shell cut the chosen area out of the frozen screen and saved it as `png`
+    /// (and, for a freeform snip, the outline as a list of points in `polygon_json`).
+    fn snip_from_shell(self: &Rc<Self>, png: &str, polygon_json: Option<&str>) {
+        self.editor_hidden_for_capture.set(false);
+        let png_path = PathBuf::from(png);
+        let loaded = load_rgba_from_file(&png_path);
+        let _ = std::fs::remove_file(&png_path);
+        let polygon: Option<Vec<(f64, f64)>> = polygon_json.and_then(|file| {
+            let text = std::fs::read_to_string(file).ok();
+            let _ = std::fs::remove_file(file);
+            serde_json::from_str(&text?).ok()
+        });
+        let Ok(mut buf) = loaded else {
+            self.tell("The snip could not be read");
+            return;
+        };
+        if let Some(points) = polygon.filter(|p| p.len() >= 3) {
+            // Everything outside the drawn outline becomes see-through.
+            if let Some((masked, _)) = freeform_mask_crop(&buf, &points) {
+                buf = masked;
+            }
+        }
+        let ed = self.ensure_editor(SnipDocument::new(buf.clone()));
+        ed.load_capture(buf);
+    }
+
+    /// The Shell reports the area to record (logical pixels; all zero = the whole screen).
+    fn record_from_shell(
+        self: &Rc<Self>,
+        (x, y, w, h): (i32, i32, i32, i32),
+        system: bool,
+        mic: bool,
+        (stage_w, stage_h): (i32, i32),
+    ) {
+        let editor_was_visible = self.editor_hidden_for_capture.replace(false);
+        if self.recording.borrow().is_some() {
+            return;
+        }
+        let area: Option<RecordArea> = (w > 0 && h > 0).then(|| {
+            // Already logical pixels: this only tidies it (inside the screen, even size).
+            stage_rect_to_logical(
+                RectI::new(x, y, w, h),
+                1.0,
+                stage_w.max(1) as u32,
+                stage_h.max(1) as u32,
+            )
+        });
+        let audio = RecordingAudio { system, mic };
+        let is_dark = resolve_is_dark(self.settings.borrow().theme);
+        let dest_dir = default_video_dir(&self.settings.borrow().video_save_dir);
+        self.shell.set_recording_area(area);
+        match start_recording(&self.shell, area, audio, dest_dir) {
+            Ok(rec) => {
+                let me_rec = Rc::clone(self);
+                let handle = show_recording_bar(&self.app, rec, is_dark, move |path, err| {
+                    *me_rec.recording.borrow_mut() = None;
+                    if let Some(p) = path {
+                        // The picture pane stays empty behind the video; never a made-up
+                        // screenshot.
+                        let blank = snipv_core::RgbaBuffer::new_empty(64, 36);
+                        let ed = me_rec.ensure_editor(SnipDocument::new(blank));
+                        ed.load_video(&p);
+                    } else if let Some(msg) = err {
+                        me_rec.tell(&msg);
+                    } else if editor_was_visible {
+                        if let Some(ed) = me_rec.editor.borrow().as_ref() {
+                            ed.present();
+                        }
+                    }
+                });
+                *self.recording.borrow_mut() = Some(handle);
+            }
+            Err(msg) => {
+                eprintln!("snipv start recording failed: {msg}");
+                if editor_was_visible {
+                    if let Some(ed) = self.editor.borrow().as_ref() {
+                        ed.present();
+                    }
+                }
+                self.tell("The screen recording could not start");
+            }
         }
     }
 }
@@ -467,6 +476,13 @@ fn render_preview_png(
     menu: Option<String>,
     tool: Option<String>,
 ) -> glib::ExitCode {
+    if overlay_mode || video_overlay_mode {
+        eprintln!(
+            "The capture screen is drawn by the Shell now (extension/overlay.js), not by this \
+             app. See it with: tools/headless/run.sh python3 tools/headless/scenario_capture_layer.py"
+        );
+        return glib::ExitCode::FAILURE;
+    }
     if let Err(e) = gtk::init() {
         eprintln!("gtk::init failed: {e}");
         return glib::ExitCode::FAILURE;
@@ -501,19 +517,6 @@ fn render_preview_png(
         bar.set_margin_start(20);
         bar.set_margin_end(20);
         bar.upcast()
-    } else if overlay_mode || video_overlay_mode {
-        let stage = generate_sample_desktop_rgba(1280, 800, is_dark);
-        let ov = if video_overlay_mode {
-            build_video_overlay_preview_widget(stage, RectI::new(160, 120, 740, 480), is_dark)
-        } else {
-            build_overlay_preview_widget(stage, RectI::new(160, 120, 740, 480), is_dark)
-        };
-        ov.set_size_request(EDITOR_W, EDITOR_H);
-        ov.set_margin_top(24);
-        ov.set_margin_bottom(24);
-        ov.set_margin_start(24);
-        ov.set_margin_end(24);
-        ov.upcast()
     } else {
         let (doc, crop_rect) = sample_annotated_document(is_dark, crop_mode);
         let ed = EditorWindow::new(

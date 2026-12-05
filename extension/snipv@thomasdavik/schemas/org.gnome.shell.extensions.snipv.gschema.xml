@@ -9,6 +9,18 @@
       <default>['&lt;Shift&gt;&lt;Super&gt;r']</default>
       <summary>Shortcut to start Snippit screen recording</summary>
     </key>
+    <key name="capture-mode" type="s">
+      <default>'rectangle'</default>
+      <summary>Capture mode used last: rectangle, window or freeform</summary>
+    </key>
+    <key name="record-system-audio" type="b">
+      <default>true</default>
+      <summary>Record the PC's sound with a screen recording</summary>
+    </key>
+    <key name="record-mic" type="b">
+      <default>false</default>
+      <summary>Record the microphone with a screen recording</summary>
+    </key>
     <key name="keep-resident" type="b">
       <default>true</default>
       <summary>Prewarm Snippit hidden at login so Super+Shift+S opens instantly</summary>
