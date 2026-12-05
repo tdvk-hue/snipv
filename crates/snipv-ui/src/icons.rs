@@ -45,7 +45,6 @@ pub enum Icon {
     ModeFullscreen,
     ModeFreeform,
     Timer,
-    NoFill,
     Share,
     Image,
     TextScan,
@@ -475,11 +474,6 @@ pub fn draw_icon(cr: &cairo::Context, kind: Icon) {
             poly(cr, &[(10.0, 11.2), (10.0, 8.0)], false);
             poly(cr, &[(8.2, 3.2), (11.8, 3.2)], false);
             poly(cr, &[(10.0, 3.2), (10.0, 5.2)], false);
-            let _ = cr.stroke();
-        }
-        Icon::NoFill => {
-            dot(cr, 10.0, 10.0, 6.2);
-            poly(cr, &[(5.6, 14.4), (14.4, 5.6)], false);
             let _ = cr.stroke();
         }
         Icon::Share => {

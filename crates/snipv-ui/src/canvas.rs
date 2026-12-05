@@ -495,6 +495,8 @@ impl EditorCanvas {
                     entry_ref.set_text(&existing);
                     box_ref.set_visible(true);
                     entry_ref.grab_focus();
+                    // Continue typing at the end instead of replacing the whole label.
+                    entry_ref.select_region(-1, -1);
                 } else if let Some(pt) = res.open_text_at {
                     *pending_ref.borrow_mut() = Some(PendingTextTarget::New(pt));
                     box_ref.set_margin_start(

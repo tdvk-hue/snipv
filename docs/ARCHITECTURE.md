@@ -17,12 +17,13 @@ reasonably possible.
 |---|---|---|
 | `snipv-core` | `crates/snipv-core` | Pure Rust, no UI. Pixels (crop, blur, pixelate, freeform mask), drawing items (`Annotation`), document + undo/redo (`SnipDocument`), pure-Rust pointer/crop/undo state machine (`interaction.rs` / `EditorSession`), OCR TSV + sensitive-data detection (`ocr.rs`), recording geometry/trim/ffmpeg builders (`recording.rs`), geometry (crop handles, Shift snapping, viewport), settings. Fully unit-tested; put logic here whenever it does not need GTK. |
 | `snipv-ui` | `crates/snipv-ui` | Rust + GTK4 app (`snipv`). Capture screen, editor, video review, rendering, D-Bus calls. |
-| Shell bridge | `extension/snipv@thomasdavik` | The only JavaScript, because GNOME Shell extensions must be JS. Hotkeys (`Win+Shift+S` and `Win+Shift+R`), silent screen grab, window list, glass blur, clipboard. Keep it thin; never move app logic here. |
+| Shell bridge | `extension/snipv@thomasdavik` | The only JavaScript, because GNOME Shell extensions must be JS. Hotkeys (`Win+Shift+S` and `Win+Shift+R`), silent screen grab, window list, glass blur, clipboard, and placing the recording bar (only the compositor can place a window). Keep it thin; never move app logic here. Note: on Wayland a window is announced before it has an app id or title, so the bridge identifies windows when those arrive (`_trackWindow`). |
+| Test tool | `tools/headless` | Invisible GNOME Shell + real pointer/keyboard driver + scenarios. See "Checking your work". |
 
 ### `snipv-ui` files
 - `main.rs` — start-up, single-instance handling, `start_capture(use_delay, kind)`, `--capture-video`, and the headless `--render-preview` screenshot mode.
 - `capture_overlay.rs` — the frozen full-screen capture screen with Photo/Video switch, mode bar (Rectangle · Window · Full screen · Freeform), and System Audio / Microphone toggles.
-- `recorder.rs` — 4K screen recording controller (`org.gnome.Shell.Screencast` D-Bus + `pw-record` PipeWire audio + `ffmpeg` muxing), frosted-glass floating Recording Bar, and `VideoReviewBox` (`gtk::Video`, trim sliders, Save trimmed MP4, Export GIF, Copy video link, Show in folder, Share).
+- `recorder.rs` — screen recording controller (`org.gnome.Shell.Screencast` D-Bus + `pw-record` PipeWire audio + `ffmpeg` muxing), the floating recording bar, and `VideoReviewBox` (`gtk::Video`, one trim track with two handles, Save trimmed copy, Save as GIF, Copy, Show in folder, Share).
 - `editor_window.rs` — the editor: toolbar, photo/video `gtk::Stack`, menus, shortcuts, undo/redo policy (`step_history`), copy/save/open/share/print, Text actions OCR overlay, toasts, status bar.
 - `canvas.rs` — the drawing area: delegates pointer/drag/crop/undo to `EditorSession`, renders annotations/selection handles/crop frame/live OCR word highlights cleanly without holding `RefCell` borrows across GTK calls.
 - `render.rs` — turns a document into pixels (screen, clipboard, file, print, optional snip border) and loads pictures.
@@ -51,6 +52,23 @@ reasonably possible.
 - Shift: straight pen/highlighter stroke, 15° steps for lines/arrows, square/circle for boxes/ovals.
 - Clicking the active tool again opens its options (as in Windows).
 
+**Text labels**
+- Text tool: a click on an existing label edits it (cursor at the end); a click on empty picture starts a new one. A click must never stack a second label on top of another. Select tool: click selects/moves, double-click edits.
+
+**Screen recording** (`recorder.rs`, `shell.rs`, bridge)
+- Win+Shift+R starts; Win+Shift+R again stops and saves. The same key, always.
+- The recording bar never reacts to the keyboard (it can hold focus; Enter/Esc typed for the app being recorded must not stop or discard). Discard takes two clicks. If the bar is closed by the system the recording is saved, never thrown away.
+- The bridge keeps the bar on top, on every workspace, parked just outside the recorded area (below, else above; bottom-centre for whole-screen), and hands keyboard focus back to the user's window.
+- Sound: `pw-record -P '{ stream.capture.sink = true }'` for the PC's sound (PipeWire has no `.monitor` targets), plain `pw-record` for the microphone. Each track is shifted by its measured start delay when muxing (`AudioTrack`). Recorders are started through `setpriv --pdeathsig INT` so they die with the app. The bar only shows a sound source while its recorder is really alive.
+- `org.gnome.Shell.Screencast` takes its options as `a{sv}`; build that tuple by hand (`Variant::tuple_from_iter`), `(…, opts).to_variant()` sends `v` and GNOME rejects it.
+- Exports (trimmed copy, GIF) never overwrite an earlier file (`unique_file_name`).
+- While a video is showing, picture-only shortcuts and actions do nothing to the hidden picture (`EditorWindow::is_video`). Space plays/pauses, Ctrl+C copies the video file. Play previews exactly the trimmed part.
+- A failure is always shown to the user (toast, or a desktop notification when no window is up), never only printed.
+
+**Never panic** (the release build aborts on panic)
+- `clamp(min, max)` panics when `min > max`. With sizes that depend on the picture or a drag, use `snipv_core::clamp_safe` or `.max().min()`. (A 1–25 px arrow used to kill the app this way.)
+- Drop every `RefCell` borrow of the canvas state before calling a callback or a GTK method that can re-enter.
+
 **Sharpness and speed**
 - 100 % zoom means one screenshot pixel = one physical pixel, also at 125 % display scaling (`CanvasState::viewport`).
 - The screenshot with blur/pixelate applied is cached (`CanvasState::baked`); only the area being dragged is recomputed live. Never re-process the whole picture per mouse move.
@@ -65,9 +83,35 @@ reasonably possible.
 - Destructive actions say how to get back ("Ctrl+Z brings it back").
 
 ## Checking your work (never on the live TV)
+
+Three levels. Use all three for anything that touches behaviour.
+
+**1. Unit tests** — logic lives in `snipv-core`, so most behaviour is testable without a screen.
 ```
 cargo test --workspace --offline
 cargo build --release --offline
+```
+
+**2. Real input in an invisible GNOME Shell** — `tools/headless/`. This starts a complete,
+headless GNOME Shell with its own D-Bus session and settings, loads the bridge from this repo,
+and drives the real app with genuine pointer and keyboard events (Mutter RemoteDesktop).
+Screenshots come from the bridge itself. Hotkeys, the capture screen, drawing, crop, undo,
+recording with sound, trim and the bridge's window handling are all exercised for real.
+Nothing shows on the TV and the real session's settings are untouched.
+```
+tools/headless/run.sh python3 tools/headless/scenario_draw_crop_undo.py
+tools/headless/run.sh python3 tools/headless/scenario_menus_text.py
+tools/headless/run.sh python3 tools/headless/scenario_record_trim.py        # THEME=light|dark
+tools/headless/run.sh python3 tools/headless/scenario_fullscreen_record.py
+```
+Each prints `alive`/`DEAD` per step; look at `_work/headless/last/out/*.png`, `app.log`
+(panics) and `shell.log` (`JS ERROR`). `drv.py` has the helpers (`drag`, `click`, `key`,
+`typ`, `shot`); copy a scenario to test something new. This is how the short-arrow crash,
+the dead recording start, the dead system-sound capture and the bridge never recognising
+its windows were found; none of them were visible from reading code or from renders.
+
+**3. Static renders** — fast look at a layout in both themes (no input, no Shell).
+```
 GTK_A11Y=none dbus-run-session -- bash -c '
   mutter --headless --virtual-monitor 1920x1080 --wayland-display snipv-test &
   sleep 2.5; export WAYLAND_DISPLAY=snipv-test
@@ -81,7 +125,7 @@ GTK_A11Y=none dbus-run-session -- bash -c '
 '
 ```
 `--menu` takes `pen | highlighter | shapes | hide | eraser | more`; `--tool` takes `v | a | h | b | t`.
-Look at the PNG after every visual change. All pointer, drag, handle, crop, and undo state transitions belong in `snipv-core::EditorSession` with unit tests (`tests/pointer_tests.rs`) since real mouse events cannot be driven headlessly without compositor input injection.
+The video review screen is checked with level 2 (it needs a real video).
 
 ## Windows 11 Snipping Tool parity
 
@@ -98,7 +142,7 @@ Look at the PNG after every visual change. All pointer, drag, handle, crop, and 
 | Share | Done | Under ⋯ via portal app chooser (`FileLauncher`) and in Video review |
 | Dark / light / system theme | Done | |
 | Text actions (copy text from picture, quick redact) | Done | Drag/click word selection, Copy selected/all, Quick redact (email/phone) via `tesseract`; shows friendly 1-line install bar if `tesseract` is missing (`sudo dnf install tesseract tesseract-langpack-nor`) |
-| Screen recording, trim, GIF export | Done | `Win+Shift+R` or Video toggle; `org.gnome.Shell.Screencast` + `pw-record` (system/mic) + `ffmpeg` mux/trim/GIF (awaiting live test after log-out/log-in) |
+| Screen recording, trim, GIF export | Done | `Win+Shift+R` starts and stops; `org.gnome.Shell.Screencast` + `pw-record` (system/mic) + `ffmpeg` mux/trim/GIF. Verified end to end in the headless Shell (area and whole screen, with system sound). Picture quality is whatever GNOME's own recorder pipeline gives. |
 | Ruler / protractor | Covered differently | Shift gives straight strokes |
 | Notification after a snip | Covered differently | The editor opens directly |
 | Border on every snip (setting) | Done | Under ⋯ -> "Add a border to every snip" (live canvas + copy/save export) |
@@ -109,7 +153,12 @@ Shift-straight ink, single-letter tool keys, select/move/reshape anything afterw
 pen-tip pointer in true size and colour.
 
 ## Known gaps / ideas
-- Real mouse/keyboard interaction on the live GNOME Wayland compositor and live 4K Screencast + PipeWire audio sync have not been exercised on screen yet (waiting on one log-out/log-in on Stue-PC).
+- Not yet tried on the real 4K TV at 125 % scaling (the headless Shell runs at 1920×1080, scale 1): fractional-scale sharpness, real glass look, and sound/picture sync by ear.
+- Microphone capture could not be tested: Stue-PC has no microphone, so its recorder quits and the bar hides the mic icon (by design). Worth a try on the laptop.
+- `tesseract` is not installed, so Text actions were only tested up to the "needs one small package" bar and with sample data.
+- A whole-screen recording necessarily contains the small recording bar (GNOME cannot exclude a window from its recorder); stopping with Win+Shift+R is the clean way.
+- Recording quality/bitrate is GNOME's default pipeline; a custom `pipeline` option could raise it for 4K but needs testing on the real GPU.
 - Moving or resizing a blur area re-processes the whole picture each step (fine at 1080p, heavier at 4K).
-- Text labels remain single-line (multi-line text boxes are not supported yet).
+- Text labels remain single-line.
 - Multi-monitor capture is untested (Stue-PC has one screen).
+- Share, Print and the file dialogs open system windows and were not driven in tests.

@@ -221,3 +221,46 @@ fn style_update_and_color_picker_clamp_and_shift_clamp() {
     let pick = sess.pointer_down((200.0, 150.0), false, 11.0, 8.0, 1);
     assert_eq!(pick.picked_color.as_deref(), Some("#1E3C78"));
 }
+
+#[test]
+fn clicking_an_existing_label_edits_it_instead_of_stacking_a_new_one() {
+    let mut sess = EditorSession::new(blank_doc(400, 300));
+    sess.doc.push_annotation(Annotation::Text {
+        pos: (100.0, 100.0),
+        text: "abc".to_string(),
+        color: Color::rgb(1.0, 0.0, 0.0),
+        font_size: 20.0,
+        pill_bg: true,
+    });
+
+    // Text tool: one click on the label edits it (regression: it used to open an empty
+    // box and put a second label on top).
+    sess.set_tool(ToolKind::Text);
+    let hit = sess.pointer_down((110.0, 112.0), false, 11.0, 8.0, 1);
+    assert_eq!(hit.edit_text_at.as_ref().map(|e| (e.0, e.2.as_str())), Some((0, "abc")));
+    assert!(hit.open_text_at.is_none());
+    sess.pointer_up();
+
+    // Text tool: a click on empty picture still starts a new label.
+    let miss = sess.pointer_down((300.0, 250.0), false, 11.0, 8.0, 1);
+    assert!(miss.edit_text_at.is_none());
+    assert_eq!(miss.open_text_at, Some((300.0, 250.0)));
+    sess.pointer_up();
+
+    // Select tool: a single click only selects (so it can be moved), a double-click edits.
+    sess.set_tool(ToolKind::Select);
+    let single = sess.pointer_down((110.0, 112.0), false, 11.0, 8.0, 1);
+    assert!(single.edit_text_at.is_none());
+    sess.pointer_up();
+    let double = sess.pointer_down((110.0, 112.0), false, 11.0, 8.0, 2);
+    assert!(double.edit_text_at.is_some());
+    sess.pointer_up();
+
+    // Saving the edit is one undo step; emptying the box removes the label.
+    assert!(sess.doc.update_text(0, "abcd".to_string()));
+    assert!(!sess.doc.update_text(0, "abcd".to_string()));
+    assert!(sess.doc.undo());
+    assert!(matches!(&sess.doc.annotations[0], Annotation::Text { text, .. } if text == "abc"));
+    assert!(sess.doc.update_text(0, "  ".to_string()));
+    assert!(sess.doc.annotations.is_empty());
+}

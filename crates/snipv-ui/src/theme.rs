@@ -315,6 +315,12 @@ button.swatch-btn {
   box-shadow: inset 0 0 0 1px rgba(128, 128, 128, 0.45);
   transition: box-shadow 110ms ease-out;
 }
+button.swatch-btn.swatch-none {
+  background-color: var(--sv-pop);
+  background-image: linear-gradient(to top right,
+    transparent calc(50% - 1.2px), var(--sv-danger-solid) calc(50% - 1.2px),
+    var(--sv-danger-solid) calc(50% + 1.2px), transparent calc(50% + 1.2px));
+}
 button.swatch-btn:hover {
   box-shadow: inset 0 0 0 1px rgba(128, 128, 128, 0.45), 0 0 0 2px var(--sv-pop), 0 0 0 4px var(--sv-press);
 }
@@ -409,6 +415,12 @@ button.sv-btn.danger {
 }
 button.sv-btn.danger:hover { opacity: 0.90; }
 window.snipv-recbar { background: transparent; color: var(--sv-fg); }
+/* The bar's window is only a little larger than the bar, so the shadow must stay small
+   or it gets cut off into a visible box. */
+window.snipv-recbar .rec-bar {
+  box-shadow: 0 2px 7px rgba(0, 0, 0, 0.30), 0 0 0 1px var(--sv-pop-line);
+  border-color: transparent;
+}
 .rec-source { color: var(--sv-muted); margin: 0 1px; }
 button.sv-btn.rec-discard { color: var(--sv-muted); }
 button.sv-btn.rec-discard:hover { color: var(--sv-fg); }

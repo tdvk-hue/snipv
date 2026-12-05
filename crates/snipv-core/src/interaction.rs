@@ -192,8 +192,16 @@ impl EditorSession {
         self.shift_straight_latched = false;
         self.freehand_started_free = false;
 
-        // Re-edit an existing Text annotation on double-click in Select or Text tool
-        if click_count >= 2 && matches!(self.tool, ToolKind::Select | ToolKind::Text) {
+        // Editing an existing text label: with the Text tool a single click on it is enough
+        // (a click there must never stack a second label on top of the first; and a
+        // double-click cannot work, because the first click already opens the text box
+        // under the pointer). With the Select tool a click selects, a double-click edits.
+        let wants_edit = match self.tool {
+            ToolKind::Text => true,
+            ToolKind::Select => click_count >= 2,
+            _ => false,
+        };
+        if wants_edit {
             if let Some(idx) = self
                 .doc
                 .annotations

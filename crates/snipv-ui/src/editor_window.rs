@@ -1102,17 +1102,28 @@ impl EditorWindow {
 
         self.text_status_lbl.set_text("Reading text…");
         let doc = self.canvas.state.borrow().session.doc.clone();
+        let picture_rev = doc.base_rev();
         let (tx, rx) = std::sync::mpsc::channel::<Result<OcrDocument, String>>();
         std::thread::spawn(move || {
             let _ = tx.send(run_tesseract_on_doc(&doc));
         });
         let ed_weak = Rc::downgrade(self);
         glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
-            let Ok(result) = rx.try_recv() else {
-                return glib::ControlFlow::Continue;
+            let result = match rx.try_recv() {
+                Ok(r) => r,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("The text could not be read".to_string())
+                }
             };
             if let Some(ed) = ed_weak.upgrade() {
-                if ed.text_bar.is_visible() {
+                // A new snip or a crop arrived while reading: these words belong to the
+                // old picture, so drop them instead of drawing them in the wrong places.
+                let same_picture =
+                    ed.canvas.state.borrow().session.doc.base_rev() == picture_rev;
+                if !same_picture {
+                    ed.close_text_actions();
+                } else if ed.text_bar.is_visible() {
                     match result {
                         Ok(ocr) if !ocr.is_empty() => {
                             ed.canvas.state.borrow_mut().ocr = Some(OcrOverlayState::new(ocr));
@@ -1984,8 +1995,12 @@ fn fill_controls(
     let current = canvas.state.borrow().session.shape_fill.map(|c| c.to_hex());
     let swatches: Rc<RefCell<Vec<(Option<String>, gtk::Button)>>> = Rc::default();
 
-    let none_btn = icon_button(Icon::NoFill, "No fill");
+    // "No fill" is drawn as an empty swatch with a red slash, so it cannot be mistaken for
+    // the white swatch at the other end of the row.
+    let none_btn = gtk::Button::new();
+    none_btn.set_tooltip_text(Some("No fill"));
     none_btn.add_css_class("swatch-btn");
+    none_btn.add_css_class("swatch-none");
     if current.is_none() {
         none_btn.add_css_class("active");
     }
