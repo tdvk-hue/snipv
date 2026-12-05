@@ -243,9 +243,14 @@ impl Annotation {
                 }
             }
             Annotation::Text { pos, text, font_size, .. } => {
-                let lines = text.lines().count().max(1) as f64;
-                let max_chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f64;
-                let w = (max_chars * font_size * 0.54).max(20.0) + 14.0;
+                let lines = text.split('\n').count().max(1) as f64;
+                let max_chars = text
+                    .split('\n')
+                    .map(|l| l.chars().count())
+                    .max()
+                    .unwrap_or(1)
+                    .max(1) as f64;
+                let w = (max_chars * font_size * 0.56).max(20.0) + 14.0;
                 let h = lines * font_size * 1.32 + 10.0;
                 RectF {
                     x: pos.0 - 6.0,

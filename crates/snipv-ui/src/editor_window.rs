@@ -62,7 +62,7 @@ fn tool_hint(tool: ToolKind) -> &'static str {
         ToolKind::Rectangle => "Drag to draw a box · hold Shift for a square",
         ToolKind::Ellipse => "Drag to draw an oval · hold Shift for a circle",
         ToolKind::StepNumber => "Click to place numbered steps: 1, 2, 3 …",
-        ToolKind::Text => "Click where the text should go",
+        ToolKind::Text => "Click anywhere to type · Enter to finish · Shift+Enter for new line",
         ToolKind::Blur => "Drag over anything you want to hide",
         ToolKind::Pixelate => "Drag over anything you want to hide",
         ToolKind::Eraser => "Click or drag over something you added to remove it",
@@ -114,6 +114,7 @@ pub struct EditorWindow {
     redact_icon: IconView,
     pen_icon: IconView,
     hl_icon: IconView,
+    text_icon: IconView,
     last_shape: Cell<ToolKind>,
     last_redact: Cell<ToolKind>,
     /// Tool to return to after a crop is applied or cancelled.
@@ -288,6 +289,8 @@ impl EditorWindow {
             cs.session.shape_fill = s.shape_fill();
             cs.session.highlighter_color = s.highlighter_color();
             cs.session.highlighter_width = s.highlighter_width;
+            cs.session.font_size = s.text_font_size;
+            cs.session.text_pill_bg = s.text_pill_bg;
             cs.session.blur_radius = s.blur_radius;
             cs.session.pixelate_block_size = s.pixelate_block_size;
             cs.border = s.snip_border.then(|| BorderStyle {
@@ -312,6 +315,8 @@ impl EditorWindow {
         hl_icon.set_accent(Some(canvas.state.borrow().session.highlighter_color));
         let shape_icon = IconView::new(Icon::Arrow);
         shape_icon.set_accent(Some(canvas.state.borrow().session.pen_color));
+        let text_icon = IconView::new(Icon::Text);
+        text_icon.set_accent(Some(canvas.state.borrow().session.pen_color));
         let redact_icon = IconView::new(Icon::Blur);
 
         let tool_marks: Rc<RefCell<Vec<(Vec<ToolKind>, gtk::Widget)>>> = Rc::default();
@@ -324,6 +329,7 @@ impl EditorWindow {
             pen_icon: &pen_icon,
             hl_icon: &hl_icon,
             shape_icon: &shape_icon,
+            text_icon: &text_icon,
             redact_icon: &redact_icon,
             undo_btn: &undo_btn,
             redo_btn: &redo_btn,
@@ -427,6 +433,7 @@ impl EditorWindow {
             redact_icon,
             pen_icon,
             hl_icon,
+            text_icon,
             last_shape: Cell::new(ToolKind::Arrow),
             last_redact: Cell::new(ToolKind::Blur),
             tool_before_crop: Cell::new(ToolKind::Pen),
@@ -509,9 +516,10 @@ impl EditorWindow {
                 let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
                 let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
                 let alt = mods.contains(gdk::ModifierType::ALT_MASK);
-                // Never steal keys while the user is typing a text label.
-                let typing = gtk::prelude::GtkWindowExt::focus(&ed_ref.win)
-                    .is_some_and(|w| w.is::<gtk::Text>() || w.is::<gtk::Entry>());
+                // Never steal keys while the user is typing text.
+                let typing = gtk::prelude::GtkWindowExt::focus(&ed_ref.win).is_some_and(|w| {
+                    w.is::<gtk::Text>() || w.is::<gtk::Entry>() || w.is::<gtk::TextView>()
+                });
                 if typing {
                     return glib::Propagation::Proceed;
                 }
@@ -1552,6 +1560,8 @@ impl EditorWindow {
         };
         self.pen_icon.set_accent(Some(color));
         self.shape_icon.set_accent(Some(color));
+        self.text_icon.set_accent(Some(color));
+        self.canvas.update_active_text_style();
         if updated_shape {
             self.canvas.queue_draw();
             self.sync_status();
@@ -1671,6 +1681,7 @@ struct ToolbarParts<'a> {
     pen_icon: &'a IconView,
     hl_icon: &'a IconView,
     shape_icon: &'a IconView,
+    text_icon: &'a IconView,
     redact_icon: &'a IconView,
     undo_btn: &'a gtk::Button,
     redo_btn: &'a gtk::Button,
@@ -1881,9 +1892,28 @@ fn build_toolbar(p: ToolbarParts) -> Toolbar {
     strip.append(&shapes_split);
 
     // Text
-    let text_btn = tool_button(&IconView::new(Icon::Text), "Text (T)", fixed(ToolKind::Text), None);
-    mark(&[ToolKind::Text], text_btn.upcast_ref());
-    strip.append(&text_btn);
+    let text_pop = new_popover(true);
+    text_pop.set_child(Some(&text_controls(
+        &pen_shared,
+        p.canvas,
+        p.settings,
+        ew,
+        &text_pop,
+    )));
+    {
+        let c_ref = Rc::clone(p.canvas);
+        text_pop.connect_closed(move |_| c_ref.refocus_active_text());
+    }
+    let text_menu = arrow_menu("Text colour, size and style", &text_pop);
+    let text_btn = tool_button(
+        p.text_icon,
+        "Text (T)",
+        fixed(ToolKind::Text),
+        Some(text_menu.clone()),
+    );
+    let text_split = split(&text_btn, &text_menu);
+    mark(&[ToolKind::Text], text_split.upcast_ref());
+    strip.append(&text_split);
 
     // Blur / pixelate
     let redact_pop = new_popover(false);
@@ -2172,7 +2202,7 @@ impl InkShared {
     }
 }
 
-/// Builds the "Colour" swatch row and "Size" slider. `on_pick` runs after a colour is chosen.
+/// Builds the "Colour" swatch row and "Size" slider.
 fn ink_controls(
     kind: InkKind,
     shared: &InkShared,
@@ -2184,7 +2214,44 @@ fn ink_controls(
 ) -> gtk::Box {
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 8);
     vbox.append(&eyebrow("Colour"));
+    vbox.append(&ink_swatch_row(
+        kind,
+        shared,
+        canvas,
+        settings,
+        editor_weak,
+        pop,
+        select_on_pick,
+    ));
 
+    let size_head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let size_lbl = eyebrow("Thickness");
+    size_lbl.set_hexpand(true);
+    let size_val = gtk::Label::new(Some(&format!("{}", shared.size.value().round() as i32)));
+    size_val.add_css_class("pref-value");
+    size_head.append(&size_lbl);
+    size_head.append(&size_val);
+    vbox.append(&size_head);
+
+    let scale = gtk::Scale::new(gtk::Orientation::Horizontal, Some(&shared.size));
+    scale.set_draw_value(false);
+    scale.set_size_request(232, -1);
+    shared
+        .size
+        .connect_value_changed(move |adj| size_val.set_text(&format!("{}", adj.value().round() as i32)));
+    vbox.append(&scale);
+    vbox
+}
+
+fn ink_swatch_row(
+    kind: InkKind,
+    shared: &InkShared,
+    canvas: &Rc<EditorCanvas>,
+    settings: &Rc<RefCell<SnipSettings>>,
+    editor_weak: &EditorWeak,
+    pop: &gtk::Popover,
+    select_on_pick: Option<ToolKind>,
+) -> gtk::Box {
     let (palette, current) = {
         let s = canvas.state.borrow();
         match kind {
@@ -2242,31 +2309,98 @@ fn ink_controls(
                     InkKind::Highlighter => ed.set_highlighter_color(color),
                 }
                 if let Some(t) = select_on_pick {
-                    ed.select_tool(t);
+                    if ed.canvas.state.borrow().session.tool != t {
+                        ed.select_tool(t);
+                    }
                 }
             });
         });
         row.append(&btn);
         shared.swatches.borrow_mut().push((hex, btn));
     }
-    vbox.append(&row);
+    row
+}
 
+fn text_controls(
+    shared: &InkShared,
+    canvas: &Rc<EditorCanvas>,
+    settings: &Rc<RefCell<SnipSettings>>,
+    editor_weak: &EditorWeak,
+    pop: &gtk::Popover,
+) -> gtk::Box {
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    vbox.append(&eyebrow("Colour"));
+    vbox.append(&ink_swatch_row(
+        InkKind::Pen,
+        shared,
+        canvas,
+        settings,
+        editor_weak,
+        pop,
+        Some(ToolKind::Text),
+    ));
+
+    let (cur_size, cur_pill) = {
+        let s = canvas.state.borrow();
+        (s.session.font_size.clamp(12.0, 72.0), s.session.text_pill_bg)
+    };
+    let size_adj = gtk::Adjustment::new(cur_size, 12.0, 72.0, 2.0, 4.0, 0.0);
     let size_head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    let size_lbl = eyebrow("Thickness");
+    let size_lbl = eyebrow("Text size");
     size_lbl.set_hexpand(true);
-    let size_val = gtk::Label::new(Some(&format!("{}", shared.size.value().round() as i32)));
+    let size_val = gtk::Label::new(Some(&format!("{} px", cur_size.round() as i32)));
     size_val.add_css_class("pref-value");
     size_head.append(&size_lbl);
     size_head.append(&size_val);
     vbox.append(&size_head);
 
-    let scale = gtk::Scale::new(gtk::Orientation::Horizontal, Some(&shared.size));
+    let scale = gtk::Scale::new(gtk::Orientation::Horizontal, Some(&size_adj));
     scale.set_draw_value(false);
     scale.set_size_request(232, -1);
-    shared
-        .size
-        .connect_value_changed(move |adj| size_val.set_text(&format!("{}", adj.value().round() as i32)));
+    {
+        let c_ref = Rc::clone(canvas);
+        let s_ref = Rc::clone(settings);
+        let sv = size_val.clone();
+        size_adj.connect_value_changed(move |adj| {
+            let v = adj.value().round();
+            sv.set_text(&format!("{} px", v as i32));
+            c_ref.state.borrow_mut().session.font_size = v;
+            {
+                let mut s = s_ref.borrow_mut();
+                s.text_font_size = v;
+                let _ = s.save();
+            }
+            c_ref.update_active_text_style();
+        });
+    }
     vbox.append(&scale);
+
+    let pill_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    pill_row.set_margin_top(2);
+    let pill_lbl = gtk::Label::new(Some("Background badge"));
+    pill_lbl.add_css_class("sv-pref-title");
+    pill_lbl.set_halign(gtk::Align::Start);
+    pill_lbl.set_hexpand(true);
+    let pill_sw = gtk::Switch::new();
+    pill_sw.set_active(cur_pill);
+    pill_sw.set_valign(gtk::Align::Center);
+    {
+        let c_ref = Rc::clone(canvas);
+        let s_ref = Rc::clone(settings);
+        pill_sw.connect_state_set(move |_, active| {
+            c_ref.state.borrow_mut().session.text_pill_bg = active;
+            {
+                let mut s = s_ref.borrow_mut();
+                s.text_pill_bg = active;
+                let _ = s.save();
+            }
+            c_ref.update_active_text_style();
+            glib::Propagation::Proceed
+        });
+    }
+    pill_row.append(&pill_lbl);
+    pill_row.append(&pill_sw);
+    vbox.append(&pill_row);
     vbox
 }
 
@@ -2707,7 +2841,7 @@ pub fn sample_annotated_document(is_dark: bool, crop_mode: bool) -> (SnipDocumen
         text: "Crop keeps all ink!".to_string(),
         color: Color::rgb(0.98, 0.98, 0.98),
         font_size: 16.0,
-        pill_bg: true,
+        pill_bg: false,
     });
 
     let crop = if crop_mode {

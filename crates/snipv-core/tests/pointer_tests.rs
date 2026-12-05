@@ -317,3 +317,60 @@ fn clicking_elsewhere_or_clearing_dismisses_blur_and_shape_handles() {
     assert_eq!(sess.doc.annotations.len(), 3);
     assert!(sess.visible_handles().is_empty());
 }
+
+#[test]
+fn text_style_update_and_multiline_bounds() {
+    let mut sess = EditorSession::new(blank_doc(500, 400));
+    let single = Annotation::Text {
+        pos: (40.0, 60.0),
+        text: "line1".into(),
+        color: Color::rgb(0.9, 0.2, 0.2),
+        font_size: 24.0,
+        pill_bg: false,
+    };
+    let two_lines = Annotation::Text {
+        pos: (40.0, 60.0),
+        text: "line1\nline2".into(),
+        color: Color::rgb(0.9, 0.2, 0.2),
+        font_size: 24.0,
+        pill_bg: false,
+    };
+    let trailing_nl = Annotation::Text {
+        pos: (40.0, 60.0),
+        text: "line1\n".into(),
+        color: Color::rgb(0.9, 0.2, 0.2),
+        font_size: 24.0,
+        pill_bg: false,
+    };
+
+    assert!(two_lines.bounding_box().h > single.bounding_box().h);
+    assert!((trailing_nl.bounding_box().h - two_lines.bounding_box().h).abs() < 1e-6);
+
+    sess.doc.push_annotation(two_lines);
+    let new_color = Color::rgb(0.1, 0.4, 0.9);
+    assert!(sess.doc.update_text_with_style(
+        0,
+        "line1\nline2".into(),
+        new_color,
+        36.0,
+        true
+    ));
+    assert!(!sess.doc.update_text_with_style(
+        0,
+        "line1\nline2".into(),
+        new_color,
+        36.0,
+        true
+    ));
+    assert!(matches!(
+        &sess.doc.annotations[0],
+        Annotation::Text { color, font_size, pill_bg, .. }
+            if *color == new_color && (*font_size - 36.0).abs() < 1e-6 && *pill_bg
+    ));
+    assert!(sess.doc.undo());
+    assert!(matches!(
+        &sess.doc.annotations[0],
+        Annotation::Text { font_size, pill_bg, .. }
+            if (*font_size - 24.0).abs() < 1e-6 && !*pill_bg
+    ));
+}

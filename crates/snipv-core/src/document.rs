@@ -334,7 +334,30 @@ impl SnipDocument {
 
     /// Updates an existing text label's content in one undo step (deletes if empty).
     pub fn update_text(&mut self, idx: usize, new_text: String) -> bool {
-        let Some(Annotation::Text { text, .. }) = self.annotations.get(idx) else {
+        let Some(Annotation::Text { color, font_size, pill_bg, .. }) = self.annotations.get(idx) else {
+            return false;
+        };
+        let (c, f, p) = (*color, *font_size, *pill_bg);
+        self.update_text_with_style(idx, new_text, c, f, p)
+    }
+
+    /// Updates an existing text label's text and style in one undo step (deletes if empty).
+    pub fn update_text_with_style(
+        &mut self,
+        idx: usize,
+        new_text: String,
+        new_color: Color,
+        new_font_size: f64,
+        new_pill_bg: bool,
+    ) -> bool {
+        let Some(Annotation::Text {
+            text,
+            color,
+            font_size,
+            pill_bg,
+            ..
+        }) = self.annotations.get(idx)
+        else {
             return false;
         };
         if new_text.trim().is_empty() {
@@ -343,12 +366,26 @@ impl SnipDocument {
             self.selected = None;
             return true;
         }
-        if *text == new_text {
+        if *text == new_text
+            && *color == new_color
+            && (*font_size - new_font_size).abs() < 1e-6
+            && *pill_bg == new_pill_bg
+        {
             return false;
         }
         self.push_undo();
-        if let Some(Annotation::Text { text, .. }) = self.annotations.get_mut(idx) {
+        if let Some(Annotation::Text {
+            text,
+            color,
+            font_size,
+            pill_bg,
+            ..
+        }) = self.annotations.get_mut(idx)
+        {
             *text = new_text;
+            *color = new_color;
+            *font_size = new_font_size;
+            *pill_bg = new_pill_bg;
         }
         self.selected = Some(idx);
         true

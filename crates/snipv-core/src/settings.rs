@@ -31,6 +31,8 @@ pub struct SnipSettings {
     pub delay_secs: u32,
     pub pen_color_hex: String,
     pub pen_width: f64,
+    pub text_font_size: f64,
+    pub text_pill_bg: bool,
     pub shape_fill_hex: Option<String>,
     pub highlighter_color_hex: String,
     pub highlighter_width: f64,
@@ -60,6 +62,8 @@ impl Default for SnipSettings {
             delay_secs: 0,
             pen_color_hex: "#EF4444".to_string(),
             pen_width: 4.0,
+            text_font_size: 24.0,
+            text_pill_bg: false,
             shape_fill_hex: None,
             highlighter_color_hex: "#FFEB3B7A".to_string(),
             highlighter_width: 24.0,
@@ -104,6 +108,11 @@ impl SnipSettings {
             s.pen_width.clamp(1.0, 64.0)
         } else {
             4.0
+        };
+        s.text_font_size = if s.text_font_size.is_finite() {
+            s.text_font_size.clamp(10.0, 96.0)
+        } else {
+            24.0
         };
         s.highlighter_width = if s.highlighter_width.is_finite() {
             s.highlighter_width.clamp(2.0, 96.0)

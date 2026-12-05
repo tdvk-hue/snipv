@@ -229,7 +229,7 @@ button.sv-primary.inline, button.sv-secondary.inline {
   margin: 6px 12px 16px;
 }
 
-.capture-pill, .text-actions-bar, .inline-text-box {
+.capture-pill, .text-actions-bar {
   border-radius: 13px;
   padding: 5px;
   background-color: var(--sv-pop);
@@ -254,18 +254,15 @@ button.sv-primary.inline, button.sv-secondary.inline {
   font-weight: 500;
 }
 
-.inline-text-box entry {
-  min-height: 30px;
-  border-radius: 8px;
-  padding: 0 9px;
-  background-color: var(--sv-hover);
+.hidden-text-input,
+.hidden-text-input text {
+  opacity: 0;
+  background: transparent;
   background-image: none;
   border: none;
-  box-shadow: inset 0 0 0 1px var(--sv-line);
-  color: var(--sv-fg);
-  outline: none;
+  box-shadow: none;
+  caret-color: transparent;
 }
-.inline-text-box entry:focus-within { box-shadow: inset 0 0 0 2px var(--sv-accent); }
 
 /* ==================== POPOVERS ==================== */
 popover.sv-pop { background: transparent; }

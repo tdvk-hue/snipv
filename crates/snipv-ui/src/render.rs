@@ -320,44 +320,7 @@ pub fn paint_annotation(
             font_size,
             pill_bg,
         } => {
-            if !text.is_empty() {
-                cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-                cr.set_font_size(*font_size);
-                let lines: Vec<&str> = text.lines().collect();
-                let line_h = font_size * 1.32;
-                let mut max_w = 0.0f64;
-                for l in &lines {
-                    if let Ok(ext) = cr.text_extents(l) {
-                        max_w = max_w.max(ext.x_advance());
-                    }
-                }
-                let total_h = (lines.len().max(1) as f64) * line_h;
-                if *pill_bg {
-                    let pad_x = 10.0;
-                    let pad_y = 5.0;
-                    let lum = 0.299 * color.r + 0.587 * color.g + 0.114 * color.b;
-                    let bg = if lum > 0.55 {
-                        Color::rgba(0.05, 0.07, 0.11, 0.78)
-                    } else {
-                        Color::rgba(1.0, 1.0, 1.0, 0.88)
-                    };
-                    trace_rounded_rect(
-                        cr,
-                        pos.0 - pad_x,
-                        pos.1 - pad_y,
-                        max_w + pad_x * 2.0,
-                        total_h + pad_y * 2.0,
-                        8.0,
-                    );
-                    set_color(cr, bg);
-                    let _ = cr.fill();
-                }
-                set_color(cr, *color);
-                for (i, line) in lines.iter().enumerate() {
-                    cr.move_to(pos.0, pos.1 + font_size + (i as f64) * line_h);
-                    let _ = cr.show_text(line);
-                }
-            }
+            paint_text(cr, *pos, text, *color, *font_size, *pill_bg);
         }
         Annotation::StepNumber {
             center,
@@ -411,6 +374,75 @@ pub fn paint_annotation(
 
 fn set_color(cr: &cairo::Context, c: Color) {
     cr.set_source_rgba(c.r, c.g, c.b, c.a);
+}
+
+/// Renders text directly on the picture (or inside an optional badge if `pill_bg` is true).
+/// Shared between live on-canvas typing and committed `Annotation::Text` so there is zero jump.
+pub fn paint_text(
+    cr: &cairo::Context,
+    pos: (f64, f64),
+    text: &str,
+    color: Color,
+    font_size: f64,
+    pill_bg: bool,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let _ = cr.save();
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(font_size);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let line_h = font_size * 1.32;
+    let mut max_w = 0.0f64;
+    for l in &lines {
+        if let Ok(ext) = cr.text_extents(l) {
+            max_w = max_w.max(ext.x_advance());
+        }
+    }
+    let total_h = (lines.len().max(1) as f64) * line_h;
+    let lum = 0.299 * color.r + 0.587 * color.g + 0.114 * color.b;
+    if pill_bg {
+        let pad_x = 10.0;
+        let pad_y = 5.0;
+        let bg = if lum > 0.55 {
+            Color::rgba(0.05, 0.07, 0.11, 0.78)
+        } else {
+            Color::rgba(1.0, 1.0, 1.0, 0.88)
+        };
+        trace_rounded_rect(
+            cr,
+            pos.0 - pad_x,
+            pos.1 - pad_y,
+            max_w + pad_x * 2.0,
+            total_h + pad_y * 2.0,
+            8.0,
+        );
+        set_color(cr, bg);
+        let _ = cr.fill();
+    } else {
+        // Subtle shadow keeps plain writing sharp against any background without adding a box.
+        let shadow = if lum < 0.22 {
+            Color::rgba(1.0, 1.0, 1.0, 0.35)
+        } else {
+            Color::rgba(0.0, 0.0, 0.0, 0.42)
+        };
+        set_color(cr, shadow);
+        for (i, line) in lines.iter().enumerate() {
+            if !line.is_empty() {
+                cr.move_to(pos.0, pos.1 + font_size + (i as f64) * line_h + 1.4);
+                let _ = cr.show_text(line);
+            }
+        }
+    }
+    set_color(cr, color);
+    for (i, line) in lines.iter().enumerate() {
+        if !line.is_empty() {
+            cr.move_to(pos.0, pos.1 + font_size + (i as f64) * line_h);
+            let _ = cr.show_text(line);
+        }
+    }
+    let _ = cr.restore();
 }
 
 fn average_stroke_luminance(buf: &RgbaBuffer, pts: &[(f64, f64)]) -> f64 {

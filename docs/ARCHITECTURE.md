@@ -60,7 +60,9 @@ reasonably possible.
 - Clicking the active tool again opens its options (as in Windows).
 
 **Text labels**
-- Text tool: a click on an existing label edits it (cursor at the end); a click on empty picture starts a new one. A click must never stack a second label on top of another. Select tool: click selects/moves, double-click edits.
+- Direct-on-canvas live typing (`canvas.rs`, `render.rs`): clicking the picture with the Text tool places a blinking Cairo caret directly on the canvas (no floating Entry box or OK/Cancel buttons), backed by an invisible `gtk::TextView` for keystrokes, IM/dead-key accents, copy/paste, and selection. `Shift+Enter` inserts a new line; `Enter` or clicking elsewhere commits cleanly without spawning another label on empty canvas; `Esc` cancels.
+- Text defaults to clean box-free bold ink with a subtle contrast shadow (`text_pill_bg = false`, `text_font_size = 24.0`). The arrow next to `T` opens `Text colour, size and style` with synced colour swatches, a `Text size` slider (`12–72 px`), and an optional `Background badge` toggle.
+- Text tool: clicking an existing label re-edits it in place (cursor at the end); clicking empty picture starts a new one, never stacking labels. Select tool: click selects/moves, double-click edits.
 
 **Screen recording** (`recorder.rs`, `shell.rs`, bridge)
 - Win+Shift+R starts; Win+Shift+R again stops and saves. The same key, always.
@@ -203,5 +205,4 @@ pen-tip pointer in true size and colour.
 - A whole-screen recording necessarily contains the small recording bar (GNOME cannot exclude a window from its recorder); stopping with Win+Shift+R is the clean way.
 - Recording quality/bitrate is GNOME's default pipeline; a custom `pipeline` option could raise it for 4K but needs testing on the real GPU.
 - Moving or resizing a blur area re-processes the whole picture each step (fine at 1080p, heavier at 4K).
-- Text labels remain single-line.
 - Share, Print and the file dialogs open system windows and were not driven in tests.

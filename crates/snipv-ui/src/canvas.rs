@@ -1,16 +1,15 @@
-use crate::icons::{Icon, icon_button};
 use crate::render::{
-    BorderStyle, bake_redactions, paint_annotation, paint_border, rgba_to_cairo_surface,
-    trace_rounded_rect,
+    BorderStyle, bake_redactions, paint_annotation, paint_border, paint_text,
+    rgba_to_cairo_surface, trace_rounded_rect,
 };
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use snipv_core::{
-    Annotation, CropHandle, EditorSession, OcrDocument, RectF, RectI, RgbaBuffer, SnipDocument,
-    ToolKind, ViewportTransform, box_blur_region, crop_rgba, format_hex, hit_test_crop_handle,
-    pixelate_region, sample_pixel, tool_edits_shapes,
+    Annotation, Color, CropHandle, EditorSession, OcrDocument, RectF, RectI, RgbaBuffer,
+    SnipDocument, ToolKind, ViewportTransform, box_blur_region, crop_rgba, format_hex,
+    hit_test_crop_handle, pixelate_region, sample_pixel, tool_edits_shapes,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub const CANVAS_PADDING: f64 = 28.0;
@@ -41,6 +40,24 @@ impl OcrOverlayState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TextEditTarget {
+    New,
+    Edit(usize),
+}
+
+pub struct ActiveTextEdit {
+    pub target: TextEditTarget,
+    pub pos: (f64, f64),
+    pub color: Color,
+    pub font_size: f64,
+    pub pill_bg: bool,
+    pub text: String,
+    pub cursor_char: usize,
+    pub selection: Option<(usize, usize)>,
+    pub caret_visible: bool,
+}
+
 pub struct CanvasState {
     pub session: EditorSession,
     pub zoom: f64,
@@ -48,6 +65,7 @@ pub struct CanvasState {
     pub hover_img_pt: Option<(f64, f64)>,
     pub border: Option<BorderStyle>,
     pub ocr: Option<OcrOverlayState>,
+    pub active_text: Option<ActiveTextEdit>,
     /// Physical pixels per logical pixel (1.25 on a display scaled to 125 %).
     pub device_scale: f64,
     /// Screenshot with blur/pixelate applied, kept between redraws so drawing stays smooth
@@ -91,6 +109,7 @@ impl CanvasState {
             hover_img_pt: None,
             border: None,
             ocr: None,
+            active_text: None,
             device_scale: 1.0,
             bake_cache: RefCell::new(None),
         }
@@ -203,16 +222,12 @@ pub struct CanvasCallbacks {
     pub on_crop_changed: Rc<dyn Fn(Option<RectI>)>,
 }
 
-enum PendingTextTarget {
-    New((f64, f64)),
-    Edit(usize),
-}
-
 pub struct EditorCanvas {
     pub overlay: gtk::Overlay,
     pub da: gtk::DrawingArea,
     pub state: Rc<RefCell<CanvasState>>,
     commit_text_fn: Rc<dyn Fn()>,
+    text_view: gtk::TextView,
 }
 
 impl EditorCanvas {
@@ -230,102 +245,203 @@ impl EditorCanvas {
         da.set_cursor_from_name(Some("crosshair"));
         overlay.set_child(Some(&da));
 
-        // Inline floating text input for the Text tool
-        let inline_text_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        inline_text_box.add_css_class("inline-text-box");
-        inline_text_box.set_halign(gtk::Align::Start);
-        inline_text_box.set_valign(gtk::Align::Start);
-        inline_text_box.set_visible(false);
+        // Hidden single-widget IME / multi-line keyboard engine; all visuals (text,
+        // selection highlight, blinking caret) are painted directly onto the picture.
+        let text_view = gtk::TextView::new();
+        text_view.add_css_class("hidden-text-input");
+        text_view.set_opacity(0.0);
+        text_view.set_can_target(false);
+        text_view.set_focusable(true);
+        text_view.set_size_request(1, 1);
+        text_view.set_halign(gtk::Align::Start);
+        text_view.set_valign(gtk::Align::Start);
+        text_view.set_visible(false);
+        let text_buf = text_view.buffer();
+        text_buf.set_enable_undo(true);
+        overlay.add_overlay(&text_view);
 
-        let inline_entry = gtk::Entry::new();
-        inline_entry.set_placeholder_text(Some("Type, then press Enter"));
-        inline_entry.set_width_chars(24);
-        let inline_ok = icon_button(Icon::Check, "Add text (Enter)");
-        inline_ok.add_css_class("sv-btn");
-        inline_ok.add_css_class("small");
-        inline_ok.add_css_class("active");
-        let inline_cancel = icon_button(Icon::Close, "Cancel (Esc)");
-        inline_cancel.add_css_class("sv-btn");
-        inline_cancel.add_css_class("small");
-        inline_text_box.append(&inline_entry);
-        inline_text_box.append(&inline_ok);
-        inline_text_box.append(&inline_cancel);
-        overlay.add_overlay(&inline_text_box);
+        let suppress_sync = Rc::new(Cell::new(false));
+        let blink_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
 
-        let pending_text: Rc<RefCell<Option<PendingTextTarget>>> = Rc::new(RefCell::new(None));
+        let stop_blink = {
+            let bt = Rc::clone(&blink_timer);
+            Rc::new(move || {
+                if let Some(id) = bt.borrow_mut().take() {
+                    id.remove();
+                }
+            })
+        };
+        let start_blink = {
+            let bt = Rc::clone(&blink_timer);
+            let st = Rc::clone(&state);
+            let da_weak = da.downgrade();
+            Rc::new(move || {
+                if let Some(id) = bt.borrow_mut().take() {
+                    id.remove();
+                }
+                let bt_inner = Rc::clone(&bt);
+                let st_inner = Rc::clone(&st);
+                let da_w = da_weak.clone();
+                let id = glib::timeout_add_local(std::time::Duration::from_millis(530), move || {
+                    let Some(da_up) = da_w.upgrade() else {
+                        *bt_inner.borrow_mut() = None;
+                        return glib::ControlFlow::Break;
+                    };
+                    let keep_going = {
+                        let mut s = st_inner.borrow_mut();
+                        if let Some(edit) = s.active_text.as_mut() {
+                            edit.caret_visible = !edit.caret_visible;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if keep_going {
+                        da_up.queue_draw();
+                        glib::ControlFlow::Continue
+                    } else {
+                        *bt_inner.borrow_mut() = None;
+                        glib::ControlFlow::Break
+                    }
+                });
+                *bt.borrow_mut() = Some(id);
+            })
+        };
+
+        {
+            let sb = Rc::clone(&stop_blink);
+            da.connect_destroy(move |_| sb());
+        }
+
+        // Sync live TextBuffer edits / cursor moves / selections directly into ActiveTextEdit.
+        let sync_from_buf = {
+            let st = Rc::clone(&state);
+            let tb = text_buf.clone();
+            let da_ref = da.clone();
+            let sup = Rc::clone(&suppress_sync);
+            Rc::new(move || {
+                if sup.get() {
+                    return;
+                }
+                let txt = tb.text(&tb.start_iter(), &tb.end_iter(), false).to_string();
+                let ins = tb.get_insert();
+                let cursor_char = tb.iter_at_mark(&ins).offset().max(0) as usize;
+                let selection = tb.selection_bounds().map(|(a, b)| {
+                    let oa = a.offset().max(0) as usize;
+                    let ob = b.offset().max(0) as usize;
+                    (oa.min(ob), oa.max(ob))
+                });
+                let drew = {
+                    let mut s = st.borrow_mut();
+                    if let Some(edit) = s.active_text.as_mut() {
+                        edit.text = txt;
+                        edit.cursor_char = cursor_char;
+                        edit.selection = selection;
+                        edit.caret_visible = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if drew {
+                    da_ref.queue_draw();
+                }
+            })
+        };
+        {
+            let sf = Rc::clone(&sync_from_buf);
+            text_buf.connect_changed(move |_| sf());
+            let sf2 = Rc::clone(&sync_from_buf);
+            text_buf.connect_mark_set(move |_, _, _| sf2());
+        }
 
         // Commit helper (never holds state borrow across callbacks)
         let commit_text_fn: Rc<dyn Fn()> = {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
-            let box_ref = inline_text_box.clone();
-            let entry_ref = inline_entry.clone();
-            let pending_ref = Rc::clone(&pending_text);
+            let tv_ref = text_view.clone();
+            let tb_ref = text_buf.clone();
+            let sup = Rc::clone(&suppress_sync);
+            let sb = Rc::clone(&stop_blink);
             let cb = callbacks.clone();
             Rc::new(move || {
-                let target = pending_ref.borrow_mut().take();
-                let txt = entry_ref.text().to_string();
-                box_ref.set_visible(false);
-                let Some(target) = target else {
+                sb();
+                let edit = st.borrow_mut().active_text.take();
+                sup.set(true);
+                tb_ref.set_text("");
+                sup.set(false);
+                tv_ref.set_visible(false);
+                let Some(edit) = edit else {
                     return;
                 };
                 let changed = {
                     let mut s = st.borrow_mut();
-                    match target {
-                        PendingTextTarget::New(pt) => {
-                            if txt.trim().is_empty() {
+                    match edit.target {
+                        TextEditTarget::New => {
+                            if edit.text.trim().is_empty() {
                                 false
                             } else {
-                                let color = s.session.pen_color;
-                                let font_size = s.session.font_size;
                                 s.session.doc.push_annotation(Annotation::Text {
-                                    pos: pt,
-                                    text: txt,
-                                    color,
-                                    font_size,
-                                    pill_bg: true,
+                                    pos: edit.pos,
+                                    text: edit.text,
+                                    color: edit.color,
+                                    font_size: edit.font_size,
+                                    pill_bg: edit.pill_bg,
                                 });
                                 true
                             }
                         }
-                        PendingTextTarget::Edit(idx) => s.session.doc.update_text(idx, txt),
+                        TextEditTarget::Edit(idx) => s.session.doc.update_text_with_style(
+                            idx,
+                            edit.text,
+                            edit.color,
+                            edit.font_size,
+                            edit.pill_bg,
+                        ),
                     }
                 };
+                da_ref.queue_draw();
                 if changed {
-                    da_ref.queue_draw();
                     (cb.on_state_changed)(true);
                 }
             })
         };
 
-        // Wire inline text actions
+        // Capture-phase Enter (commit) / Shift+Enter (newline) / Esc (cancel) on hidden TextView.
         {
-            let c1 = Rc::clone(&commit_text_fn);
-            inline_entry.connect_activate(move |_| c1());
-            let c2 = Rc::clone(&commit_text_fn);
-            inline_ok.connect_clicked(move |_| c2());
-            let box_cancel = inline_text_box.clone();
-            let pending_cancel = Rc::clone(&pending_text);
-            let da_cancel = da.clone();
-            inline_cancel.connect_clicked(move |_| {
-                *pending_cancel.borrow_mut() = None;
-                box_cancel.set_visible(false);
-                da_cancel.grab_focus();
-            });
-            let box_esc = inline_text_box.clone();
-            let pending_esc = Rc::clone(&pending_text);
-            let da_esc = da.clone();
             let ek = gtk::EventControllerKey::new();
-            ek.connect_key_pressed(move |_, key, _, _| {
+            ek.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let st = Rc::clone(&state);
+            let da_ref = da.clone();
+            let tv_ref = text_view.clone();
+            let tb_ref = text_buf.clone();
+            let sup = Rc::clone(&suppress_sync);
+            let sb = Rc::clone(&stop_blink);
+            let c_fn = Rc::clone(&commit_text_fn);
+            ek.connect_key_pressed(move |_, key, _, mods| {
+                if !st.borrow().active_text.is_some() {
+                    return glib::Propagation::Proceed;
+                }
+                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                if (key == gdk::Key::Return || key == gdk::Key::KP_Enter) && !shift {
+                    c_fn();
+                    da_ref.grab_focus();
+                    return glib::Propagation::Stop;
+                }
                 if key == gdk::Key::Escape {
-                    *pending_esc.borrow_mut() = None;
-                    box_esc.set_visible(false);
-                    da_esc.grab_focus();
+                    sb();
+                    st.borrow_mut().active_text = None;
+                    sup.set(true);
+                    tb_ref.set_text("");
+                    sup.set(false);
+                    tv_ref.set_visible(false);
+                    da_ref.grab_focus();
+                    da_ref.queue_draw();
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
             });
-            inline_entry.add_controller(ek);
+            text_view.add_controller(ek);
         }
 
         let canvas = Rc::new(Self {
@@ -333,6 +449,7 @@ impl EditorCanvas {
             da: da.clone(),
             state: Rc::clone(&state),
             commit_text_fn: Rc::clone(&commit_text_fn),
+            text_view: text_view.clone(),
         });
 
         // Draw callback
@@ -432,15 +549,17 @@ impl EditorCanvas {
             let da_ref = da.clone();
             let w_start = Rc::clone(&drag_start_widget);
             let cc = Rc::clone(&drag_click_count);
-            let box_ref = inline_text_box.clone();
-            let entry_ref = inline_entry.clone();
-            let pending_ref = Rc::clone(&pending_text);
+            let tv_ref = text_view.clone();
+            let tb_ref = text_buf.clone();
+            let sup = Rc::clone(&suppress_sync);
+            let sb = Rc::clone(&start_blink);
             let commit_fn = Rc::clone(&commit_text_fn);
             let cb = callbacks.clone();
 
             drag.connect_drag_begin(move |g, x, y| {
-                // Commit any open text box before handling the new click
-                if pending_ref.borrow().is_some() {
+                // Commit any active live text before handling the new click.
+                let was_editing = st.borrow().active_text.is_some();
+                if was_editing {
                     commit_fn();
                 }
                 da_ref.grab_focus();
@@ -450,7 +569,7 @@ impl EditorCanvas {
                     .contains(gdk::ModifierType::SHIFT_MASK);
                 let n_press = *cc.borrow();
 
-                let (res, is_select_tool, color_picker_override, box_pos, ocr_handled) = {
+                let (res, is_select_tool, color_picker_override, text_edit_init, ocr_handled) = {
                     let mut s = st.borrow_mut();
                     let vp = viewport_for(&s, &da_ref);
                     let img_pt = vp.widget_to_image((x, y));
@@ -467,7 +586,7 @@ impl EditorCanvas {
                             },
                             false,
                             None,
-                            (x, y),
+                            None,
                             true,
                         )
                     } else {
@@ -480,6 +599,14 @@ impl EditorCanvas {
                         let mut res = s
                             .session
                             .pointer_down(img_pt, shift, handle_tol, hit_tol, n_press);
+                        // If the user clicked on empty space just to finish typing, stop cleanly
+                        // instead of immediately opening a new empty cursor there.
+                        if was_editing
+                            && s.session.tool == ToolKind::Text
+                            && res.edit_text_at.is_none()
+                        {
+                            res.open_text_at = None;
+                        }
                         // For ColorPicker privacy, sample from the baked (blurred/pixelated) buffer
                         let mut picked = None;
                         if s.session.tool == ToolKind::ColorPicker
@@ -497,12 +624,56 @@ impl EditorCanvas {
                             }
                             res.picked_color = None;
                         }
-                        let wx_pos = if let Some((_, pos, _)) = &res.edit_text_at {
-                            vp.image_to_widget(*pos)
+
+                        let init_edit = if let Some((idx, pos, existing)) = res.edit_text_at.take() {
+                            let (c, f, p) = match s.session.doc.annotations.get(idx) {
+                                Some(Annotation::Text { color, font_size, pill_bg, .. }) => {
+                                    (*color, *font_size, *pill_bg)
+                                }
+                                _ => (s.session.pen_color, s.session.font_size, s.session.text_pill_bg),
+                            };
+                            s.session.pen_color = c;
+                            s.session.font_size = f;
+                            s.session.text_pill_bg = p;
+                            let char_len = existing.chars().count();
+                            let wpos = vp.image_to_widget(pos);
+                            s.active_text = Some(ActiveTextEdit {
+                                target: TextEditTarget::Edit(idx),
+                                pos,
+                                color: c,
+                                font_size: f,
+                                pill_bg: p,
+                                text: existing.clone(),
+                                cursor_char: char_len,
+                                selection: None,
+                                caret_visible: true,
+                            });
+                            res.needs_redraw = true;
+                            Some((existing, wpos))
+                        } else if let Some(pt) = res.open_text_at.take() {
+                            let f = s.session.font_size;
+                            let c = s.session.pen_color;
+                            let p = s.session.text_pill_bg;
+                            let pos = (pt.0, (pt.1 - f * 0.45).max(0.0));
+                            let wpos = vp.image_to_widget(pos);
+                            s.active_text = Some(ActiveTextEdit {
+                                target: TextEditTarget::New,
+                                pos,
+                                color: c,
+                                font_size: f,
+                                pill_bg: p,
+                                text: String::new(),
+                                cursor_char: 0,
+                                selection: None,
+                                caret_visible: true,
+                            });
+                            res.needs_redraw = true;
+                            Some((String::new(), wpos))
                         } else {
-                            (x, y)
+                            None
                         };
-                        (res, s.session.tool == ToolKind::Select, picked, wx_pos, false)
+
+                        (res, s.session.tool == ToolKind::Select, picked, init_edit, false)
                     }
                 };
 
@@ -517,30 +688,21 @@ impl EditorCanvas {
                 } else if let Some(hex) = res.picked_color {
                     (cb.on_color_picked)(hex);
                 }
-                if let Some((idx, _pos, existing)) = res.edit_text_at {
-                    *pending_ref.borrow_mut() = Some(PendingTextTarget::Edit(idx));
-                    box_ref.set_margin_start(
-                        (box_pos.0 as i32).clamp(8, (da_ref.width() - 260).max(8)),
+                if let Some((initial, wpos)) = text_edit_init {
+                    tv_ref.set_margin_start(
+                        (wpos.0 as i32).clamp(4, (da_ref.width() - 8).max(4)),
                     );
-                    box_ref.set_margin_top(
-                        (box_pos.1 as i32).clamp(8, (da_ref.height() - 48).max(8)),
+                    tv_ref.set_margin_top(
+                        (wpos.1 as i32).clamp(4, (da_ref.height() - 8).max(4)),
                     );
-                    entry_ref.set_text(&existing);
-                    box_ref.set_visible(true);
-                    entry_ref.grab_focus();
-                    // Continue typing at the end instead of replacing the whole label.
-                    entry_ref.select_region(-1, -1);
-                } else if let Some(pt) = res.open_text_at {
-                    *pending_ref.borrow_mut() = Some(PendingTextTarget::New(pt));
-                    box_ref.set_margin_start(
-                        (x as i32).clamp(8, (da_ref.width() - 260).max(8)),
-                    );
-                    box_ref.set_margin_top(
-                        (y as i32).clamp(8, (da_ref.height() - 48).max(8)),
-                    );
-                    entry_ref.set_text("");
-                    box_ref.set_visible(true);
-                    entry_ref.grab_focus();
+                    sup.set(true);
+                    tb_ref.set_text(&initial);
+                    let end = tb_ref.end_iter();
+                    tb_ref.place_cursor(&end);
+                    sup.set(false);
+                    tv_ref.set_visible(true);
+                    tv_ref.grab_focus();
+                    sb();
                 }
                 if res.needs_redraw {
                     da_ref.queue_draw();
@@ -704,6 +866,32 @@ impl EditorCanvas {
         (self.commit_text_fn)();
     }
 
+    pub fn update_active_text_style(&self) {
+        let updated = {
+            let mut s = self.state.borrow_mut();
+            let c = s.session.pen_color;
+            let f = s.session.font_size;
+            let p = s.session.text_pill_bg;
+            if let Some(edit) = s.active_text.as_mut() {
+                edit.color = c;
+                edit.font_size = f;
+                edit.pill_bg = p;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.da.queue_draw();
+        }
+    }
+
+    pub fn refocus_active_text(&self) {
+        if self.state.borrow().active_text.is_some() {
+            self.text_view.grab_focus();
+        }
+    }
+
     pub fn set_tool(&self, tool: ToolKind) {
         self.commit_pending_text();
         self.state.borrow_mut().session.set_tool(tool);
@@ -836,6 +1024,9 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
             }
         }
         for (idx, ann) in s.session.doc.annotations.iter().enumerate() {
+            if matches!(&s.active_text, Some(edit) if edit.target == TextEditTarget::Edit(idx)) {
+                continue;
+            }
             let show_sel = s.session.tool == ToolKind::Select
                 && s.session.doc.selected == Some(idx)
                 && ann.handles().is_empty();
@@ -843,6 +1034,9 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
         }
         if let Some(prev) = &s.session.preview {
             let _ = paint_annotation(cr, prev, false, Some(baked));
+        }
+        if let Some(edit) = &s.active_text {
+            draw_live_text_overlay(cr, edit, vp.scale);
         }
         if let Some(border) = s.border {
             paint_border(
@@ -1048,4 +1242,94 @@ fn draw_checkerboard(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, cell: 
         }
     }
     let _ = cr.fill();
+}
+
+fn line_char_advance(cr: &cairo::Context, line: &str, char_count: usize) -> f64 {
+    if char_count == 0 || line.is_empty() {
+        return 0.0;
+    }
+    let prefix: String = line.chars().take(char_count).collect();
+    cr.text_extents(&prefix)
+        .map(|e| e.x_advance())
+        .unwrap_or(0.0)
+}
+
+fn draw_live_text_overlay(cr: &cairo::Context, edit: &ActiveTextEdit, vp_scale: f64) {
+    let _ = cr.save();
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(edit.font_size);
+    let line_h = edit.font_size * 1.32;
+    let inv = 1.0 / vp_scale.max(0.25);
+
+    // Paint text selection highlight per line before the glyphs so ink stays crisp on top.
+    if let Some((sa, sb)) = edit.selection {
+        if sa < sb {
+            let mut offset = 0usize;
+            for (i, line) in edit.text.split('\n').enumerate() {
+                let len = line.chars().count();
+                let line_start = offset;
+                let line_end = offset + len;
+                if sb > line_start && sa <= line_end {
+                    let a = sa.saturating_sub(line_start).min(len);
+                    let b = (sb.saturating_sub(line_start)).min(len);
+                    let x0 = edit.pos.0 + line_char_advance(cr, line, a);
+                    let mut x1 = edit.pos.0 + line_char_advance(cr, line, b);
+                    if sb > line_end {
+                        x1 = x1.max(x0 + edit.font_size * 0.35);
+                    }
+                    if x1 > x0 {
+                        let y0 = edit.pos.1 + (i as f64) * line_h + edit.font_size * 0.06;
+                        trace_rounded_rect(cr, x0, y0, x1 - x0, edit.font_size * 1.12, 3.0);
+                        cr.set_source_rgba(0.24, 0.53, 0.98, 0.32);
+                        let _ = cr.fill();
+                    }
+                }
+                offset = line_end + 1;
+            }
+        }
+    }
+
+    paint_text(
+        cr,
+        edit.pos,
+        &edit.text,
+        edit.color,
+        edit.font_size,
+        edit.pill_bg,
+    );
+
+    if edit.caret_visible {
+        let mut offset = 0usize;
+        for (i, line) in edit.text.split('\n').enumerate() {
+            let len = line.chars().count();
+            let line_start = offset;
+            let line_end = offset + len;
+            if edit.cursor_char >= line_start && edit.cursor_char <= line_end {
+                let cx = edit.pos.0 + line_char_advance(cr, line, edit.cursor_char - line_start);
+                let top = edit.pos.1 + (i as f64) * line_h + edit.font_size * 0.08;
+                let bot = top + edit.font_size * 1.05;
+                let lum = 0.299 * edit.color.r + 0.587 * edit.color.g + 0.114 * edit.color.b;
+                let halo = if lum < 0.22 {
+                    (1.0, 1.0, 1.0, 0.5)
+                } else {
+                    (0.0, 0.0, 0.0, 0.45)
+                };
+                cr.set_line_cap(cairo::LineCap::Round);
+                cr.set_line_width((3.4 * inv).max(2.0));
+                cr.set_source_rgba(halo.0, halo.1, halo.2, halo.3);
+                cr.move_to(cx, top);
+                cr.line_to(cx, bot);
+                let _ = cr.stroke();
+
+                cr.set_line_width((1.8 * inv).max(1.2));
+                cr.set_source_rgba(edit.color.r, edit.color.g, edit.color.b, 1.0);
+                cr.move_to(cx, top);
+                cr.line_to(cx, bot);
+                let _ = cr.stroke();
+                break;
+            }
+            offset = line_end + 1;
+        }
+    }
+    let _ = cr.restore();
 }
