@@ -1,10 +1,21 @@
 use crate::annotations::{Annotation, RectF};
 use crate::pixel_ops::{RectI, RgbaBuffer, crop_rgba};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_BASE_REV: AtomicU64 = AtomicU64::new(1);
+
+fn next_base_rev() -> u64 {
+    NEXT_BASE_REV.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Full undoable document snapshot (supports restoring pre-crop base pixels + annotations).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocSnapshot {
-    pub base: RgbaBuffer,
+    /// Shared with the live document and other snapshots, so an undo step for a pen
+    /// stroke costs a few bytes instead of a full copy of the screenshot.
+    pub base: Arc<RgbaBuffer>,
+    pub base_rev: u64,
     pub annotations: Vec<Annotation>,
     pub next_step: u32,
 }
@@ -12,10 +23,15 @@ pub struct DocSnapshot {
 /// Active screenshot document in SnipV's editor.
 #[derive(Debug, Clone)]
 pub struct SnipDocument {
-    pub base: RgbaBuffer,
+    pub base: Arc<RgbaBuffer>,
     pub annotations: Vec<Annotation>,
     pub selected: Option<usize>,
     pub next_step: u32,
+    /// Changes every time the base pixels are replaced (new snip, crop, undo/redo),
+    /// so the UI can cache expensive per-image work between redraws.
+    base_rev: u64,
+    /// A selected item was grabbed but has not actually moved yet.
+    move_pending: bool,
     undo_stack: Vec<DocSnapshot>,
     redo_stack: Vec<DocSnapshot>,
 }
@@ -25,10 +41,12 @@ const MAX_UNDO_HISTORY: usize = 64;
 impl SnipDocument {
     pub fn new(base: RgbaBuffer) -> Self {
         Self {
-            base,
+            base: Arc::new(base),
             annotations: Vec::new(),
             selected: None,
             next_step: 1,
+            base_rev: next_base_rev(),
+            move_pending: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -42,6 +60,10 @@ impl SnipDocument {
         self.base.height
     }
 
+    pub fn base_rev(&self) -> u64 {
+        self.base_rev
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
@@ -52,7 +74,8 @@ impl SnipDocument {
 
     fn snapshot(&self) -> DocSnapshot {
         DocSnapshot {
-            base: self.base.clone(),
+            base: Arc::clone(&self.base),
+            base_rev: self.base_rev,
             annotations: self.annotations.clone(),
             next_step: self.next_step,
         }
@@ -68,6 +91,8 @@ impl SnipDocument {
 
     fn restore(&mut self, snap: DocSnapshot) {
         self.base = snap.base;
+        self.base_rev = snap.base_rev;
+        self.move_pending = false;
         self.annotations = snap.annotations;
         self.next_step = snap.next_step;
         self.selected = None;
@@ -129,22 +154,45 @@ impl SnipDocument {
         true
     }
 
-    /// Begins a move operation by pushing an undo snapshot once, then caller translates.
+    /// Begins a move of the selected item. The undo step is only recorded once the item
+    /// really moves, so simply clicking something never adds an empty step to Ctrl+Z.
     pub fn begin_move_selected(&mut self) -> bool {
-        if self.selected.is_some_and(|i| i < self.annotations.len()) {
-            self.push_undo();
-            true
-        } else {
-            false
-        }
+        self.move_pending = self.selected.is_some_and(|i| i < self.annotations.len());
+        self.move_pending
     }
 
-    pub fn translate_selected(&mut self, dx: f64, dy: f64) {
-        if let Some(idx) = self.selected {
-            if let Some(ann) = self.annotations.get_mut(idx) {
-                ann.translate(dx, dy);
-            }
+    /// Returns `true` if the selected item moved.
+    pub fn translate_selected(&mut self, dx: f64, dy: f64) -> bool {
+        if dx == 0.0 && dy == 0.0 {
+            return false;
         }
+        let Some(idx) = self.selected.filter(|i| *i < self.annotations.len()) else {
+            return false;
+        };
+        if self.move_pending {
+            self.move_pending = false;
+            self.push_undo();
+        }
+        self.annotations[idx].translate(dx, dy);
+        true
+    }
+
+    /// Adjusts the selected shape by one of its handles. Like moving, the whole drag is a
+    /// single undo step, recorded only once something really changes.
+    pub fn reshape_selected(&mut self, handle: usize, anchor: (f64, f64), to: (f64, f64)) -> bool {
+        let Some(idx) = self.selected.filter(|i| *i < self.annotations.len()) else {
+            return false;
+        };
+        let mut next = self.annotations[idx].clone();
+        if !next.reshape(handle, anchor, to) || next == self.annotations[idx] {
+            return false;
+        }
+        if self.move_pending {
+            self.move_pending = false;
+            self.push_undo();
+        }
+        self.annotations[idx] = next;
+        true
     }
 
     /// Byte-for-byte Windows 11 Snipping Tool crop behavior:
@@ -164,7 +212,8 @@ impl SnipDocument {
             return false;
         }
         self.push_undo();
-        self.base = crop_rgba(&self.base, r);
+        self.base = Arc::new(crop_rgba(&self.base, r));
+        self.base_rev = next_base_rev();
         let crop_f = RectF {
             x: r.x as f64,
             y: r.y as f64,

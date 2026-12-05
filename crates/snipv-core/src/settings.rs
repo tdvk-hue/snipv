@@ -45,7 +45,7 @@ impl Default for SnipSettings {
             glass_opacity: 0.78,
             auto_copy_on_capture: true,
             auto_copy_on_edit: true,
-            auto_save: false,
+            auto_save: true,
             save_dir: default_pictures_dir(),
             last_capture_mode: CaptureMode::Rectangle,
             delay_secs: 0,

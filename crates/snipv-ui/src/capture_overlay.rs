@@ -1,3 +1,4 @@
+use crate::icons::{Icon, icon_button, icon_label_box};
 use crate::render::{rgba_to_cairo_surface, trace_rounded_rect};
 use crate::theme::apply_theme_classes;
 use gtk::prelude::*;
@@ -66,11 +67,12 @@ pub fn show_capture_overlay(
     root.set_child(Some(&da));
 
     // Top-center frosted-glass Windows 11 capture mode pill
-    let (pill, mode_btns, delay_btn, close_btn) = build_capture_pill(initial_mode, initial_delay_secs);
-    pill.set_halign(gtk::Align::Center);
-    pill.set_valign(gtk::Align::Start);
-    pill.set_margin_top(18);
-    root.add_overlay(&pill);
+    let cp = build_capture_pill(initial_mode);
+    root.add_overlay(&cp.root);
+    let mode_btns = cp.mode_btns.clone();
+    let close_btn = cp.close_btn.clone();
+    let hint = cp.hint.clone();
+    let pill_root = cp.root.clone();
 
     // Wire mode buttons
     for (mode, btn) in mode_btns.iter() {
@@ -80,7 +82,9 @@ pub fn show_capture_overlay(
         let da_ref = da.clone();
         let win_ref = win.clone();
         let cb = Rc::clone(&on_captured);
+        let hint_ref = hint.clone();
         btn.connect_clicked(move |_| {
+            hint_ref.set_text(mode_hint(m));
             for (bm, b) in btns.iter() {
                 if *bm == m {
                     b.add_css_class("active");
@@ -113,22 +117,6 @@ pub fn show_capture_overlay(
                 }));
                 da_ref.queue_draw();
             }
-        });
-    }
-
-    // Wire delay toggle button (cycles 0s -> 3s -> 5s -> 10s -> 0s)
-    {
-        let st = Rc::clone(&state);
-        let dbtn = delay_btn.clone();
-        delay_btn.connect_clicked(move |_| {
-            let mut s = st.borrow_mut();
-            s.delay_secs = match s.delay_secs {
-                0 => 3,
-                3 => 5,
-                5 => 10,
-                _ => 0,
-            };
-            dbtn.set_label(&delay_label(s.delay_secs));
         });
     }
 
@@ -182,10 +170,13 @@ pub fn show_capture_overlay(
     {
         let st = Rc::clone(&state);
         let da_ref = da.clone();
+        let pill_drag = pill_root.clone();
         drag.connect_drag_begin(move |_, x, y| {
             let mut s = st.borrow_mut();
             let (sx, sy) =
                 widget_to_stage_px(&s, x, y, da_ref.width() as f64, da_ref.height() as f64);
+            pill_drag.set_opacity(0.0);
+            pill_drag.set_can_target(false);
             s.dragging = true;
             s.drag_start = (sx, sy);
             s.drag_curr = (sx, sy);
@@ -226,6 +217,8 @@ pub fn show_capture_overlay(
         let st = Rc::clone(&state);
         let win_ref = win.clone();
         let cb = Rc::clone(&on_captured);
+        let pill_end = pill_root.clone();
+        let da_end = da.clone();
         drag.connect_drag_end(move |_, _, _| {
             let outcome = {
                 let mut s = st.borrow_mut();
@@ -269,6 +262,11 @@ pub fn show_capture_overlay(
             if let Some((buf, m, d)) = outcome {
                 win_ref.close();
                 cb(Some(buf), m, d);
+            } else {
+                // Too small / nothing hit: bring the bar back and let the user try again.
+                pill_end.set_opacity(1.0);
+                pill_end.set_can_target(true);
+                da_end.queue_draw();
             }
         });
     }
@@ -334,14 +332,9 @@ pub fn build_overlay_preview_widget(
     });
     root.set_child(Some(&da));
 
-    let (pill, _, _, _) = build_capture_pill(CaptureMode::Rectangle, 0);
-    pill.set_halign(gtk::Align::Center);
-    pill.set_valign(gtk::Align::Start);
-    pill.set_margin_top(18);
-    if is_dark {
-        pill.add_css_class("glass");
-    }
-    root.add_overlay(&pill);
+    let cp = build_capture_pill(CaptureMode::Rectangle);
+    let _ = (is_dark, &cp.pill);
+    root.add_overlay(&cp.root);
     root
 }
 
@@ -369,37 +362,47 @@ fn widget_to_stage_px(s: &CaptureState, wx: f64, wy: f64, w_w: f64, w_h: f64) ->
     )
 }
 
-fn delay_label(secs: u32) -> String {
-    if secs == 0 {
-        "⏱ No delay".to_string()
-    } else {
-        format!("⏱ {secs}s")
+fn mode_hint(mode: CaptureMode) -> &'static str {
+    match mode {
+        CaptureMode::Rectangle => "Drag to select an area · Esc to cancel",
+        CaptureMode::Window => "Click a window to capture it · Esc to cancel",
+        CaptureMode::Fullscreen => "Capturing the whole screen",
+        CaptureMode::Freeform => "Draw around what you want · Esc to cancel",
     }
 }
 
-fn build_capture_pill(
-    active_mode: CaptureMode,
-    delay_secs: u32,
-) -> (
-    gtk::Box,
-    Vec<(CaptureMode, gtk::Button)>,
-    gtk::Button,
-    gtk::Button,
-) {
-    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+struct CapturePill {
+    /// Pill + hint, stacked.
+    root: gtk::Box,
+    pill: gtk::Box,
+    hint: gtk::Label,
+    mode_btns: Vec<(CaptureMode, gtk::Button)>,
+    close_btn: gtk::Button,
+}
+
+/// Same order and wording as the Windows capture bar: Rectangle · Window · Full screen · Freeform.
+fn build_capture_pill(active_mode: CaptureMode) -> CapturePill {
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.set_halign(gtk::Align::Center);
+    root.set_valign(gtk::Align::Start);
+    root.set_margin_top(14);
+
+    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     pill.add_css_class("capture-pill");
     pill.add_css_class("glass");
+    pill.set_halign(gtk::Align::Center);
 
     let modes = [
-        (CaptureMode::Rectangle, "▭ Rectangle"),
-        (CaptureMode::Window, "❐ Window"),
-        (CaptureMode::Fullscreen, "⛶ Fullscreen"),
-        (CaptureMode::Freeform, "✎ Freeform"),
+        (CaptureMode::Rectangle, Icon::ModeRect, "Rectangle"),
+        (CaptureMode::Window, Icon::ModeWindow, "Window"),
+        (CaptureMode::Fullscreen, Icon::ModeFullscreen, "Full screen"),
+        (CaptureMode::Freeform, Icon::ModeFreeform, "Freeform"),
     ];
     let mut mode_btns = Vec::new();
-    for (mode, label) in modes {
-        let btn = gtk::Button::with_label(label);
-        btn.add_css_class("tool-btn");
+    for (mode, ic, label) in modes {
+        let btn = gtk::Button::new();
+        btn.set_child(Some(&icon_label_box(ic, label)));
+        btn.add_css_class("sv-btn");
         if mode == active_mode {
             btn.add_css_class("active");
         }
@@ -408,20 +411,29 @@ fn build_capture_pill(
     }
 
     let sep = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    sep.add_css_class("snipv-sep");
+    sep.add_css_class("sv-sep");
     pill.append(&sep);
 
-    let delay_btn = gtk::Button::with_label(&delay_label(delay_secs));
-    delay_btn.add_css_class("action-btn");
-    delay_btn.set_tooltip_text(Some("Click to cycle snip delay (0s / 3s / 5s / 10s)"));
-    pill.append(&delay_btn);
-
-    let close_btn = gtk::Button::with_label("✕");
-    close_btn.add_css_class("action-btn");
-    close_btn.set_tooltip_text(Some("Cancel snip (Esc)"));
+    let close_btn = icon_button(Icon::Close, "Cancel (Esc)");
+    close_btn.add_css_class("sv-btn");
+    close_btn.add_css_class("icon-only");
     pill.append(&close_btn);
 
-    (pill, mode_btns, delay_btn, close_btn)
+    let hint = gtk::Label::new(Some(mode_hint(active_mode)));
+    hint.add_css_class("capture-hint");
+    hint.set_halign(gtk::Align::Center);
+    hint.set_can_target(false);
+
+    root.append(&pill);
+    root.append(&hint);
+
+    CapturePill {
+        root,
+        pill,
+        hint,
+        mode_btns,
+        close_btn,
+    }
 }
 
 fn draw_overlay_scene(
@@ -480,9 +492,14 @@ fn draw_overlay_scene(
             let _ = cr.paint();
             let _ = cr.restore();
 
-            cr.set_line_width(2.0);
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
-            cr.rectangle(rx + 0.5, ry + 0.5, rw - 1.0, rh - 1.0);
+            // Dark halo + white line: visible on both light and dark screens
+            cr.set_line_width(3.0);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.26);
+            cr.rectangle(rx, ry, rw, rh);
+            let _ = cr.stroke();
+            cr.set_line_width(1.5);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.98);
+            cr.rectangle(rx, ry, rw, rh);
             let _ = cr.stroke();
 
             // Dimension pill
@@ -501,13 +518,16 @@ fn draw_overlay_scene(
         let _ = cr.paint();
         let _ = cr.restore();
 
-        cr.set_line_width(2.2);
-        cr.set_source_rgba(0.38, 0.65, 0.98, 0.95);
-        cr.move_to(s.freeform_pts[0].0 * sx, s.freeform_pts[0].1 * sy);
-        for &(px, py) in &s.freeform_pts[1..] {
-            cr.line_to(px * sx, py * sy);
+        for (lw, rgba) in [(3.5, (0.0, 0.0, 0.0, 0.38)), (1.5, (1.0, 1.0, 1.0, 0.98))] {
+            cr.set_line_width(lw);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.set_source_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
+            cr.move_to(s.freeform_pts[0].0 * sx, s.freeform_pts[0].1 * sy);
+            for &(px, py) in &s.freeform_pts[1..] {
+                cr.line_to(px * sx, py * sy);
+            }
+            let _ = cr.stroke();
         }
-        let _ = cr.stroke();
     }
 }
 
@@ -520,7 +540,7 @@ fn draw_size_badge(
     max_w: f64,
     max_h: f64,
 ) {
-    let text = format!("{w} × {h} px");
+    let text = format!("{w} × {h}");
     cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
     cr.set_font_size(12.0);
     let ext = cr.text_extents(&text).ok();

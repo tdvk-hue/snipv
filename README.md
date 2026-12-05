@@ -1,10 +1,14 @@
 # SnipV
 
-Windows 11 Snipping Tool experience for GNOME Wayland — written in Rust + GTK4, with frosted-glass design matching ClipV.
+Windows 11 Snipping Tool for GNOME on Wayland — same workflow, only better. Rust + GTK4.
 
-## Phase 1 (Current)
-- Instant `Super+Shift+S` screen freeze capture overlay (Rectangle, Window, Fullscreen, Freeform + Delay timer)
-- Crisp 4K @ 125% scaling support via thin GNOME Shell 50/51 bridge
-- Immediate post-capture editor with Windows 11 crop semantics (crop replaces active image while keeping drawn lines intact, full Undo/Redo)
-- Pen, Highlighter (multiply blend), Arrow, Line, Rectangle, Ellipse, Step Numbers, Text, Blur/Pixelate redaction, Stroke Eraser, Crop, Color Picker
-- Seamless ClipV clipboard handoff
+- **Win + Shift + S** freezes the screen: pick a Rectangle, Window, Full screen or Freeform area.
+- The snip opens in the editor, is copied to the clipboard and saved to `Pictures/Screenshots`.
+- Mark it up: pen, highlighter, eraser, arrows / lines / boxes / ovals / numbered steps, text,
+  blur or pixelate private details, crop, colour picker. Everything can be undone (Ctrl+Z).
+- Copy (Ctrl+C), save (Ctrl+S), open a picture (Ctrl+O), print (Ctrl+P).
+
+Install: `./install.sh` (then log out and in once). Remove: `./uninstall.sh`.
+
+How it is built, the rules for changing it, and what is still missing compared with Windows:
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).

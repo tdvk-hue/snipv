@@ -1,6 +1,7 @@
 mod canvas;
 mod capture_overlay;
 mod editor_window;
+mod icons;
 mod render;
 mod shell;
 mod theme;
@@ -9,7 +10,7 @@ use capture_overlay::{build_overlay_preview_widget, show_capture_overlay};
 use editor_window::{EditorWindow, sample_annotated_document};
 use gtk::prelude::*;
 use gtk::{gio, glib, gsk};
-use render::{generate_sample_desktop_rgba, load_rgba_from_file};
+use render::{generate_sample_desktop_rgba, generate_setup_notice_rgba, load_rgba_from_file};
 use shell::ShellBridge;
 use snipv_core::{RectI, SnipDocument, SnipSettings, ToolKind};
 use std::cell::RefCell;
@@ -33,7 +34,19 @@ fn main() -> glib::ExitCode {
         let is_dark = !args.iter().any(|a| a == "--light");
         let overlay_mode = args.iter().any(|a| a == "--overlay");
         let crop_mode = args.iter().any(|a| a == "--crop");
-        return render_preview_png(&out_path, is_dark, overlay_mode, crop_mode);
+        // `--menu pen|highlighter|shapes|hide|eraser|more` also opens that menu in the picture
+        let menu = args
+            .iter()
+            .position(|a| a == "--menu")
+            .and_then(|i| args.get(i + 1))
+            .cloned();
+        // `--tool <letter>` picks a tool first (same letters as the keyboard shortcuts)
+        let tool = args
+            .iter()
+            .position(|a| a == "--tool")
+            .and_then(|i| args.get(i + 1))
+            .cloned();
+        return render_preview_png(&out_path, is_dark, overlay_mode, crop_mode, menu, tool);
     }
 
     let background = args.iter().any(|a| a == "--background");
@@ -44,7 +57,11 @@ fn main() -> glib::ExitCode {
         .cloned();
     let capture_arg = args.iter().any(|a| a == "--capture");
 
-    if !background && activate_running(APP_ID, capture_arg, open_path.as_deref()) {
+    // `--open` is forwarded to the already-running copy by GApplication itself (below).
+    if !background
+        && open_path.is_none()
+        && activate_running(APP_ID, capture_arg, None)
+    {
         return glib::ExitCode::SUCCESS;
     }
 
@@ -70,7 +87,7 @@ fn main() -> glib::ExitCode {
         let st = Rc::clone(&state);
         app.connect_activate(move |_| {
             if let Some(ui) = st.borrow().as_ref() {
-                ui.start_capture();
+                ui.start_capture(false);
             }
         });
     }
@@ -87,12 +104,19 @@ fn main() -> glib::ExitCode {
             if let Some(ui) = st.borrow().as_ref() {
                 if let Some(pos) = cmd_args.iter().position(|a| a == "--open") {
                     if let Some(path) = cmd_args.get(pos + 1) {
-                        ui.open_file(path);
+                        // Relative paths are relative to where the command was typed.
+                        let mut full = PathBuf::from(path);
+                        if full.is_relative() {
+                            if let Some(cwd) = cmd.cwd() {
+                                full = cwd.join(full);
+                            }
+                        }
+                        ui.open_file(&full.to_string_lossy());
                         return glib::ExitCode::SUCCESS;
                     }
                 }
                 if !cmd_args.iter().any(|a| a == "--background") {
-                    ui.start_capture();
+                    ui.start_capture(false);
                 }
             }
             glib::ExitCode::SUCCESS
@@ -200,7 +224,7 @@ impl SnipVApp {
             initial_doc,
             Rc::new(move || {
                 if let Some(me) = weak_self.upgrade() {
-                    me.start_capture();
+                    me.start_capture(true);
                 }
             }),
         );
@@ -212,13 +236,15 @@ impl SnipVApp {
         match load_rgba_from_file(std::path::Path::new(path)) {
             Ok(buf) => {
                 let ed = self.ensure_editor(SnipDocument::new(buf.clone()));
-                ed.load_capture(buf);
+                ed.load_picture(buf);
             }
             Err(e) => eprintln!("snipv --open error: {e}"),
         }
     }
 
-    fn start_capture(self: &Rc<Self>) {
+    /// `use_delay`: true for the editor's New button (honours the chosen delay, so a menu can
+    /// be opened first); false for the Win+Shift+S hotkey, which is always instant.
+    fn start_capture(self: &Rc<Self>, use_delay: bool) {
         if *self.capturing.borrow() {
             return;
         }
@@ -230,18 +256,25 @@ impl SnipVApp {
         }
 
         let me = Rc::clone(self);
-        let delay = self.settings.borrow().delay_secs;
+        let delay = if use_delay {
+            self.settings.borrow().delay_secs
+        } else {
+            0
+        };
         let run = move || {
             let Some(cap) = me.shell.capture_stage() else {
                 *me.capturing.borrow_mut() = false;
-                let fallback = generate_sample_desktop_rgba(
-                    1280,
-                    720,
-                    resolve_is_dark(me.settings.borrow().theme),
-                );
-                let ed = me.ensure_editor(SnipDocument::new(fallback.clone()));
-                ed.load_capture(fallback);
-                ed.show_toast("Log out & in once to enable instant screen freeze");
+                // No fake screenshot: if a picture is already open, keep it; otherwise show
+                // a plain notice. Neither is copied or saved.
+                if let Some(ed) = me.editor.borrow().as_ref() {
+                    ed.present();
+                    ed.show_toast("Could not grab the screen · log out and in once to finish setup");
+                    return;
+                }
+                let notice =
+                    generate_setup_notice_rgba(resolve_is_dark(me.settings.borrow().theme));
+                let ed = me.ensure_editor(SnipDocument::new(notice.clone()));
+                ed.load_picture(notice);
                 return;
             };
 
@@ -269,7 +302,7 @@ impl SnipVApp {
                     {
                         let mut s = me_done.settings.borrow_mut();
                         s.last_capture_mode = chosen_mode;
-                        s.delay_secs = chosen_delay;
+                        let _ = chosen_delay;
                         let _ = s.save();
                     }
                     if let Some(buf) = captured {
@@ -293,6 +326,8 @@ fn render_preview_png(
     is_dark: bool,
     overlay_mode: bool,
     crop_mode: bool,
+    menu: Option<String>,
+    tool: Option<String>,
 ) -> glib::ExitCode {
     if let Err(e) = gtk::init() {
         eprintln!("gtk::init failed: {e}");
@@ -313,6 +348,7 @@ fn render_preview_png(
     backdrop.set_hexpand(true);
     backdrop.set_vexpand(true);
 
+    let mut menu_button: Option<gtk::MenuButton> = None;
     let content_widget: gtk::Widget = if overlay_mode {
         let stage = generate_sample_desktop_rgba(1280, 800, is_dark);
         let ov = build_overlay_preview_widget(stage, RectI::new(160, 120, 740, 480), is_dark);
@@ -338,8 +374,34 @@ fn render_preview_png(
                 ed.set_crop_rect(cr);
             }
         }
+        match tool.as_deref() {
+            Some("v") => {
+                ed.select_tool(ToolKind::Select);
+                // Show the arrow selected, with its grab-handles
+                let mut s = ed.canvas.state.borrow_mut();
+                s.doc.selected = s
+                    .doc
+                    .annotations
+                    .iter()
+                    .position(|a| matches!(a, snipv_core::Annotation::Arrow { .. }));
+            }
+            Some("a") => ed.select_tool(ToolKind::Arrow),
+            Some("h") => ed.select_tool(ToolKind::Highlighter),
+            Some("b") => ed.select_tool(ToolKind::Blur),
+            Some("t") => ed.select_tool(ToolKind::Text),
+            _ => {}
+        }
+        menu_button = match menu.as_deref() {
+            Some("pen") => Some(ed.pen_menu.clone()),
+            Some("highlighter") => Some(ed.hl_menu.clone()),
+            Some("shapes") => Some(ed.shapes_menu.clone()),
+            Some("hide") => Some(ed.redact_menu.clone()),
+            Some("eraser") => Some(ed.eraser_menu.clone()),
+            Some("more") => Some(ed.settings_menu.clone()),
+            _ => None,
+        };
         ed.win.set_child(gtk::Widget::NONE);
-        ed.frame.add_css_class("glass");
+        ed.frame.add_css_class("preview-shadow");
         ed.frame.set_size_request(EDITOR_W, EDITOR_H);
         ed.frame.set_margin_top(24);
         ed.frame.set_margin_bottom(24);
@@ -373,7 +435,30 @@ fn render_preview_png(
 
     let paintable = gtk::WidgetPaintable::new(Some(&backdrop));
     let snapshot = gtk::Snapshot::new();
+
+    // Open the requested menu and let it lay out before taking the picture
+    let mut open_menu: Option<(gtk::Popover, f32, f32)> = None;
+    if let Some(mb) = &menu_button {
+        mb.popup();
+        let settle = std::time::Instant::now() + Duration::from_millis(350);
+        while std::time::Instant::now() < settle {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let (Some(pop), Some(b)) = (mb.popover(), mb.compute_bounds(&backdrop)) {
+            let x = (b.x() + b.width() * 0.5 - pop.width() as f32 * 0.5)
+                .clamp(8.0, (backdrop.width() - pop.width() - 8).max(8) as f32);
+            open_menu = Some((pop, x, b.y() + b.height()));
+        }
+    }
     paintable.snapshot(&snapshot, backdrop.width() as f64, backdrop.height() as f64);
+    if let Some((pop, x, y)) = &open_menu {
+        snapshot.translate(&gtk::graphene::Point::new(*x, *y));
+        let pp = gtk::WidgetPaintable::new(Some(pop));
+        pp.snapshot(&snapshot, pop.width() as f64, pop.height() as f64);
+    }
 
     let result = (|| -> Result<(), String> {
         let node = snapshot.to_node().ok_or("snapshot produced no render node")?;

@@ -214,11 +214,28 @@ impl ViewportTransform {
         zoom: f64,
         pan: (f64, f64),
     ) -> Self {
+        Self::compute_with_max_fit(img_w, img_h, widget_w, widget_h, padding, zoom, pan, 1.0)
+    }
+
+    /// Like [`compute`](Self::compute), but lets the caller cap the "fit" scale. On a display
+    /// scaled to 125 % the cap is `1 / 1.25`, so one screenshot pixel lands on exactly one
+    /// physical pixel and the picture stays perfectly sharp.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_max_fit(
+        img_w: u32,
+        img_h: u32,
+        widget_w: f64,
+        widget_h: f64,
+        padding: f64,
+        zoom: f64,
+        pan: (f64, f64),
+        max_fit_scale: f64,
+    ) -> Self {
         let iw = (img_w as f64).max(1.0);
         let ih = (img_h as f64).max(1.0);
         let avail_w = (widget_w - padding * 2.0).max(1.0);
         let avail_h = (widget_h - padding * 2.0).max(1.0);
-        let fit_scale = (avail_w / iw).min(avail_h / ih).min(1.0);
+        let fit_scale = (avail_w / iw).min(avail_h / ih).min(max_fit_scale.max(0.05));
         let scale = (fit_scale * zoom.clamp(0.1, 8.0)).max(0.05);
         let draw_w = iw * scale;
         let draw_h = ih * scale;

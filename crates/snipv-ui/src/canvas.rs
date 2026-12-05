@@ -1,13 +1,18 @@
+use crate::icons::{Icon, icon_button};
 use crate::render::{bake_redactions, paint_annotation, rgba_to_cairo_surface, trace_rounded_rect};
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use snipv_core::{
-    Annotation, Color, CropHandle, RectF, RectI, SnipDocument, ToolKind, ViewportTransform,
-    apply_crop_drag, constrain_shift_line, constrain_shift_rect, format_hex, hit_test_crop_handle,
+    Annotation, Color, CropHandle, RectF, RectI, RgbaBuffer, SnipDocument, ToolKind,
+    ViewportTransform, apply_crop_drag, box_blur_region, constrain_shift_line,
+    constrain_shift_rect, crop_rgba, format_hex, hit_test_crop_handle, pixelate_region,
     sample_pixel,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
+
+pub const CANVAS_PADDING: f64 = 28.0;
+const HANDLE_GRAB_PX: f64 = 11.0;
 
 pub struct CanvasState {
     pub doc: SnipDocument,
@@ -27,6 +32,38 @@ pub struct CanvasState {
     pub preview: Option<Annotation>,
     pub hover_img_pt: Option<(f64, f64)>,
     pub shift_held: bool,
+    /// Physical pixels per logical pixel (1.25 on a display scaled to 125 %).
+    pub device_scale: f64,
+    /// Screenshot with blur/pixelate applied, kept between redraws so drawing stays smooth
+    /// even on a 4K capture.
+    bake_cache: RefCell<Option<BakeCache>>,
+}
+
+/// One blur/pixelate area: (is_pixelate, x, y, w, h, strength).
+type RedactionKey = (bool, i32, i32, i32, i32, u32);
+
+struct BakeCache {
+    base_rev: u64,
+    redactions: Vec<RedactionKey>,
+    baked: Rc<RgbaBuffer>,
+    surface: cairo::ImageSurface,
+}
+
+fn redaction_keys(annotations: &[Annotation]) -> Vec<RedactionKey> {
+    annotations
+        .iter()
+        .filter_map(|a| match a {
+            Annotation::Blur { rect, radius } => {
+                let r = rect.to_rect_i();
+                Some((false, r.x, r.y, r.w, r.h, *radius))
+            }
+            Annotation::Pixelate { rect, block_size } => {
+                let r = rect.to_rect_i();
+                Some((true, r.x, r.y, r.w, r.h, *block_size))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 impl CanvasState {
@@ -49,7 +86,72 @@ impl CanvasState {
             preview: None,
             hover_img_pt: None,
             shift_held: false,
+            device_scale: 1.0,
+            bake_cache: RefCell::new(None),
         }
+    }
+
+    /// Returns the screenshot with all committed blur/pixelate areas applied, reusing the
+    /// previous result unless the picture or those areas actually changed.
+    fn baked(&self) -> Option<(Rc<RgbaBuffer>, cairo::ImageSurface)> {
+        let keys = redaction_keys(&self.doc.annotations);
+        let mut cache = self.bake_cache.borrow_mut();
+        if let Some(c) = cache.as_ref() {
+            if c.base_rev == self.doc.base_rev() && c.redactions == keys {
+                return Some((Rc::clone(&c.baked), c.surface.clone()));
+            }
+        }
+        let baked = Rc::new(bake_redactions(&self.doc.base, &self.doc.annotations, None));
+        let surface = rgba_to_cairo_surface(&baked).ok()?;
+        *cache = Some(BakeCache {
+            base_rev: self.doc.base_rev(),
+            redactions: keys,
+            baked: Rc::clone(&baked),
+            surface: surface.clone(),
+        });
+        Some((baked, surface))
+    }
+
+    pub fn viewport(&self, widget_w: f64, widget_h: f64) -> ViewportTransform {
+        let ds = self.device_scale.max(0.25);
+        let mut vp = ViewportTransform::compute_with_max_fit(
+            self.doc.width(),
+            self.doc.height(),
+            widget_w.max(1.0),
+            widget_h.max(1.0),
+            CANVAS_PADDING,
+            self.zoom,
+            self.pan,
+            1.0 / ds,
+        );
+        // Snap to the physical pixel grid so a 100 % view is not softened.
+        vp.offset_x = (vp.offset_x * ds).round() / ds;
+        vp.offset_y = (vp.offset_y * ds).round() / ds;
+        vp
+    }
+
+    /// True zoom in percent, where 100 means one screenshot pixel per screen pixel.
+    pub fn zoom_percent(&self, widget_w: f64, widget_h: f64) -> i32 {
+        (self.viewport(widget_w, widget_h).scale * self.device_scale * 100.0).round() as i32
+    }
+
+    pub fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+    }
+
+    /// Is the user in the middle of drawing something right now?
+    pub fn is_drawing(&self) -> bool {
+        self.preview.is_some() || self.active_crop_handle != CropHandle::None
+    }
+
+    pub fn crop_is_adjusted(&self) -> bool {
+        self.crop_rect.is_some_and(|r| {
+            r.x != 0
+                || r.y != 0
+                || r.w != self.doc.width() as i32
+                || r.h != self.doc.height() as i32
+        })
     }
 
     pub fn start_crop_mode(&mut self) {
@@ -109,19 +211,22 @@ impl EditorCanvas {
         overlay.set_child(Some(&da));
 
         // Inline floating text input for the Text tool
-        let inline_text_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let inline_text_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         inline_text_box.add_css_class("inline-text-box");
         inline_text_box.set_halign(gtk::Align::Start);
         inline_text_box.set_valign(gtk::Align::Start);
         inline_text_box.set_visible(false);
 
         let inline_entry = gtk::Entry::new();
-        inline_entry.set_placeholder_text(Some("Type label, press Enter…"));
+        inline_entry.set_placeholder_text(Some("Type, then press Enter"));
         inline_entry.set_width_chars(24);
-        let inline_ok = gtk::Button::with_label("✓");
-        inline_ok.add_css_class("primary-pill");
-        let inline_cancel = gtk::Button::with_label("✕");
-        inline_cancel.add_css_class("secondary-pill");
+        let inline_ok = icon_button(Icon::Check, "Add text (Enter)");
+        inline_ok.add_css_class("sv-btn");
+        inline_ok.add_css_class("small");
+        inline_ok.add_css_class("active");
+        let inline_cancel = icon_button(Icon::Close, "Cancel (Esc)");
+        inline_cancel.add_css_class("sv-btn");
+        inline_cancel.add_css_class("small");
         inline_text_box.append(&inline_entry);
         inline_text_box.append(&inline_ok);
         inline_text_box.append(&inline_cancel);
@@ -138,10 +243,22 @@ impl EditorCanvas {
         // Draw callback
         {
             let st = Rc::clone(&state);
-            da.set_draw_func(move |_, cr, w, h| {
+            da.set_draw_func(move |da, cr, w, h| {
+                let ds = da
+                    .native()
+                    .and_then(|n| n.surface())
+                    .map(|surf| surf.scale())
+                    .unwrap_or(1.0);
+                if let Ok(mut s) = st.try_borrow_mut() {
+                    s.device_scale = ds;
+                }
                 let s = st.borrow();
                 draw_canvas(cr, &s, w as f64, h as f64);
             });
+        }
+        {
+            let cb = callbacks.clone();
+            da.connect_resize(move |_, _, _| (cb.on_state_changed)(false));
         }
 
         // Inline text commit/cancel
@@ -213,9 +330,27 @@ impl EditorCanvas {
                         let handle = hit_test_crop_handle(crop, img_pt, 10.0 / vp.scale);
                         da_ref.set_cursor_from_name(Some(cursor_for_handle(handle)));
                     }
-                } else if s.tool == ToolKind::ColorPicker {
+                } else if matches!(
+                    s.tool,
+                    ToolKind::ColorPicker | ToolKind::Pen | ToolKind::Highlighter
+                ) {
                     da_ref.queue_draw();
+                } else if tool_edits_shapes(s.tool) {
+                    let over = hit_selected_handle(&s, img_pt, HANDLE_GRAB_PX / vp.scale).is_some();
+                    da_ref.set_cursor_from_name(Some(if over {
+                        "move"
+                    } else {
+                        cursor_for_tool(s.tool)
+                    }));
                 }
+            });
+        }
+        {
+            let st = Rc::clone(&state);
+            let da_ref = da.clone();
+            motion.connect_leave(move |_| {
+                st.borrow_mut().hover_img_pt = None;
+                da_ref.queue_draw();
             });
         }
         da.add_controller(motion);
@@ -224,6 +359,9 @@ impl EditorCanvas {
         let drag_origin: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
         let drag_moving_selected: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
         let drag_last_img: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
+        let drag_did_move: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+        // (handle index, fixed anchor) while a shape handle is being dragged
+        let drag_reshape: Rc<RefCell<Option<(usize, (f64, f64))>>> = Rc::new(RefCell::new(None));
 
         let drag = gtk::GestureDrag::new();
         drag.set_button(gdk::BUTTON_PRIMARY);
@@ -232,6 +370,8 @@ impl EditorCanvas {
             let da_ref = da.clone();
             let orig = Rc::clone(&drag_origin);
             let moving = Rc::clone(&drag_moving_selected);
+            let moved = Rc::clone(&drag_did_move);
+            let reshape = Rc::clone(&drag_reshape);
             let last_pt = Rc::clone(&drag_last_img);
             let box_ref = inline_text_box.clone();
             let entry_ref = inline_entry.clone();
@@ -252,6 +392,16 @@ impl EditorCanvas {
                 *orig.borrow_mut() = clamped;
                 *last_pt.borrow_mut() = clamped;
                 *moving.borrow_mut() = false;
+                *moved.borrow_mut() = false;
+                *reshape.borrow_mut() = None;
+
+                // Grabbing a handle of the shape that was just drawn (or selected) adjusts it
+                // instead of starting a new one.
+                if let Some(grab) = hit_selected_handle(&s, img_pt, HANDLE_GRAB_PX / vp.scale) {
+                    s.doc.begin_move_selected();
+                    *reshape.borrow_mut() = Some(grab);
+                    return;
+                }
 
                 match s.tool {
                     ToolKind::ColorPicker => {
@@ -300,7 +450,9 @@ impl EditorCanvas {
                         if s.doc.select_at(clamped, tol).is_some() {
                             *moving.borrow_mut() = s.doc.begin_move_selected();
                         }
+                        drop(s);
                         da_ref.queue_draw();
+                        (cb.on_state_changed)(false);
                     }
                     ToolKind::Crop => {
                         if let Some(crop) = s.crop_rect {
@@ -391,6 +543,8 @@ impl EditorCanvas {
             let orig = Rc::clone(&drag_origin);
             let moving = Rc::clone(&drag_moving_selected);
             let last_pt = Rc::clone(&drag_last_img);
+            let moved = Rc::clone(&drag_did_move);
+            let reshape = Rc::clone(&drag_reshape);
             let cb = callbacks.clone();
 
             drag.connect_drag_update(move |g, dx, dy| {
@@ -404,6 +558,25 @@ impl EditorCanvas {
                     (start_img.1 + dy / vp.scale).clamp(0.0, s.doc.height() as f64),
                 );
                 s.hover_img_pt = Some(curr_img);
+
+                if let Some((handle, anchor)) = *reshape.borrow() {
+                    let is_line = s
+                        .doc
+                        .selected
+                        .and_then(|i| s.doc.annotations.get(i))
+                        .is_some_and(|a| a.handles().len() == 2);
+                    let to = match (s.shift_held, is_line) {
+                        (true, true) => constrain_shift_line(anchor, curr_img),
+                        (true, false) => constrain_shift_rect(anchor, curr_img),
+                        (false, _) => curr_img,
+                    };
+                    if s.doc.reshape_selected(handle, anchor, to) {
+                        *moved.borrow_mut() = true;
+                    }
+                    drop(s);
+                    da_ref.queue_draw();
+                    return;
+                }
 
                 if s.tool == ToolKind::Crop {
                     if let (Some(start_rect), h) = (s.crop_drag_start_rect, s.active_crop_handle) {
@@ -425,11 +598,15 @@ impl EditorCanvas {
                             return;
                         }
                     }
-                } else if s.tool == ToolKind::Select && *moving.borrow() {
-                    let prev = *last_pt.borrow();
-                    s.doc.translate_selected(curr_img.0 - prev.0, curr_img.1 - prev.1);
-                    *last_pt.borrow_mut() = curr_img;
-                    da_ref.queue_draw();
+                } else if s.tool == ToolKind::Select {
+                    if *moving.borrow() {
+                        let prev = *last_pt.borrow();
+                        if s.doc.translate_selected(curr_img.0 - prev.0, curr_img.1 - prev.1) {
+                            *moved.borrow_mut() = true;
+                        }
+                        *last_pt.borrow_mut() = curr_img;
+                        da_ref.queue_draw();
+                    }
                     return;
                 } else if s.tool == ToolKind::Eraser {
                     let tol = 8.0 / vp.scale;
@@ -445,7 +622,10 @@ impl EditorCanvas {
                 if let Some(prev) = s.preview.as_mut() {
                     match prev {
                         Annotation::Pen { points, .. } | Annotation::Highlighter { points, .. } => {
-                            if let Some(&last) = points.last() {
+                            if shift {
+                                // Shift = ruler: a perfectly straight stroke from where it began.
+                                *points = vec![start_img, constrain_shift_line(start_img, curr_img)];
+                            } else if let Some(&last) = points.last() {
                                 if (curr_img.0 - last.0).powi(2) + (curr_img.1 - last.1).powi(2) >= 2.25 {
                                     points.push(curr_img);
                                 }
@@ -480,6 +660,8 @@ impl EditorCanvas {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
             let moving = Rc::clone(&drag_moving_selected);
+            let moved = Rc::clone(&drag_did_move);
+            let reshape = Rc::clone(&drag_reshape);
             let cb = callbacks.clone();
 
             drag.connect_drag_end(move |_, _, _| {
@@ -488,8 +670,9 @@ impl EditorCanvas {
                     let mut s = st.borrow_mut();
                     s.active_crop_handle = CropHandle::None;
                     s.crop_drag_start_rect = None;
-                    if *moving.borrow() {
-                        *moving.borrow_mut() = false;
+                    *moving.borrow_mut() = false;
+                    *reshape.borrow_mut() = None;
+                    if moved.replace(false) {
                         committed = true;
                     }
                     if let Some(ann) = s.preview.take() {
@@ -544,7 +727,7 @@ impl EditorCanvas {
         da.add_controller(pan_drag);
 
         // Ctrl+Scroll zoom
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
@@ -554,10 +737,27 @@ impl EditorCanvas {
                 if mods.contains(gdk::ModifierType::CONTROL_MASK) {
                     let mut s = st.borrow_mut();
                     let factor = if dy < 0.0 { 1.12 } else { 1.0 / 1.12 };
-                    s.zoom = (s.zoom * factor).clamp(0.2, 6.0);
+                    s.zoom = (s.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                    if s.zoom <= 1.0 {
+                        s.pan = (0.0, 0.0);
+                    }
                     drop(s);
                     da_ref.queue_draw();
                     (cb.on_state_changed)(false);
+                    return glib::Propagation::Stop;
+                }
+                // Plain scrolling moves around a zoomed-in picture.
+                let mut s = st.borrow_mut();
+                if s.zoom > 1.0 {
+                    let step = 48.0;
+                    if mods.contains(gdk::ModifierType::SHIFT_MASK) {
+                        s.pan.0 -= dy * step;
+                    } else {
+                        s.pan.0 -= _dx * step;
+                        s.pan.1 -= dy * step;
+                    }
+                    drop(s);
+                    da_ref.queue_draw();
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
@@ -577,33 +777,119 @@ impl EditorCanvas {
         if tool == ToolKind::Crop {
             s.start_crop_mode();
         }
-        let cursor = match tool {
-            ToolKind::Select => "default",
-            ToolKind::Text => "text",
-            ToolKind::ColorPicker => "crosshair",
-            ToolKind::Eraser => "cell",
-            _ => "crosshair",
-        };
+        if !tool_edits_shapes(tool) {
+            s.doc.selected = None;
+        }
         drop(s);
-        self.da.set_cursor_from_name(Some(cursor));
+        self.da.set_cursor_from_name(Some(cursor_for_tool(tool)));
         self.da.queue_draw();
     }
 
     pub fn queue_draw(&self) {
         self.da.queue_draw();
     }
+
+    pub fn zoom_by(&self, factor: f64) {
+        let mut s = self.state.borrow_mut();
+        s.zoom = (s.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        if s.zoom <= 1.0 {
+            s.pan = (0.0, 0.0);
+        }
+        drop(s);
+        self.da.queue_draw();
+    }
+
+    pub fn zoom_percent(&self) -> i32 {
+        self.state
+            .borrow()
+            .zoom_percent(self.da.width() as f64, self.da.height() as f64)
+    }
 }
 
-fn viewport_for(s: &CanvasState, da: &gtk::DrawingArea) -> ViewportTransform {
-    ViewportTransform::compute(
-        s.doc.width(),
-        s.doc.height(),
-        (da.width() as f64).max(1.0),
-        (da.height() as f64).max(1.0),
-        28.0,
-        s.zoom,
-        s.pan,
+/// Tools in which the handles of the selected shape can be grabbed to adjust it.
+pub fn tool_edits_shapes(tool: ToolKind) -> bool {
+    matches!(
+        tool,
+        ToolKind::Select
+            | ToolKind::Arrow
+            | ToolKind::Line
+            | ToolKind::Rectangle
+            | ToolKind::Ellipse
+            | ToolKind::Blur
+            | ToolKind::Pixelate
     )
+}
+
+/// Handles of the currently selected shape (image coordinates), if they should be shown.
+fn visible_handles(s: &CanvasState) -> Vec<(f64, f64)> {
+    if !tool_edits_shapes(s.tool) || s.preview.is_some() {
+        return Vec::new();
+    }
+    s.doc
+        .selected
+        .and_then(|i| s.doc.annotations.get(i))
+        .map(|a| a.handles())
+        .unwrap_or_default()
+}
+
+/// Which handle (index, fixed anchor point) is under `img_pt`?
+fn hit_selected_handle(
+    s: &CanvasState,
+    img_pt: (f64, f64),
+    tol: f64,
+) -> Option<(usize, (f64, f64))> {
+    let handles = visible_handles(s);
+    let ann = s.doc.selected.and_then(|i| s.doc.annotations.get(i))?;
+    handles
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| (h.0 - img_pt.0).hypot(h.1 - img_pt.1) <= tol)
+        .min_by(|a, b| {
+            let da = (a.1.0 - img_pt.0).hypot(a.1.1 - img_pt.1);
+            let db = (b.1.0 - img_pt.0).hypot(b.1.1 - img_pt.1);
+            da.total_cmp(&db)
+        })
+        .and_then(|(i, _)| ann.handle_anchor(i).map(|anchor| (i, anchor)))
+}
+
+fn cursor_for_tool(tool: ToolKind) -> &'static str {
+    match tool {
+        ToolKind::Select => "default",
+        ToolKind::Text => "text",
+        ToolKind::Eraser => "cell",
+        // The pen and highlighter draw their own tip (true size and colour) instead.
+        ToolKind::Pen | ToolKind::Highlighter => "none",
+        _ => "crosshair",
+    }
+}
+
+const MIN_ZOOM: f64 = 0.2;
+const MAX_ZOOM: f64 = 8.0;
+
+fn viewport_for(s: &CanvasState, da: &gtk::DrawingArea) -> ViewportTransform {
+    s.viewport(da.width() as f64, da.height() as f64)
+}
+
+/// Blurs/pixelates just the area being dragged right now, so the live preview costs only
+/// as much as that small area instead of the whole screenshot.
+fn live_redaction_patch(baked: &RgbaBuffer, ann: &Annotation) -> Option<(RgbaBuffer, RectI)> {
+    let (rect, is_pixelate, strength) = match ann {
+        Annotation::Blur { rect, radius } => (rect.to_rect_i(), false, *radius),
+        Annotation::Pixelate { rect, block_size } => (rect.to_rect_i(), true, *block_size),
+        _ => return None,
+    };
+    let r = rect.clamp_to(baked.width, baked.height);
+    if r.w < 1 || r.h < 1 {
+        return None;
+    }
+    let mut patch = crop_rgba(baked, r);
+    let local = RectI::new(0, 0, r.w, r.h);
+    if is_pixelate {
+        pixelate_region(&mut patch, local, strength);
+    } else {
+        box_blur_region(&mut patch, local, strength);
+    }
+    Some((patch, r))
 }
 
 fn cursor_for_handle(h: CropHandle) -> &'static str {
@@ -622,40 +908,60 @@ fn cursor_for_handle(h: CropHandle) -> &'static str {
 }
 
 pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h: f64) {
-    let vp = ViewportTransform::compute(
-        s.doc.width(),
-        s.doc.height(),
-        widget_w,
-        widget_h,
-        28.0,
-        s.zoom,
-        s.pan,
-    );
+    let vp = s.viewport(widget_w, widget_h);
     let (ix, iy, iw, ih) = vp.image_rect_on_widget();
 
-    // Soft drop shadow behind active photo
-    for i in 1..=4 {
-        let pad = i as f64 * 2.5;
-        trace_rounded_rect(cr, ix - pad * 0.4, iy + pad * 0.5, iw + pad * 0.8, ih + pad * 0.8, 6.0);
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.14 / (i as f64));
+    // Soft drop shadow behind the photo (many faint layers = smooth falloff, no banding)
+    for i in 1..=12 {
+        let grow = i as f64 * 1.5;
+        trace_rounded_rect(
+            cr,
+            ix - grow,
+            iy - grow + 3.0 + grow * 0.25,
+            iw + grow * 2.0,
+            ih + grow * 2.0,
+            grow + 1.0,
+        );
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.016);
         let _ = cr.fill();
     }
 
-    // Subtle transparency checkerboard behind image (visible on freeform snips)
     let _ = cr.save();
     cr.rectangle(ix, iy, iw, ih);
     cr.clip();
+    // Checkerboard shows through see-through areas (freeform snips)
     draw_checkerboard(cr, ix, iy, iw, ih, 10.0);
 
-    let baked = bake_redactions(&s.doc.base, &s.doc.annotations, s.preview.as_ref());
-    if let Ok(surf) = rgba_to_cairo_surface(&baked) {
+    if let Some((baked, surf)) = s.baked() {
         let _ = cr.save();
         cr.translate(ix, iy);
         cr.scale(vp.scale, vp.scale);
         let _ = cr.set_source_surface(&surf, 0.0, 0.0);
+        if vp.scale > 1.6 {
+            // Zoomed far in: show honest, sharp pixels instead of a smeared picture.
+            cr.source().set_filter(cairo::Filter::Nearest);
+        }
         let _ = cr.paint();
+        if let Some(prev) = &s.preview {
+            if let Some((patch, r)) = live_redaction_patch(&baked, prev) {
+                if let Ok(psurf) = rgba_to_cairo_surface(&patch) {
+                    let _ = cr.set_source_surface(&psurf, r.x as f64, r.y as f64);
+                    cr.rectangle(r.x as f64, r.y as f64, r.w as f64, r.h as f64);
+                    let _ = cr.fill();
+                }
+                // Thin outline so the area is visible while dragging on flat backgrounds
+                cr.set_line_width(1.0 / vp.scale);
+                cr.set_dash(&[4.0 / vp.scale, 3.0 / vp.scale], 0.0);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+                cr.rectangle(r.x as f64, r.y as f64, r.w as f64, r.h as f64);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            }
+        }
         for (idx, ann) in s.doc.annotations.iter().enumerate() {
-            let show_sel = s.tool == ToolKind::Select && s.doc.selected == Some(idx);
+            let show_sel = s.tool == ToolKind::Select
+                && s.doc.selected == Some(idx)
+                && ann.handles().is_empty();
             let _ = paint_annotation(cr, ann, show_sel, Some(&baked));
         }
         if let Some(prev) = &s.preview {
@@ -665,11 +971,44 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
     }
     let _ = cr.restore();
 
-    // Crisp image border
+    // Hairline around the photo so light screenshots do not melt into a light background
     cr.set_line_width(1.0);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
-    cr.rectangle(ix + 0.5, iy + 0.5, iw - 1.0, ih - 1.0);
+    cr.set_source_rgba(0.5, 0.5, 0.55, 0.35);
+    cr.rectangle(ix - 0.5, iy - 0.5, iw + 1.0, ih + 1.0);
     let _ = cr.stroke();
+
+    // Grab-handles on the selected shape
+    for (hx, hy) in visible_handles(s) {
+        let (wx, wy) = vp.image_to_widget((hx, hy));
+        cr.arc(wx, wy, 5.5, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+        let _ = cr.fill_preserve();
+        cr.set_line_width(2.0);
+        cr.set_source_rgba(0.15, 0.39, 0.92, 1.0);
+        let _ = cr.stroke();
+    }
+
+    // Pen / highlighter tip: shows the real size and colour before you draw
+    if matches!(s.tool, ToolKind::Pen | ToolKind::Highlighter) {
+        if let Some(pt) = s.hover_img_pt {
+            let (wx, wy) = vp.image_to_widget(pt);
+            let (color, width, alpha) = if s.tool == ToolKind::Pen {
+                (s.pen_color, s.pen_width, 1.0)
+            } else {
+                (s.highlighter_color, s.highlighter_width, 0.55)
+            };
+            let r = (width * vp.scale * 0.5).max(2.0);
+            cr.arc(wx, wy, r, 0.0, std::f64::consts::TAU);
+            cr.set_source_rgba(color.r, color.g, color.b, alpha);
+            let _ = cr.fill_preserve();
+            cr.set_line_width(2.5);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+            let _ = cr.stroke_preserve();
+            cr.set_line_width(1.0);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+            let _ = cr.stroke();
+        }
+    }
 
     // Active crop overlay with 8 Windows-style handles & rule-of-thirds guides
     if s.tool == ToolKind::Crop {

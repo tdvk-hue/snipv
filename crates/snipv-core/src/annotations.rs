@@ -363,6 +363,70 @@ impl Annotation {
         }
     }
 
+    /// Grab points for adjusting a shape after it was drawn.
+    /// Lines/arrows: `[start, end]`. Boxes, ovals, blur and pixelate areas: the four corners
+    /// clockwise from top-left. Free ink, text and step numbers have none (they only move).
+    pub fn handles(&self) -> Vec<(f64, f64)> {
+        match self {
+            Annotation::Line { start, end, .. } | Annotation::Arrow { start, end, .. } => {
+                vec![*start, *end]
+            }
+            Annotation::Rectangle { rect, .. }
+            | Annotation::Ellipse { rect, .. }
+            | Annotation::Blur { rect, .. }
+            | Annotation::Pixelate { rect, .. } => vec![
+                (rect.x, rect.y),
+                (rect.right(), rect.y),
+                (rect.right(), rect.bottom()),
+                (rect.x, rect.bottom()),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The point that stays put while `handle` is dragged: the other end of a line, or the
+    /// opposite corner of a box.
+    pub fn handle_anchor(&self, handle: usize) -> Option<(f64, f64)> {
+        let h = self.handles();
+        match h.len() {
+            2 => h.get(1 - handle.min(1)).copied(),
+            4 => h.get((handle + 2) % 4).copied(),
+            _ => None,
+        }
+    }
+
+    /// Moves `handle` to `to`, keeping `anchor` (from [`handle_anchor`](Self::handle_anchor),
+    /// captured when the drag began) fixed. Returns `false` if the result would be too small.
+    pub fn reshape(&mut self, handle: usize, anchor: (f64, f64), to: (f64, f64)) -> bool {
+        match self {
+            Annotation::Line { start, end, .. } | Annotation::Arrow { start, end, .. } => {
+                if dist(anchor, to) < 3.0 {
+                    return false;
+                }
+                if handle == 0 {
+                    *start = to;
+                    *end = anchor;
+                } else {
+                    *start = anchor;
+                    *end = to;
+                }
+                true
+            }
+            Annotation::Rectangle { rect, .. }
+            | Annotation::Ellipse { rect, .. }
+            | Annotation::Blur { rect, .. }
+            | Annotation::Pixelate { rect, .. } => {
+                let r = RectF::from_points(anchor.0, anchor.1, to.0, to.1);
+                if r.w < 4.0 || r.h < 4.0 {
+                    return false;
+                }
+                *rect = r;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn intersects_rect(&self, crop: RectF) -> bool {
         self.bounding_box().intersects(crop)
     }

@@ -1,6 +1,8 @@
-use crate::canvas::{CanvasCallbacks, EditorCanvas};
+use crate::canvas::{CanvasCallbacks, EditorCanvas, tool_edits_shapes};
+use crate::icons::{Icon, IconView, icon, icon_button, icon_label_button};
 use crate::render::{
-    export_document_png_bytes, generate_sample_desktop_rgba, save_document_to_file,
+    export_document_png_bytes, generate_sample_desktop_rgba, load_rgba_from_file,
+    render_document_surface, save_document_to_file,
 };
 use crate::shell::{GlassTracker, ShellBridge};
 use crate::theme::{
@@ -16,6 +18,56 @@ use snipv_core::{
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+type EditorWeak = Rc<RefCell<Option<std::rc::Weak<EditorWindow>>>>;
+
+const SHAPE_TOOLS: [ToolKind; 5] = [
+    ToolKind::Arrow,
+    ToolKind::Line,
+    ToolKind::Rectangle,
+    ToolKind::Ellipse,
+    ToolKind::StepNumber,
+];
+const REDACT_TOOLS: [ToolKind; 2] = [ToolKind::Blur, ToolKind::Pixelate];
+
+fn tool_icon(tool: ToolKind) -> Icon {
+    match tool {
+        ToolKind::Select => Icon::Cursor,
+        ToolKind::Pen => Icon::Pen,
+        ToolKind::Highlighter => Icon::Highlighter,
+        ToolKind::Arrow => Icon::Arrow,
+        ToolKind::Line => Icon::Line,
+        ToolKind::Rectangle => Icon::Rect,
+        ToolKind::Ellipse => Icon::Ellipse,
+        ToolKind::Text => Icon::Text,
+        ToolKind::Blur => Icon::Blur,
+        ToolKind::Pixelate => Icon::Pixelate,
+        ToolKind::StepNumber => Icon::Step,
+        ToolKind::Eraser => Icon::Eraser,
+        ToolKind::Crop => Icon::Crop,
+        ToolKind::ColorPicker => Icon::Picker,
+    }
+}
+
+/// One short, friendly line telling the user what the current tool does.
+fn tool_hint(tool: ToolKind) -> &'static str {
+    match tool {
+        ToolKind::Select => "Click something you added to select it · drag to move · Delete removes it",
+        ToolKind::Pen => "Draw on the picture",
+        ToolKind::Highlighter => "Drag across text to highlight it",
+        ToolKind::Arrow => "Drag to draw an arrow · hold Shift to keep it straight",
+        ToolKind::Line => "Drag to draw a line · hold Shift to keep it straight",
+        ToolKind::Rectangle => "Drag to draw a box · hold Shift for a square",
+        ToolKind::Ellipse => "Drag to draw an oval · hold Shift for a circle",
+        ToolKind::StepNumber => "Click to place numbered steps: 1, 2, 3 …",
+        ToolKind::Text => "Click where the text should go",
+        ToolKind::Blur => "Drag over anything you want to hide",
+        ToolKind::Pixelate => "Drag over anything you want to hide",
+        ToolKind::Eraser => "Click or drag over something you added to remove it",
+        ToolKind::Crop => "Drag the corners to choose what to keep · Enter to crop · Esc to cancel",
+        ToolKind::ColorPicker => "Click a colour to copy its code",
+    }
+}
+
 pub struct EditorWindow {
     pub win: gtk::Window,
     pub frame: gtk::Box,
@@ -26,16 +78,31 @@ pub struct EditorWindow {
     crop_bar: gtk::Box,
     crop_size_lbl: gtk::Label,
     dim_lbl: gtk::Label,
-    zoom_lbl: gtk::Label,
+    hint_lbl: gtk::Label,
+    zoom_btn: gtk::Button,
     undo_btn: gtk::Button,
     redo_btn: gtk::Button,
     toast_lbl: gtk::Label,
     toast_rev: gtk::Revealer,
     toast_gen: Rc<Cell<u64>>,
     copy_debounce: Rc<RefCell<Option<glib::SourceId>>>,
-    tool_buttons: Rc<RefCell<Vec<(ToolKind, gtk::Button)>>>,
-    shapes_btn: gtk::MenuButton,
-    blur_btn: gtk::MenuButton,
+    /// (tools that light this control up, the control)
+    tool_marks: Rc<RefCell<Vec<(Vec<ToolKind>, gtk::Widget)>>>,
+    shape_icon: IconView,
+    redact_icon: IconView,
+    pen_icon: IconView,
+    hl_icon: IconView,
+    last_shape: Cell<ToolKind>,
+    last_redact: Cell<ToolKind>,
+    /// Tool to return to after a crop is applied or cancelled.
+    tool_before_crop: Cell<ToolKind>,
+    pub pen_menu: gtk::MenuButton,
+    pub hl_menu: gtk::MenuButton,
+    pub shapes_menu: gtk::MenuButton,
+    pub redact_menu: gtk::MenuButton,
+    pub eraser_menu: gtk::MenuButton,
+    pub settings_menu: gtk::MenuButton,
+    on_new_snip: Rc<dyn Fn()>,
     glass: Option<Rc<GlassTracker>>,
 }
 
@@ -55,75 +122,71 @@ impl EditorWindow {
             .decorated(true)
             .hide_on_close(true)
             .build();
+        win.set_size_request(760, 420);
         if let Some(a) = app {
             win.set_application(Some(a));
         }
         win.add_css_class("snipv-window");
+        // An invisible title bar keeps the system's shadow, rounded corners and resize edges
+        // while our own toolbar acts as the single top bar (no doubled-up header).
+        let no_titlebar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        no_titlebar.set_visible(false);
+        win.set_titlebar(Some(&no_titlebar));
 
         let is_dark = resolve_is_dark(settings.borrow().theme);
         apply_theme_classes(&win, is_dark);
 
         let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
         frame.add_css_class("snipv-frame");
+        frame.set_overflow(gtk::Overflow::Hidden);
 
-        // Shared mutable handles needed during wiring
-        let crop_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        // Floating crop confirmation bar
+        let crop_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         crop_bar.add_css_class("crop-confirm-bar");
         crop_bar.set_halign(gtk::Align::Center);
         crop_bar.set_valign(gtk::Align::End);
-        crop_bar.set_margin_bottom(14);
         crop_bar.set_visible(false);
 
-        let crop_size_lbl = gtk::Label::new(Some("0 × 0 px"));
-        crop_size_lbl.add_css_class("status-label");
-        let crop_apply_btn = gtk::Button::with_label("✓ Apply Crop");
-        crop_apply_btn.add_css_class("primary-pill");
-        let crop_cancel_btn = gtk::Button::with_label("✕ Cancel");
-        crop_cancel_btn.add_css_class("secondary-pill");
+        let crop_size_lbl = gtk::Label::new(Some("0 × 0"));
+        crop_size_lbl.add_css_class("sv-status-label");
+        let crop_cancel_btn = icon_label_button(Icon::Close, "Cancel");
+        crop_cancel_btn.add_css_class("sv-secondary");
+        crop_cancel_btn.add_css_class("compact");
+        crop_cancel_btn.set_tooltip_text(Some("Keep the whole picture (Esc)"));
+        let crop_apply_btn = icon_label_button(Icon::Check, "Crop");
+        crop_apply_btn.add_css_class("sv-primary");
+        crop_apply_btn.add_css_class("compact");
+        crop_apply_btn.set_tooltip_text(Some("Crop to the selected area (Enter)"));
         crop_bar.append(&crop_size_lbl);
-        crop_bar.append(&crop_apply_btn);
         crop_bar.append(&crop_cancel_btn);
+        crop_bar.append(&crop_apply_btn);
 
-        let dim_lbl = gtk::Label::new(Some(""));
-        dim_lbl.add_css_class("status-label");
-        let zoom_lbl = gtk::Label::new(Some("Fit · 100%"));
-        zoom_lbl.add_css_class("status-label");
-
+        // Toast
         let toast_rev = gtk::Revealer::builder()
             .transition_type(gtk::RevealerTransitionType::Crossfade)
-            .transition_duration(140)
+            .transition_duration(160)
             .reveal_child(false)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Start)
-            .margin_top(12)
+            .can_target(false)
             .build();
+        let toast_box = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+        toast_box.add_css_class("toast-pill");
+        toast_box.append(&icon(Icon::Check));
         let toast_lbl = gtk::Label::new(None);
-        toast_lbl.add_css_class("toast-pill");
-        toast_rev.set_child(Some(&toast_lbl));
+        toast_box.append(&toast_lbl);
+        toast_rev.set_child(Some(&toast_box));
 
-        let undo_btn = gtk::Button::with_label("↶");
-        undo_btn.add_css_class("action-btn");
-        undo_btn.set_tooltip_text(Some("Undo (Ctrl+Z)"));
-        let redo_btn = gtk::Button::with_label("↷");
-        redo_btn.add_css_class("action-btn");
-        redo_btn.set_tooltip_text(Some("Redo (Ctrl+Y)"));
-
-        let tool_buttons: Rc<RefCell<Vec<(ToolKind, gtk::Button)>>> = Rc::default();
-        let shapes_btn = gtk::MenuButton::new();
-        shapes_btn.set_label("⬈ Shapes");
-        shapes_btn.add_css_class("tool-btn");
-        shapes_btn.set_tooltip_text(Some("Arrow, Line, Rectangle, Circle, Step 1·2·3"));
-
-        let blur_btn = gtk::MenuButton::new();
-        blur_btn.set_label("▦ Blur");
-        blur_btn.add_css_class("tool-btn");
-        blur_btn.set_tooltip_text(Some("Blur or Pixelate sensitive areas"));
+        let undo_btn = icon_button(Icon::Undo, "Undo (Ctrl+Z)");
+        undo_btn.add_css_class("sv-btn");
+        let redo_btn = icon_button(Icon::Redo, "Redo (Ctrl+Y)");
+        redo_btn.add_css_class("sv-btn");
 
         let toast_gen = Rc::new(Cell::new(0u64));
         let copy_debounce: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
 
-        // Placeholder canvas callbacks wired after Self creation via late-bound weak ref
-        let editor_weak: Rc<RefCell<Option<std::rc::Weak<EditorWindow>>>> = Rc::default();
+        // Canvas callbacks are wired to the editor through a late-bound weak reference
+        let editor_weak: EditorWeak = Rc::default();
         let ew_state = Rc::clone(&editor_weak);
         let ew_color = Rc::clone(&editor_weak);
         let ew_crop = Rc::clone(&editor_weak);
@@ -148,7 +211,7 @@ impl EditorWindow {
                 on_crop_changed: Rc::new(move |rect| {
                     if let Some(ed) = ew_crop.borrow().as_ref().and_then(|w| w.upgrade()) {
                         if let Some(r) = rect {
-                            ed.crop_size_lbl.set_text(&format!("{} × {} px", r.w, r.h));
+                            ed.crop_size_lbl.set_text(&format!("{} × {}", r.w, r.h));
                         }
                     }
                 }),
@@ -167,38 +230,68 @@ impl EditorWindow {
         canvas.overlay.add_overlay(&crop_bar);
         canvas.overlay.add_overlay(&toast_rev);
 
-        // Top toolbar
-        let toolbar = build_toolbar(
-            &canvas,
-            &settings,
-            &tool_buttons,
-            &shapes_btn,
-            &blur_btn,
-            &undo_btn,
-            &redo_btn,
-            on_new_snip,
-            &editor_weak,
-        );
+        let pen_icon = IconView::new(Icon::Pen);
+        pen_icon.set_accent(Some(canvas.state.borrow().pen_color));
+        let hl_icon = IconView::new(Icon::Highlighter);
+        hl_icon.set_accent(Some(canvas.state.borrow().highlighter_color));
+        let shape_icon = IconView::new(Icon::Arrow);
+        shape_icon.set_accent(Some(canvas.state.borrow().pen_color));
+        let redact_icon = IconView::new(Icon::Blur);
 
-        // Bottom status strip
-        let statusbar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        statusbar.add_css_class("snipv-statusbar");
-        let hint_lbl = gtk::Label::new(Some(
-            "Ctrl+C Copy · Ctrl+S Save · Ctrl+Z Undo · Shift+Drag Straight/Square · Ctrl+Scroll Zoom",
-        ));
-        hint_lbl.add_css_class("status-label");
-        hint_lbl.set_hexpand(true);
-        hint_lbl.set_halign(gtk::Align::End);
-        statusbar.append(&dim_lbl);
-        statusbar.append(&zoom_lbl);
-        statusbar.append(&hint_lbl);
+        let tool_marks: Rc<RefCell<Vec<(Vec<ToolKind>, gtk::Widget)>>> = Rc::default();
 
-        frame.append(&toolbar);
+        let tb = build_toolbar(ToolbarParts {
+            win: &win,
+            canvas: &canvas,
+            settings: &settings,
+            tool_marks: &tool_marks,
+            pen_icon: &pen_icon,
+            hl_icon: &hl_icon,
+            shape_icon: &shape_icon,
+            redact_icon: &redact_icon,
+            undo_btn: &undo_btn,
+            redo_btn: &redo_btn,
+            editor_weak: &editor_weak,
+        });
+
+        // Bottom status strip: size · what the tool does · zoom
+        let statusbar = gtk::CenterBox::new();
+        statusbar.add_css_class("sv-status");
+        let dim_lbl = gtk::Label::new(Some(""));
+        dim_lbl.add_css_class("sv-status-label");
+        dim_lbl.set_tooltip_text(Some("Size of the picture in pixels"));
+        let hint_lbl = gtk::Label::new(Some(""));
+        hint_lbl.add_css_class("sv-status-label");
+        hint_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        hint_lbl.set_margin_start(16);
+        hint_lbl.set_margin_end(16);
+
+        let zoom_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let zoom_out = icon_button(Icon::Minus, "Zoom out (Ctrl+scroll)");
+        zoom_out.add_css_class("sv-btn");
+        zoom_out.add_css_class("small");
+        let zoom_btn = gtk::Button::with_label("100%");
+        zoom_btn.add_css_class("sv-btn");
+        zoom_btn.add_css_class("small");
+        zoom_btn.add_css_class("text");
+        zoom_btn.set_tooltip_text(Some("Fit the whole picture (Ctrl+0)"));
+        let zoom_in = icon_button(Icon::Plus, "Zoom in (Ctrl+scroll)");
+        zoom_in.add_css_class("sv-btn");
+        zoom_in.add_css_class("small");
+        zoom_box.append(&zoom_out);
+        zoom_box.append(&zoom_btn);
+        zoom_box.append(&zoom_in);
+
+        statusbar.set_start_widget(Some(&dim_lbl));
+        statusbar.set_center_widget(Some(&hint_lbl));
+        statusbar.set_end_widget(Some(&zoom_box));
+
+        frame.append(&tb.bar);
         frame.append(&canvas.overlay);
         frame.append(&statusbar);
         win.set_child(Some(&frame));
 
-        let glass = Some(GlassTracker::new(shell.clone(), &win, &frame, 16.0));
+        let glass = Some(GlassTracker::new(shell.clone(), &win, &frame, 14.0));
 
         let ed = Rc::new(Self {
             win: win.clone(),
@@ -210,21 +303,33 @@ impl EditorWindow {
             crop_bar: crop_bar.clone(),
             crop_size_lbl,
             dim_lbl,
-            zoom_lbl,
+            hint_lbl,
+            zoom_btn: zoom_btn.clone(),
             undo_btn: undo_btn.clone(),
             redo_btn: redo_btn.clone(),
             toast_lbl,
             toast_rev,
             toast_gen,
             copy_debounce,
-            tool_buttons,
-            shapes_btn,
-            blur_btn,
+            tool_marks,
+            shape_icon,
+            redact_icon,
+            pen_icon,
+            hl_icon,
+            last_shape: Cell::new(ToolKind::Arrow),
+            last_redact: Cell::new(ToolKind::Blur),
+            tool_before_crop: Cell::new(ToolKind::Pen),
+            pen_menu: tb.pen_menu,
+            hl_menu: tb.hl_menu,
+            shapes_menu: tb.shapes_menu,
+            redact_menu: tb.redact_menu,
+            eraser_menu: tb.eraser_menu,
+            settings_menu: tb.settings_menu,
+            on_new_snip,
             glass,
         });
         *editor_weak.borrow_mut() = Some(Rc::downgrade(&ed));
 
-        // Wire Crop Apply / Cancel
         {
             let ed_ref = Rc::clone(&ed);
             crop_apply_btn.connect_clicked(move |_| ed_ref.apply_crop());
@@ -233,8 +338,6 @@ impl EditorWindow {
             let ed_ref = Rc::clone(&ed);
             crop_cancel_btn.connect_clicked(move |_| ed_ref.cancel_crop());
         }
-
-        // Wire Undo / Redo
         {
             let ed_ref = Rc::clone(&ed);
             undo_btn.connect_clicked(move |_| ed_ref.undo());
@@ -243,45 +346,71 @@ impl EditorWindow {
             let ed_ref = Rc::clone(&ed);
             redo_btn.connect_clicked(move |_| ed_ref.redo());
         }
+        {
+            let ed_ref = Rc::clone(&ed);
+            zoom_out.connect_clicked(move |_| {
+                ed_ref.canvas.zoom_by(1.0 / 1.25);
+                ed_ref.sync_status();
+            });
+        }
+        {
+            let ed_ref = Rc::clone(&ed);
+            zoom_in.connect_clicked(move |_| {
+                ed_ref.canvas.zoom_by(1.25);
+                ed_ref.sync_status();
+            });
+        }
+        {
+            let ed_ref = Rc::clone(&ed);
+            zoom_btn.connect_clicked(move |_| ed_ref.fit_view());
+        }
 
-        // Window keyboard shortcuts
+        // Keyboard shortcuts (same as Windows Snipping Tool, plus single-letter tool keys)
         let keys = gtk::EventControllerKey::new();
         {
             let ed_ref = Rc::clone(&ed);
             keys.connect_key_pressed(move |_, key, _, mods| {
                 let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
                 let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
-                if ctrl && (key == gdk::Key::c || key == gdk::Key::C) {
-                    ed_ref.copy_to_clipboard();
-                    return glib::Propagation::Stop;
+                let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+                // Never steal keys while the user is typing a text label.
+                let typing = gtk::prelude::GtkWindowExt::focus(&ed_ref.win)
+                    .is_some_and(|w| w.is::<gtk::Text>() || w.is::<gtk::Entry>());
+                if typing {
+                    return glib::Propagation::Proceed;
                 }
-                if ctrl && (key == gdk::Key::s || key == gdk::Key::S) {
-                    ed_ref.prompt_save_dialog();
-                    return glib::Propagation::Stop;
-                }
-                if ctrl && (key == gdk::Key::z || key == gdk::Key::Z) {
-                    if shift {
-                        ed_ref.redo();
-                    } else {
-                        ed_ref.undo();
+                let lower = key.to_lower();
+                if ctrl {
+                    match lower {
+                        gdk::Key::c => ed_ref.copy_to_clipboard(),
+                        gdk::Key::s => ed_ref.prompt_save_dialog(),
+                        gdk::Key::n => (ed_ref.on_new_snip)(),
+                        gdk::Key::o => ed_ref.open_picture_dialog(),
+                        gdk::Key::p => ed_ref.print(),
+                        gdk::Key::z if shift => ed_ref.redo(),
+                        gdk::Key::z => ed_ref.undo(),
+                        gdk::Key::y => ed_ref.redo(),
+                        gdk::Key::r => ed_ref.select_tool(ToolKind::Crop),
+                        gdk::Key::_0 | gdk::Key::KP_0 => ed_ref.fit_view(),
+                        gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => {
+                            ed_ref.canvas.zoom_by(1.25);
+                            ed_ref.sync_status();
+                        }
+                        gdk::Key::minus | gdk::Key::KP_Subtract => {
+                            ed_ref.canvas.zoom_by(1.0 / 1.25);
+                            ed_ref.sync_status();
+                        }
+                        _ => return glib::Propagation::Proceed,
                     }
                     return glib::Propagation::Stop;
                 }
-                if ctrl && (key == gdk::Key::y || key == gdk::Key::Y) {
-                    ed_ref.redo();
-                    return glib::Propagation::Stop;
-                }
-                if ctrl && key == gdk::Key::_0 {
-                    let mut s = ed_ref.canvas.state.borrow_mut();
-                    s.zoom = 1.0;
-                    s.pan = (0.0, 0.0);
-                    drop(s);
-                    ed_ref.canvas.queue_draw();
-                    ed_ref.sync_status();
-                    return glib::Propagation::Stop;
-                }
-                if key == gdk::Key::Delete {
-                    let deleted = ed_ref.canvas.state.borrow_mut().doc.delete_selected();
+                if key == gdk::Key::Delete || key == gdk::Key::BackSpace {
+                    // Only when the selection is visible, so Delete never removes
+                    // something the user cannot see is selected.
+                    let deleted = {
+                        let mut s = ed_ref.canvas.state.borrow_mut();
+                        tool_edits_shapes(s.tool) && !s.is_drawing() && s.doc.delete_selected()
+                    };
                     if deleted {
                         ed_ref.canvas.queue_draw();
                         ed_ref.sync_status();
@@ -289,15 +418,42 @@ impl EditorWindow {
                     }
                     return glib::Propagation::Stop;
                 }
-                if ed_ref.canvas.state.borrow().tool == ToolKind::Crop {
-                    if key == gdk::Key::Return || key == gdk::Key::KP_Enter {
-                        ed_ref.apply_crop();
-                        return glib::Propagation::Stop;
-                    }
-                    if key == gdk::Key::Escape {
+                let in_crop = ed_ref.canvas.state.borrow().tool == ToolKind::Crop;
+                if in_crop && (key == gdk::Key::Return || key == gdk::Key::KP_Enter) {
+                    ed_ref.apply_crop();
+                    return glib::Propagation::Stop;
+                }
+                if key == gdk::Key::Escape {
+                    if in_crop {
                         ed_ref.cancel_crop();
-                        return glib::Propagation::Stop;
+                    } else {
+                        ed_ref.canvas.state.borrow_mut().doc.selected = None;
+                        ed_ref.canvas.queue_draw();
                     }
+                    return glib::Propagation::Stop;
+                }
+                // Tool keys: plain letter, or Alt+letter like Windows (Alt+B pen, Alt+H, Alt+E).
+                let tool = match lower {
+                    gdk::Key::v => Some(ToolKind::Select),
+                    gdk::Key::p => Some(ToolKind::Pen),
+                    gdk::Key::b if alt => Some(ToolKind::Pen),
+                    gdk::Key::h => Some(ToolKind::Highlighter),
+                    gdk::Key::e => Some(ToolKind::Eraser),
+                    gdk::Key::a => Some(ToolKind::Arrow),
+                    gdk::Key::l => Some(ToolKind::Line),
+                    gdk::Key::r => Some(ToolKind::Rectangle),
+                    gdk::Key::o => Some(ToolKind::Ellipse),
+                    gdk::Key::n => Some(ToolKind::StepNumber),
+                    gdk::Key::t => Some(ToolKind::Text),
+                    gdk::Key::b => Some(ToolKind::Blur),
+                    gdk::Key::x => Some(ToolKind::Pixelate),
+                    gdk::Key::c => Some(ToolKind::Crop),
+                    gdk::Key::i => Some(ToolKind::ColorPicker),
+                    _ => None,
+                };
+                if let Some(t) = tool {
+                    ed_ref.select_tool(t);
+                    return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
             });
@@ -319,25 +475,158 @@ impl EditorWindow {
         ed
     }
 
+    /// A fresh snip arrives: show it, and (like Windows) copy it and file it in Screenshots
+    /// straight away so nothing is lost even if the window is closed without saving.
     pub fn load_capture(&self, buf: RgbaBuffer) {
-        {
+        self.show_picture(buf);
+        let (auto_copy, auto_save) = {
+            let s = self.settings.borrow();
+            (s.auto_copy_on_capture, s.auto_save)
+        };
+        let copied = auto_copy && self.copy_quiet();
+        let saved = auto_save && self.save_to_screenshots().is_some();
+        match (copied, saved) {
+            (true, true) => self.show_toast("Copied · saved in Screenshots"),
+            (true, false) => self.show_toast("Copied to clipboard"),
+            (false, true) => self.show_toast("Saved in Screenshots"),
+            (false, false) => {}
+        }
+    }
+
+    /// An existing picture was opened for editing (no automatic copy or save).
+    pub fn load_picture(&self, buf: RgbaBuffer) {
+        self.show_picture(buf);
+    }
+
+    fn show_picture(&self, buf: RgbaBuffer) {
+        let was_visible = self.win.is_visible();
+        let (img_w, img_h) = (buf.width, buf.height);
+        let tool = {
             let mut s = self.canvas.state.borrow_mut();
             s.doc = SnipDocument::new(buf);
-            s.zoom = 1.0;
-            s.pan = (0.0, 0.0);
+            s.reset_view();
             s.crop_rect = None;
+            s.preview = None;
             if s.tool == ToolKind::Crop {
-                s.tool = ToolKind::Pen;
+                self.tool_before_crop.get()
+            } else {
+                s.tool
             }
-        }
+        };
         self.crop_bar.set_visible(false);
-        self.select_tool(ToolKind::Pen);
+        self.select_tool(tool);
+        if !was_visible && !self.win.is_maximized() {
+            self.size_window_for_image(img_w, img_h);
+        }
         self.canvas.queue_draw();
         self.sync_status();
         self.present();
-        if self.settings.borrow().auto_copy_on_capture {
-            self.copy_to_clipboard();
+    }
+
+    /// Writes the current picture into the Screenshots folder with a timestamped name.
+    fn save_to_screenshots(&self) -> Option<std::path::PathBuf> {
+        let dir = self.settings.borrow().save_dir.clone();
+        std::fs::create_dir_all(&dir).ok()?;
+        let base = Local::now().format("Screenshot_%Y-%m-%d_%H-%M-%S").to_string();
+        let mut path = dir.join(format!("{base}.png"));
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(format!("{base}_{n}.png"));
+            n += 1;
         }
+        let doc = self.canvas.state.borrow().doc.clone();
+        match save_document_to_file(&doc, &path) {
+            Ok(()) => Some(path),
+            Err(e) => {
+                eprintln!("snipv auto-save failed: {e}");
+                None
+            }
+        }
+    }
+
+    pub fn open_picture_dialog(self: &Rc<Self>) {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Pictures"));
+        filter.add_mime_type("image/*");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        let dialog = gtk::FileDialog::builder()
+            .title("Open a picture")
+            .initial_folder(&gio::File::for_path(&self.settings.borrow().save_dir))
+            .filters(&filters)
+            .build();
+        let me = Rc::clone(self);
+        dialog.open(Some(&self.win), gio::Cancellable::NONE, move |res| {
+            if let Some(path) = res.ok().and_then(|f| f.path()) {
+                match load_rgba_from_file(&path) {
+                    Ok(buf) => me.load_picture(buf),
+                    Err(_) => me.show_toast("That file could not be opened as a picture"),
+                }
+            }
+        });
+    }
+
+    pub fn open_screenshots_folder(&self) {
+        let dir = self.settings.borrow().save_dir.clone();
+        let _ = std::fs::create_dir_all(&dir);
+        gtk::FileLauncher::new(Some(&gio::File::for_path(&dir))).launch(
+            Some(&self.win),
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+    }
+
+    /// Prints the picture with everything drawn on it, scaled to fit one page.
+    pub fn print(&self) {
+        let doc = self.canvas.state.borrow().doc.clone();
+        let Ok(surface) = render_document_surface(&doc, None) else {
+            self.show_toast("Could not prepare the picture for printing");
+            return;
+        };
+        let op = gtk::PrintOperation::new();
+        op.set_n_pages(1);
+        op.set_job_name("SnipV screenshot");
+        op.connect_draw_page(move |_, ctx, _| {
+            let cr = ctx.cairo_context();
+            let (pw, ph) = (ctx.width(), ctx.height());
+            let (iw, ih) = (surface.width() as f64, surface.height() as f64);
+            if iw < 1.0 || ih < 1.0 {
+                return;
+            }
+            let scale = (pw / iw).min(ph / ih);
+            cr.translate((pw - iw * scale) * 0.5, (ph - ih * scale) * 0.5);
+            cr.scale(scale, scale);
+            let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+            let _ = cr.paint();
+        });
+        if let Err(e) = op.run(gtk::PrintOperationAction::PrintDialog, Some(&self.win)) {
+            eprintln!("snipv print failed: {e}");
+            self.show_toast("Printing did not start");
+        }
+    }
+
+    /// Opens the window just big enough to show the snip at full sharpness (like Windows does),
+    /// within sensible limits for the screen.
+    fn size_window_for_image(&self, img_w: u32, img_h: u32) {
+        let display = gtk::prelude::WidgetExt::display(&self.win);
+        let (mon_w, mon_h, scale) = display
+            .monitors()
+            .item(0)
+            .and_then(|m| m.downcast::<gdk::Monitor>().ok())
+            .map(|m| {
+                let g = m.geometry();
+                (g.width(), g.height(), m.scale())
+            })
+            .unwrap_or((1920, 1080, 1.0));
+        let chrome_h = 52 + 36;
+        let pad = (crate::canvas::CANVAS_PADDING * 2.0) as i32 + 2;
+        let want_w = (img_w as f64 / scale).ceil() as i32 + pad;
+        let want_h = (img_h as f64 / scale).ceil() as i32 + pad + chrome_h;
+        let max_w = ((mon_w as f64) * 0.88) as i32;
+        let max_h = ((mon_h as f64) * 0.86) as i32;
+        let w = want_w.clamp(EDITOR_W.min(max_w), max_w.max(EDITOR_W.min(max_w)));
+        let h = want_h.clamp(EDITOR_H.min(max_h).min(600), max_h.max(480));
+        self.win.set_default_size(w, h);
     }
 
     pub fn present(&self) {
@@ -346,110 +635,170 @@ impl EditorWindow {
         self.dyn_css
             .load_from_string(&dynamic_css(&self.settings.borrow(), is_dark));
         self.win.present();
+        self.canvas.da.grab_focus();
         if let Some(g) = &self.glass {
             g.start();
         }
     }
 
     pub fn select_tool(&self, tool: ToolKind) {
+        let prev = self.canvas.state.borrow().tool;
+        if tool == ToolKind::Crop && prev != ToolKind::Crop {
+            self.tool_before_crop.set(prev);
+        }
         self.canvas.set_tool(tool);
+
+        if SHAPE_TOOLS.contains(&tool) {
+            self.last_shape.set(tool);
+            self.shape_icon.set_icon(tool_icon(tool));
+        }
+        if REDACT_TOOLS.contains(&tool) {
+            self.last_redact.set(tool);
+            self.redact_icon.set_icon(tool_icon(tool));
+        }
+
         if tool == ToolKind::Crop {
             if let Some(r) = self.canvas.state.borrow().crop_rect {
-                self.crop_size_lbl.set_text(&format!("{} × {} px", r.w, r.h));
+                self.crop_size_lbl.set_text(&format!("{} × {}", r.w, r.h));
             }
-            self.crop_bar.set_visible(true);
-        } else {
-            self.crop_bar.set_visible(false);
         }
-        for (tk, btn) in self.tool_buttons.borrow().iter() {
-            if *tk == tool {
-                btn.add_css_class("active");
+        self.crop_bar.set_visible(tool == ToolKind::Crop);
+
+        for (tools, widget) in self.tool_marks.borrow().iter() {
+            if tools.contains(&tool) {
+                widget.add_css_class("active");
             } else {
-                btn.remove_css_class("active");
+                widget.remove_css_class("active");
             }
         }
-        if matches!(
-            tool,
-            ToolKind::Arrow
-                | ToolKind::Line
-                | ToolKind::Rectangle
-                | ToolKind::Ellipse
-                | ToolKind::StepNumber
-        ) {
-            self.shapes_btn.add_css_class("active");
-        } else {
-            self.shapes_btn.remove_css_class("active");
-        }
-        if matches!(tool, ToolKind::Blur | ToolKind::Pixelate) {
-            self.blur_btn.add_css_class("active");
-        } else {
-            self.blur_btn.remove_css_class("active");
-        }
+        self.hint_lbl.set_text(tool_hint(tool));
+    }
+
+    pub fn last_shape(&self) -> ToolKind {
+        self.last_shape.get()
+    }
+
+    pub fn last_redact(&self) -> ToolKind {
+        self.last_redact.get()
     }
 
     pub fn set_crop_rect(&self, rect: RectI) {
         self.canvas.state.borrow_mut().crop_rect = Some(rect);
-        self.crop_size_lbl
-            .set_text(&format!("{} × {} px", rect.w, rect.h));
+        self.crop_size_lbl.set_text(&format!("{} × {}", rect.w, rect.h));
         self.canvas.queue_draw();
     }
 
+    /// The cropped area becomes the picture you keep working on. Ctrl+Z brings the full
+    /// picture (and everything drawn on it) back.
     pub fn apply_crop(&self) {
-        let applied = self.canvas.state.borrow_mut().apply_active_crop();
-        self.crop_bar.set_visible(false);
-        self.select_tool(ToolKind::Pen);
+        let applied = {
+            let mut s = self.canvas.state.borrow_mut();
+            let applied = s.apply_active_crop();
+            if applied {
+                s.reset_view();
+            }
+            applied
+        };
+        self.select_tool(self.tool_before_crop.get());
         self.canvas.queue_draw();
         self.sync_status();
         if applied {
-            self.show_toast("Cropped image");
-            if self.settings.borrow().auto_copy_on_edit {
-                self.copy_to_clipboard();
-            }
+            self.show_toast("Cropped · Ctrl+Z brings the full picture back");
+            self.schedule_auto_copy();
         }
     }
 
     pub fn cancel_crop(&self) {
         self.canvas.state.borrow_mut().cancel_crop_mode();
-        self.crop_bar.set_visible(false);
-        self.select_tool(ToolKind::Pen);
+        self.select_tool(self.tool_before_crop.get());
         self.canvas.queue_draw();
     }
 
+    pub fn fit_view(&self) {
+        self.canvas.state.borrow_mut().reset_view();
+        self.canvas.queue_draw();
+        self.sync_status();
+    }
+
     pub fn undo(&self) {
-        let changed = self.canvas.state.borrow_mut().doc.undo();
-        if changed {
-            self.canvas.queue_draw();
-            self.sync_status();
-            self.schedule_auto_copy();
-        }
+        self.step_history(false);
     }
 
     pub fn redo(&self) {
-        let changed = self.canvas.state.borrow_mut().doc.redo();
+        self.step_history(true);
+    }
+
+    /// One step back or forward. Thought through so Ctrl+Z always does the obvious thing:
+    /// * while a stroke is still being drawn, nothing happens (no half-undone strokes);
+    /// * while choosing a crop, the first Ctrl+Z only resets the crop frame you were dragging;
+    /// * undoing a crop restores the full picture with all its drawings and re-fits the view.
+    fn step_history(&self, forward: bool) {
+        let (changed, base_changed) = {
+            let mut s = self.canvas.state.borrow_mut();
+            if s.is_drawing() {
+                return;
+            }
+            if s.tool == ToolKind::Crop {
+                if s.crop_is_adjusted() {
+                    s.start_crop_mode();
+                    let full = s.crop_rect;
+                    drop(s);
+                    if let Some(r) = full {
+                        self.crop_size_lbl.set_text(&format!("{} × {}", r.w, r.h));
+                    }
+                    self.canvas.queue_draw();
+                    return;
+                }
+                drop(s);
+                self.cancel_crop();
+                s = self.canvas.state.borrow_mut();
+            }
+            let rev = s.doc.base_rev();
+            let changed = if forward { s.doc.redo() } else { s.doc.undo() };
+            let base_changed = s.doc.base_rev() != rev;
+            if base_changed {
+                s.reset_view();
+            }
+            (changed, base_changed)
+        };
         if changed {
             self.canvas.queue_draw();
             self.sync_status();
             self.schedule_auto_copy();
+            if base_changed {
+                self.show_toast(if forward {
+                    "Cropped again"
+                } else {
+                    "Crop undone · full picture is back"
+                });
+            }
         }
     }
 
     pub fn copy_to_clipboard(&self) {
+        if self.copy_quiet() {
+            self.show_toast("Copied to clipboard");
+        } else {
+            self.show_toast("Could not copy to the clipboard");
+        }
+    }
+
+    fn copy_quiet(&self) -> bool {
         let bytes = {
             let s = self.canvas.state.borrow();
             export_document_png_bytes(&s.doc)
         };
         match bytes {
-            Ok(png) => {
-                if self.shell.copy_png_bytes(&png) {
-                    self.show_toast("Copied to clipboard");
-                } else {
-                    self.show_toast("Clipboard copy failed");
-                }
+            Ok(png) => self.shell.copy_png_bytes(&png),
+            Err(e) => {
+                eprintln!("snipv copy failed: {e}");
+                false
             }
-            Err(e) => self.show_toast(&format!("Export error: {e}")),
         }
     }
 
+    /// Keeps the clipboard up to date after edits, but waits until the user pauses so the
+    /// work never interrupts drawing.
     pub fn schedule_auto_copy(&self) {
         if !self.settings.borrow().auto_copy_on_edit {
             return;
@@ -457,20 +806,11 @@ impl EditorWindow {
         if let Some(id) = self.copy_debounce.borrow_mut().take() {
             id.remove();
         }
-        let canvas = Rc::clone(&self.canvas);
-        let shell = self.shell.clone();
-        let slot = Rc::clone(&self.copy_debounce);
-        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(260), move || {
-            *slot.borrow_mut() = None;
-            let bytes = {
-                let s = canvas.state.borrow();
-                export_document_png_bytes(&s.doc)
-            };
-            if let Ok(png) = bytes {
-                shell.copy_png_bytes(&png);
-            }
-        });
-        *self.copy_debounce.borrow_mut() = Some(id);
+        arm_auto_copy(
+            Rc::clone(&self.canvas),
+            self.shell.clone(),
+            Rc::clone(&self.copy_debounce),
+        );
     }
 
     pub fn prompt_save_dialog(&self) {
@@ -479,14 +819,14 @@ impl EditorWindow {
         let _ = std::fs::create_dir_all(&save_dir);
 
         let filter_png = gtk::FileFilter::new();
-        filter_png.set_name(Some("PNG / JPEG Images"));
+        filter_png.set_name(Some("Pictures (PNG, JPEG)"));
         filter_png.add_mime_type("image/png");
         filter_png.add_mime_type("image/jpeg");
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&filter_png);
 
         let dialog = gtk::FileDialog::builder()
-            .title("Save Screenshot")
+            .title("Save screenshot")
             .initial_folder(&gio::File::for_path(&save_dir))
             .initial_name(&stamp)
             .filters(&filters)
@@ -509,7 +849,7 @@ impl EditorWindow {
                                 "Saved {}",
                                 path.file_name()
                                     .and_then(|s| s.to_str())
-                                    .unwrap_or("image")
+                                    .unwrap_or("picture")
                             ),
                         ),
                         Err(e) => show_toast_parts(&toast_lbl, &toast_rev, &toast_gen, &e),
@@ -520,11 +860,11 @@ impl EditorWindow {
     }
 
     pub fn sync_status(&self) {
+        let pct = self.canvas.zoom_percent();
         let s = self.canvas.state.borrow();
         self.dim_lbl
             .set_text(&format!("{} × {} px", s.doc.width(), s.doc.height()));
-        let pct = (s.zoom * 100.0).round() as i32;
-        self.zoom_lbl.set_text(&format!("Zoom {pct}%"));
+        self.zoom_btn.set_label(&format!("{pct}%"));
         self.undo_btn.set_sensitive(s.doc.can_undo());
         self.redo_btn.set_sensitive(s.doc.can_redo());
     }
@@ -540,6 +880,41 @@ impl EditorWindow {
             .load_from_string(&dynamic_css(&self.settings.borrow(), is_dark));
         self.canvas.queue_draw();
     }
+
+    fn set_pen_color(&self, color: Color) {
+        self.canvas.state.borrow_mut().pen_color = color;
+        self.pen_icon.set_accent(Some(color));
+        self.shape_icon.set_accent(Some(color));
+    }
+
+    fn set_highlighter_color(&self, color: Color) {
+        self.canvas.state.borrow_mut().highlighter_color = color;
+        self.hl_icon.set_accent(Some(color));
+    }
+}
+
+fn arm_auto_copy(
+    canvas: Rc<EditorCanvas>,
+    shell: ShellBridge,
+    slot: Rc<RefCell<Option<glib::SourceId>>>,
+) {
+    let slot_c = Rc::clone(&slot);
+    let id = glib::timeout_add_local_once(std::time::Duration::from_millis(450), move || {
+        *slot_c.borrow_mut() = None;
+        if canvas.state.borrow().is_drawing() {
+            // Still mid-stroke: try again shortly instead of hitching the pen.
+            arm_auto_copy(canvas, shell, slot_c);
+            return;
+        }
+        let bytes = {
+            let s = canvas.state.borrow();
+            export_document_png_bytes(&s.doc)
+        };
+        if let Ok(png) = bytes {
+            shell.copy_png_bytes(&png);
+        }
+    });
+    *slot.borrow_mut() = Some(id);
 }
 
 fn show_toast_parts(
@@ -554,418 +929,681 @@ fn show_toast_parts(
     rev.set_reveal_child(true);
     let rev_c = rev.clone();
     let gen_c = Rc::clone(generation);
-    glib::timeout_add_local_once(std::time::Duration::from_millis(1900), move || {
+    glib::timeout_add_local_once(std::time::Duration::from_millis(2400), move || {
         if gen_c.get() == next {
             rev_c.set_reveal_child(false);
         }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_toolbar(
-    canvas: &Rc<EditorCanvas>,
-    settings: &Rc<RefCell<SnipSettings>>,
-    tool_buttons: &Rc<RefCell<Vec<(ToolKind, gtk::Button)>>>,
-    shapes_btn: &gtk::MenuButton,
-    blur_btn: &gtk::MenuButton,
-    undo_btn: &gtk::Button,
-    redo_btn: &gtk::Button,
-    on_new_snip: Rc<dyn Fn()>,
-    editor_weak: &Rc<RefCell<Option<std::rc::Weak<EditorWindow>>>>,
-) -> gtk::Box {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+fn with_editor(ew: &EditorWeak, f: impl FnOnce(&Rc<EditorWindow>)) {
+    let ed = ew.borrow().as_ref().and_then(|w| w.upgrade());
+    if let Some(ed) = ed {
+        f(&ed);
+    }
+}
+
+struct ToolbarParts<'a> {
+    win: &'a gtk::Window,
+    canvas: &'a Rc<EditorCanvas>,
+    settings: &'a Rc<RefCell<SnipSettings>>,
+    tool_marks: &'a Rc<RefCell<Vec<(Vec<ToolKind>, gtk::Widget)>>>,
+    pen_icon: &'a IconView,
+    hl_icon: &'a IconView,
+    shape_icon: &'a IconView,
+    redact_icon: &'a IconView,
+    undo_btn: &'a gtk::Button,
+    redo_btn: &'a gtk::Button,
+    editor_weak: &'a EditorWeak,
+}
+
+struct Toolbar {
+    bar: gtk::WindowHandle,
+    pen_menu: gtk::MenuButton,
+    hl_menu: gtk::MenuButton,
+    shapes_menu: gtk::MenuButton,
+    redact_menu: gtk::MenuButton,
+    eraser_menu: gtk::MenuButton,
+    settings_menu: gtk::MenuButton,
+}
+
+fn separator() -> gtk::Box {
+    let sep = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sep.add_css_class("sv-sep");
+    sep
+}
+
+fn new_popover(padded: bool) -> gtk::Popover {
+    let pop = gtk::Popover::new();
+    pop.set_has_arrow(false);
+    pop.set_position(gtk::PositionType::Bottom);
+    pop.set_offset(0, 6);
+    pop.add_css_class("sv-pop");
+    if padded {
+        pop.add_css_class("padded");
+    }
+    pop
+}
+
+fn arrow_menu(tooltip: &str, popover: &gtk::Popover) -> gtk::MenuButton {
+    let mb = gtk::MenuButton::new();
+    mb.set_child(Some(&icon(Icon::Chevron)));
+    mb.add_css_class("sv-btn");
+    mb.set_tooltip_text(Some(tooltip));
+    mb.set_popover(Some(popover));
+    mb
+}
+
+/// Order follows Windows Snipping Tool (pen · highlighter · eraser · shapes · crop), with
+/// SnipV's extras slotted in where they belong.
+fn build_toolbar(p: ToolbarParts) -> Toolbar {
+    let bar = gtk::CenterBox::new();
     bar.add_css_class("snipv-toolbar");
+    let ew = p.editor_weak;
 
-    // Left: + New button
-    let new_btn = gtk::Button::with_label("+ New");
-    new_btn.add_css_class("new-snip-btn");
-    new_btn.set_tooltip_text(Some("Take a new snip (Win+Shift+S)"));
-    new_btn.connect_clicked(move |_| on_new_snip());
-    bar.append(&new_btn);
+    // ---- Left: New snip
+    let new_btn = icon_label_button(Icon::Plus, "New");
+    new_btn.add_css_class("sv-primary");
+    new_btn.set_tooltip_text(Some("Take a new snip (Win+Shift+S or Ctrl+N)"));
+    {
+        let ew = Rc::clone(ew);
+        new_btn.connect_clicked(move |_| with_editor(&ew, |ed| (ed.on_new_snip)()));
+    }
+    let left = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    left.append(&new_btn);
+    left.append(&build_delay_menu(p.settings));
+    bar.set_start_widget(Some(&left));
 
-    let spacer_l = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    spacer_l.set_hexpand(true);
-    bar.append(&spacer_l);
+    // ---- Centre: tools
+    let strip = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    strip.add_css_class("sv-group");
 
-    // Center: Windows 11 Snipping Tool strip
-    let strip = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-    strip.add_css_class("snipv-tool-group");
-
-    let add_tool = |tk: ToolKind, label: &str, tip: &str| -> gtk::Button {
-        let b = gtk::Button::with_label(label);
-        b.add_css_class("tool-btn");
+    // A tool button. Clicking the tool that is already active opens its options, like Windows.
+    let tool_button = |iv: &IconView,
+                       tip: &str,
+                       pick: Rc<dyn Fn(&EditorWindow) -> ToolKind>,
+                       options: Option<gtk::MenuButton>|
+     -> gtk::Button {
+        let b = gtk::Button::new();
+        b.set_child(Some(&iv.widget));
+        b.add_css_class("sv-btn");
         b.set_tooltip_text(Some(tip));
-        let ew = Rc::clone(editor_weak);
+        let ew = Rc::clone(ew);
         b.connect_clicked(move |_| {
-            if let Some(ed) = ew.borrow().as_ref().and_then(|w| w.upgrade()) {
-                ed.select_tool(tk);
-            }
+            with_editor(&ew, |ed| {
+                let tool = pick(ed);
+                let already = ed.canvas.state.borrow().tool == tool;
+                if already {
+                    if let Some(m) = &options {
+                        m.popup();
+                    }
+                } else {
+                    ed.select_tool(tool);
+                }
+            });
         });
-        strip.append(&b);
-        tool_buttons.borrow_mut().push((tk, b.clone()));
+        b
+    };
+    let fixed = |t: ToolKind| -> Rc<dyn Fn(&EditorWindow) -> ToolKind> { Rc::new(move |_| t) };
+    let mark = |tools: &[ToolKind], w: &gtk::Widget| {
+        p.tool_marks.borrow_mut().push((tools.to_vec(), w.clone()));
+    };
+    let split = |main: &gtk::Button, menu: &gtk::MenuButton| -> gtk::Box {
+        let b = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        b.add_css_class("sv-split");
+        b.append(main);
+        b.append(menu);
         b
     };
 
-    add_tool(ToolKind::Select, "↖", "Select & move annotations");
+    // Select
+    let select_btn = tool_button(
+        &IconView::new(Icon::Cursor),
+        "Select and move things you added (V)",
+        fixed(ToolKind::Select),
+        None,
+    );
+    mark(&[ToolKind::Select], select_btn.upcast_ref());
+    strip.append(&select_btn);
+    strip.append(&separator());
 
-    // Pen + color/thickness popover
-    let pen_btn = add_tool(ToolKind::Pen, "✒ Pen", "Ballpoint pen");
-    let pen_opt = build_pen_options_btn(canvas, settings, editor_weak);
-    strip.append(&pen_opt);
+    // Pen
+    let pen_shared = InkShared::new(InkKind::Pen, p.canvas, p.settings);
+    let pen_pop = new_popover(true);
+    pen_pop.set_child(Some(&ink_controls(
+        InkKind::Pen,
+        &pen_shared,
+        p.canvas,
+        p.settings,
+        ew,
+        &pen_pop,
+        Some(ToolKind::Pen),
+    )));
+    let pen_menu = arrow_menu("Pen colour and thickness", &pen_pop);
+    let pen_btn = tool_button(p.pen_icon, "Pen (P)", fixed(ToolKind::Pen), Some(pen_menu.clone()));
+    let pen_split = split(&pen_btn, &pen_menu);
+    mark(&[ToolKind::Pen], pen_split.upcast_ref());
+    strip.append(&pen_split);
 
-    // Highlighter + color/thickness popover
-    let _hl_btn = add_tool(ToolKind::Highlighter, "🖍 Highlight", "Highlighter (keeps text sharp)");
-    let hl_opt = build_highlighter_options_btn(canvas, settings, editor_weak);
-    strip.append(&hl_opt);
-    let _ = pen_btn;
+    // Highlighter
+    let hl_shared = InkShared::new(InkKind::Highlighter, p.canvas, p.settings);
+    let hl_pop = new_popover(true);
+    hl_pop.set_child(Some(&ink_controls(
+        InkKind::Highlighter,
+        &hl_shared,
+        p.canvas,
+        p.settings,
+        ew,
+        &hl_pop,
+        Some(ToolKind::Highlighter),
+    )));
+    let hl_menu = arrow_menu("Highlighter colour and thickness", &hl_pop);
+    let hl_btn = tool_button(
+        p.hl_icon,
+        "Highlighter (H)",
+        fixed(ToolKind::Highlighter),
+        Some(hl_menu.clone()),
+    );
+    let hl_split = split(&hl_btn, &hl_menu);
+    mark(&[ToolKind::Highlighter], hl_split.upcast_ref());
+    strip.append(&hl_split);
 
-    // Shapes popover menu
-    shapes_btn.set_popover(Some(&build_shapes_popover(shapes_btn, editor_weak)));
-    strip.append(shapes_btn);
+    // Eraser
+    let eraser_menu = arrow_menu("Eraser options", &build_eraser_popover(p.canvas, ew));
+    let eraser_btn = tool_button(
+        &IconView::new(Icon::Eraser),
+        "Eraser (E)",
+        fixed(ToolKind::Eraser),
+        Some(eraser_menu.clone()),
+    );
+    let eraser_split = split(&eraser_btn, &eraser_menu);
+    mark(&[ToolKind::Eraser], eraser_split.upcast_ref());
+    strip.append(&eraser_split);
+    strip.append(&separator());
 
-    add_tool(ToolKind::Text, "T", "Insert text label");
+    // Shapes
+    let shapes_pop = new_popover(false);
+    let shape_ink = ink_controls(
+        InkKind::Pen,
+        &pen_shared,
+        p.canvas,
+        p.settings,
+        ew,
+        &shapes_pop,
+        None,
+    );
+    build_tool_menu(
+        &shapes_pop,
+        &[
+            (ToolKind::Arrow, "Arrow", "A"),
+            (ToolKind::Line, "Line", "L"),
+            (ToolKind::Rectangle, "Rectangle", "R"),
+            (ToolKind::Ellipse, "Oval", "O"),
+            (ToolKind::StepNumber, "Numbered step", "N"),
+        ],
+        p.tool_marks,
+        ew,
+        Some(&shape_ink),
+    );
+    let shapes_menu = arrow_menu("Choose a shape, colour and thickness", &shapes_pop);
+    let shapes_btn = tool_button(
+        p.shape_icon,
+        "Shapes: arrow, line, box, oval, numbered steps",
+        Rc::new(|ed: &EditorWindow| ed.last_shape()),
+        Some(shapes_menu.clone()),
+    );
+    let shapes_split = split(&shapes_btn, &shapes_menu);
+    mark(&SHAPE_TOOLS, shapes_split.upcast_ref());
+    strip.append(&shapes_split);
 
-    // Blur / Pixelate popover menu
-    blur_btn.set_popover(Some(&build_blur_popover(blur_btn, editor_weak)));
-    strip.append(blur_btn);
+    // Text
+    let text_btn = tool_button(&IconView::new(Icon::Text), "Text (T)", fixed(ToolKind::Text), None);
+    mark(&[ToolKind::Text], text_btn.upcast_ref());
+    strip.append(&text_btn);
 
-    // Eraser + Erase All Ink popover
-    add_tool(ToolKind::Eraser, "⌫", "Stroke eraser (click or drag across ink)");
-    strip.append(&build_eraser_options_btn(canvas, editor_weak));
+    // Blur / pixelate
+    let redact_pop = new_popover(false);
+    build_tool_menu(
+        &redact_pop,
+        &[
+            (ToolKind::Blur, "Blur", "B"),
+            (ToolKind::Pixelate, "Pixelate", "X"),
+        ],
+        p.tool_marks,
+        ew,
+        None,
+    );
+    let redact_menu = arrow_menu("Choose how to hide things", &redact_pop);
+    let redact_btn = tool_button(
+        p.redact_icon,
+        "Hide private details (blur or pixelate)",
+        Rc::new(|ed: &EditorWindow| ed.last_redact()),
+        Some(redact_menu.clone()),
+    );
+    let redact_split = split(&redact_btn, &redact_menu);
+    mark(&REDACT_TOOLS, redact_split.upcast_ref());
+    strip.append(&redact_split);
+    strip.append(&separator());
 
-    add_tool(ToolKind::Crop, "◰ Crop", "Crop photo (Enter applies, Esc cancels)");
-    add_tool(ToolKind::ColorPicker, "💧", "Color picker (click to copy #HEX)");
+    // Crop + colour picker
+    let crop_btn = tool_button(
+        &IconView::new(Icon::Crop),
+        "Crop (C or Ctrl+R)",
+        fixed(ToolKind::Crop),
+        None,
+    );
+    mark(&[ToolKind::Crop], crop_btn.upcast_ref());
+    strip.append(&crop_btn);
+    let picker_btn = tool_button(
+        &IconView::new(Icon::Picker),
+        "Pick a colour from the picture (I)",
+        fixed(ToolKind::ColorPicker),
+        None,
+    );
+    mark(&[ToolKind::ColorPicker], picker_btn.upcast_ref());
+    strip.append(&picker_btn);
+    strip.append(&separator());
 
-    let sep = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    sep.add_css_class("snipv-sep");
-    strip.append(&sep);
-    strip.append(undo_btn);
-    strip.append(redo_btn);
+    strip.append(p.undo_btn);
+    strip.append(p.redo_btn);
+    bar.set_center_widget(Some(&strip));
 
-    bar.append(&strip);
+    // ---- Right: copy, save, more, close
+    let right = gtk::Box::new(gtk::Orientation::Horizontal, 4);
 
-    let spacer_r = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    spacer_r.set_hexpand(true);
-    bar.append(&spacer_r);
-
-    // Right: Copy, Save, Settings
-    let copy_btn = gtk::Button::with_label("⎘ Copy");
-    copy_btn.add_css_class("primary-pill");
-    copy_btn.set_tooltip_text(Some("Copy image to clipboard / ClipV (Ctrl+C)"));
+    let copy_btn = icon_label_button(Icon::Copy, "Copy");
+    copy_btn.add_css_class("sv-secondary");
+    copy_btn.set_tooltip_text(Some("Copy the picture (Ctrl+C)"));
     {
-        let ew = Rc::clone(editor_weak);
-        copy_btn.connect_clicked(move |_| {
-            if let Some(ed) = ew.borrow().as_ref().and_then(|w| w.upgrade()) {
-                ed.copy_to_clipboard();
-            }
-        });
+        let ew = Rc::clone(ew);
+        copy_btn.connect_clicked(move |_| with_editor(&ew, |ed| ed.copy_to_clipboard()));
     }
-    bar.append(&copy_btn);
+    right.append(&copy_btn);
 
-    let save_btn = gtk::Button::with_label("💾 Save");
-    save_btn.add_css_class("secondary-pill");
-    save_btn.set_tooltip_text(Some("Save PNG or JPEG (Ctrl+S)"));
+    let save_btn = icon_button(Icon::Save, "Save as a file (Ctrl+S)");
+    save_btn.add_css_class("sv-btn");
     {
-        let ew = Rc::clone(editor_weak);
-        save_btn.connect_clicked(move |_| {
-            if let Some(ed) = ew.borrow().as_ref().and_then(|w| w.upgrade()) {
-                ed.prompt_save_dialog();
-            }
-        });
+        let ew = Rc::clone(ew);
+        save_btn.connect_clicked(move |_| with_editor(&ew, |ed| ed.prompt_save_dialog()));
     }
-    bar.append(&save_btn);
+    right.append(&save_btn);
 
-    let settings_btn = gtk::MenuButton::new();
-    settings_btn.set_label("⚙");
-    settings_btn.set_always_show_arrow(false);
-    settings_btn.add_css_class("action-btn");
-    settings_btn.set_tooltip_text(Some("SnipV Preferences"));
-    settings_btn.set_popover(Some(&build_settings_popover(settings, editor_weak)));
-    bar.append(&settings_btn);
+    let settings_menu = gtk::MenuButton::new();
+    settings_menu.set_child(Some(&icon(Icon::More)));
+    settings_menu.add_css_class("sv-btn");
+    settings_menu.set_tooltip_text(Some("Settings and shortcuts"));
+    settings_menu.set_popover(Some(&build_settings_popover(p.settings, ew)));
+    right.append(&settings_menu);
 
-    bar
+    right.append(&separator());
+    let close_btn = icon_button(Icon::Close, "Close");
+    close_btn.add_css_class("sv-btn");
+    {
+        let win = p.win.clone();
+        close_btn.connect_clicked(move |_| win.close());
+    }
+    right.append(&close_btn);
+    bar.set_end_widget(Some(&right));
+
+    // The toolbar doubles as the window's title bar: drag it to move, double-click to maximise.
+    let handle = gtk::WindowHandle::new();
+    handle.set_child(Some(&bar));
+
+    Toolbar {
+        bar: handle,
+        pen_menu,
+        hl_menu,
+        shapes_menu,
+        redact_menu,
+        eraser_menu,
+        settings_menu,
+    }
 }
 
-fn build_pen_options_btn(
-    canvas: &Rc<EditorCanvas>,
-    settings: &Rc<RefCell<SnipSettings>>,
-    editor_weak: &Rc<RefCell<Option<std::rc::Weak<EditorWindow>>>>,
-) -> gtk::MenuButton {
+fn delay_text(secs: u32) -> String {
+    if secs == 0 {
+        "No delay".to_string()
+    } else {
+        format!("{secs} seconds")
+    }
+}
+
+/// Delay before the next snip taken with the New button, like the timer in Windows
+/// Snipping Tool (gives you time to open a menu first). The hotkey is always instant.
+fn build_delay_menu(settings: &Rc<RefCell<SnipSettings>>) -> gtk::MenuButton {
     let mb = gtk::MenuButton::new();
-    mb.add_css_class("tool-btn");
-    mb.set_tooltip_text(Some("Pen color & size"));
+    mb.add_css_class("sv-btn");
+    mb.add_css_class("delay");
+    mb.set_tooltip_text(Some("Wait a few seconds before the snip (time to open a menu)"));
 
-    let pop = gtk::Popover::new();
-    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    vbox.set_margin_top(8);
-    vbox.set_margin_bottom(8);
-    vbox.set_margin_start(10);
-    vbox.set_margin_end(10);
+    let face = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    face.append(&icon(Icon::Timer));
+    let face_lbl = gtk::Label::new(None);
+    face.append(&face_lbl);
+    mb.set_child(Some(&face));
+    let show = {
+        let face_lbl = face_lbl.clone();
+        move |secs: u32| {
+            face_lbl.set_visible(secs > 0);
+            face_lbl.set_text(&format!("{secs}s"));
+        }
+    };
+    show(settings.borrow().delay_secs);
 
-    let lbl = gtk::Label::new(Some("PEN COLOR"));
-    lbl.add_css_class("pref-eyebrow");
-    lbl.set_halign(gtk::Align::Start);
-    vbox.append(&lbl);
-
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    for &(name, color) in PEN_PALETTE {
-        let btn = gtk::Button::new();
-        btn.add_css_class("swatch-btn");
-        btn.set_tooltip_text(Some(name));
-        let hex = color.to_hex();
-        let css = gtk::CssProvider::new();
-        css.load_from_string(&format!("button {{ background-color: {hex}; background-image: none; }}"));
-        #[allow(deprecated)]
-        btn.style_context().add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
-
-        let c_ref = Rc::clone(canvas);
+    let pop = new_popover(false);
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let items: Rc<RefCell<Vec<(u32, gtk::Button)>>> = Rc::default();
+    for secs in [0u32, 3, 5, 10] {
+        let btn = menu_item(Icon::Timer, &delay_text(secs), None);
+        if settings.borrow().delay_secs == secs {
+            btn.add_css_class("active");
+        }
         let s_ref = Rc::clone(settings);
-        let ew = Rc::clone(editor_weak);
+        let all = Rc::clone(&items);
         let p_ref = pop.clone();
+        let show = show.clone();
         btn.connect_clicked(move |_| {
-            c_ref.state.borrow_mut().pen_color = color;
             {
                 let mut s = s_ref.borrow_mut();
-                s.pen_color_hex = color.to_hex();
+                s.delay_secs = secs;
                 let _ = s.save();
             }
-            if let Some(ed) = ew.borrow().as_ref().and_then(|w| w.upgrade()) {
-                ed.select_tool(ToolKind::Pen);
+            for (v, b) in all.borrow().iter() {
+                if *v == secs {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
             }
+            show(secs);
             p_ref.popdown();
         });
-        row.append(&btn);
+        vbox.append(&btn);
+        items.borrow_mut().push((secs, btn));
     }
-    vbox.append(&row);
-
-    let sz_lbl = gtk::Label::new(Some("THICKNESS"));
-    sz_lbl.add_css_class("pref-eyebrow");
-    sz_lbl.set_halign(gtk::Align::Start);
-    vbox.append(&sz_lbl);
-
-    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 2.0, 20.0, 1.0);
-    scale.set_value(canvas.state.borrow().pen_width);
-    scale.set_size_request(180, -1);
-    let c_ref = Rc::clone(canvas);
-    let s_ref = Rc::clone(settings);
-    scale.connect_value_changed(move |sc| {
-        let v = sc.value();
-        c_ref.state.borrow_mut().pen_width = v;
-        let mut s = s_ref.borrow_mut();
-        s.pen_width = v;
-        let _ = s.save();
-    });
-    vbox.append(&scale);
-
     pop.set_child(Some(&vbox));
     mb.set_popover(Some(&pop));
     mb
 }
 
-fn build_highlighter_options_btn(
+#[derive(Clone, Copy, PartialEq)]
+enum InkKind {
+    Pen,
+    Highlighter,
+}
+
+fn eyebrow(text: &str) -> gtk::Label {
+    let l = gtk::Label::new(Some(text));
+    l.add_css_class("pref-eyebrow");
+    l.set_halign(gtk::Align::Start);
+    l
+}
+
+/// Colour + size controls shared by every place that edits the same ink (the pen's colour
+/// and thickness are also used by shapes and text, so the Pen and Shapes menus stay in sync).
+#[derive(Clone)]
+struct InkShared {
+    swatches: Rc<RefCell<Vec<(String, gtk::Button)>>>,
+    size: gtk::Adjustment,
+}
+
+impl InkShared {
+    fn new(kind: InkKind, canvas: &Rc<EditorCanvas>, settings: &Rc<RefCell<SnipSettings>>) -> Self {
+        let s = canvas.state.borrow();
+        let (value, lo, hi, step) = match kind {
+            InkKind::Pen => (s.pen_width, 2.0, 20.0, 1.0),
+            InkKind::Highlighter => (s.highlighter_width, 10.0, 48.0, 2.0),
+        };
+        drop(s);
+        let size = gtk::Adjustment::new(value.clamp(lo, hi), lo, hi, step, step * 2.0, 0.0);
+        let c_ref = Rc::clone(canvas);
+        let s_ref = Rc::clone(settings);
+        size.connect_value_changed(move |adj| {
+            let v = adj.value();
+            let mut s = s_ref.borrow_mut();
+            match kind {
+                InkKind::Pen => {
+                    c_ref.state.borrow_mut().pen_width = v;
+                    s.pen_width = v;
+                }
+                InkKind::Highlighter => {
+                    c_ref.state.borrow_mut().highlighter_width = v;
+                    s.highlighter_width = v;
+                }
+            }
+            let _ = s.save();
+            c_ref.queue_draw();
+        });
+        Self {
+            swatches: Rc::default(),
+            size,
+        }
+    }
+}
+
+/// Builds the "Colour" swatch row and "Size" slider. `on_pick` runs after a colour is chosen.
+fn ink_controls(
+    kind: InkKind,
+    shared: &InkShared,
     canvas: &Rc<EditorCanvas>,
     settings: &Rc<RefCell<SnipSettings>>,
-    editor_weak: &Rc<RefCell<Option<std::rc::Weak<EditorWindow>>>>,
-) -> gtk::MenuButton {
-    let mb = gtk::MenuButton::new();
-    mb.add_css_class("tool-btn");
-    mb.set_tooltip_text(Some("Highlighter color & size"));
-
-    let pop = gtk::Popover::new();
+    editor_weak: &EditorWeak,
+    pop: &gtk::Popover,
+    select_on_pick: Option<ToolKind>,
+) -> gtk::Box {
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    vbox.set_margin_top(8);
-    vbox.set_margin_bottom(8);
-    vbox.set_margin_start(10);
-    vbox.set_margin_end(10);
+    vbox.append(&eyebrow("Colour"));
 
-    let lbl = gtk::Label::new(Some("HIGHLIGHTER COLOR"));
-    lbl.add_css_class("pref-eyebrow");
-    lbl.set_halign(gtk::Align::Start);
-    vbox.append(&lbl);
+    let (palette, current) = {
+        let s = canvas.state.borrow();
+        match kind {
+            InkKind::Pen => (PEN_PALETTE, s.pen_color),
+            InkKind::Highlighter => (HIGHLIGHTER_PALETTE, s.highlighter_color),
+        }
+    };
 
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    for &(name, color) in HIGHLIGHTER_PALETTE {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_margin_top(2);
+    row.set_margin_bottom(4);
+    row.set_margin_start(2);
+    row.set_margin_end(2);
+    for &(name, color) in palette {
         let btn = gtk::Button::new();
         btn.add_css_class("swatch-btn");
         btn.set_tooltip_text(Some(name));
         let hex = color.to_hex();
+        if hex == current.to_hex() {
+            btn.add_css_class("active");
+        }
         let css = gtk::CssProvider::new();
-        css.load_from_string(&format!("button {{ background-color: {hex}; background-image: none; }}"));
+        css.load_from_string(&format!(
+            "button {{ background-color: {hex}; background-image: none; }}"
+        ));
         #[allow(deprecated)]
-        btn.style_context().add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+        btn.style_context()
+            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
 
-        let c_ref = Rc::clone(canvas);
         let s_ref = Rc::clone(settings);
         let ew = Rc::clone(editor_weak);
         let p_ref = pop.clone();
+        let all = Rc::clone(&shared.swatches);
+        let hex_c = hex.clone();
         btn.connect_clicked(move |_| {
-            c_ref.state.borrow_mut().highlighter_color = color;
+            for (h, b) in all.borrow().iter() {
+                if *h == hex_c {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
+            }
             {
                 let mut s = s_ref.borrow_mut();
-                s.highlighter_color_hex = format!("{hex}7A");
+                match kind {
+                    InkKind::Pen => s.pen_color_hex = color.to_hex(),
+                    InkKind::Highlighter => s.highlighter_color_hex = format!("{hex_c}7A"),
+                }
                 let _ = s.save();
             }
-            if let Some(ed) = ew.borrow().as_ref().and_then(|w| w.upgrade()) {
-                ed.select_tool(ToolKind::Highlighter);
-            }
             p_ref.popdown();
+            with_editor(&ew, |ed| {
+                match kind {
+                    InkKind::Pen => ed.set_pen_color(color),
+                    InkKind::Highlighter => ed.set_highlighter_color(color),
+                }
+                if let Some(t) = select_on_pick {
+                    ed.select_tool(t);
+                }
+            });
         });
         row.append(&btn);
+        shared.swatches.borrow_mut().push((hex, btn));
     }
     vbox.append(&row);
 
-    let sz_lbl = gtk::Label::new(Some("WIDTH"));
-    sz_lbl.add_css_class("pref-eyebrow");
-    sz_lbl.set_halign(gtk::Align::Start);
-    vbox.append(&sz_lbl);
+    let size_head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let size_lbl = eyebrow("Thickness");
+    size_lbl.set_hexpand(true);
+    let size_val = gtk::Label::new(Some(&format!("{}", shared.size.value().round() as i32)));
+    size_val.add_css_class("pref-value");
+    size_head.append(&size_lbl);
+    size_head.append(&size_val);
+    vbox.append(&size_head);
 
-    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 10.0, 48.0, 2.0);
-    scale.set_value(canvas.state.borrow().highlighter_width);
-    scale.set_size_request(180, -1);
-    let c_ref = Rc::clone(canvas);
-    let s_ref = Rc::clone(settings);
-    scale.connect_value_changed(move |sc| {
-        let v = sc.value();
-        c_ref.state.borrow_mut().highlighter_width = v;
-        let mut s = s_ref.borrow_mut();
-        s.highlighter_width = v;
-        let _ = s.save();
-    });
+    let scale = gtk::Scale::new(gtk::Orientation::Horizontal, Some(&shared.size));
+    scale.set_draw_value(false);
+    scale.set_size_request(232, -1);
+    shared
+        .size
+        .connect_value_changed(move |adj| size_val.set_text(&format!("{}", adj.value().round() as i32)));
     vbox.append(&scale);
-
-    pop.set_child(Some(&vbox));
-    mb.set_popover(Some(&pop));
-    mb
+    vbox
 }
 
-fn build_shapes_popover(
-    shapes_btn: &gtk::MenuButton,
-    editor_weak: &Rc<RefCell<Option<std::rc::Weak<EditorWindow>>>>,
-) -> gtk::Popover {
-    let pop = gtk::Popover::new();
-    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    vbox.set_margin_top(6);
-    vbox.set_margin_bottom(6);
-    vbox.set_margin_start(6);
-    vbox.set_margin_end(6);
+fn menu_item(kind: Icon, label: &str, shortcut: Option<&str>) -> gtk::Button {
+    let btn = gtk::Button::new();
+    btn.add_css_class("sv-menu-item");
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    row.append(&icon(kind));
+    let l = gtk::Label::new(Some(label));
+    l.set_halign(gtk::Align::Start);
+    l.set_hexpand(true);
+    row.append(&l);
+    if let Some(k) = shortcut {
+        let kl = gtk::Label::new(Some(k));
+        kl.add_css_class("pref-value");
+        kl.set_margin_start(18);
+        row.append(&kl);
+    }
+    btn.set_child(Some(&row));
+    btn
+}
 
-    for (tk, label) in [
-        (ToolKind::Arrow, "⬈ Arrow"),
-        (ToolKind::Line, "╱ Line"),
-        (ToolKind::Rectangle, "▭ Rectangle"),
-        (ToolKind::Ellipse, "◯ Circle / Oval"),
-        (ToolKind::StepNumber, "① Step Number (1, 2, 3)"),
-    ] {
-        let btn = gtk::Button::with_label(label);
-        btn.add_css_class("tool-btn");
-        btn.set_halign(gtk::Align::Fill);
+/// A list of related tools (shapes, or blur/pixelate). The current one is highlighted.
+fn build_tool_menu(
+    pop: &gtk::Popover,
+    items: &[(ToolKind, &str, &str)],
+    tool_marks: &Rc<RefCell<Vec<(Vec<ToolKind>, gtk::Widget)>>>,
+    editor_weak: &EditorWeak,
+    footer: Option<&gtk::Box>,
+) {
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    for &(tk, label, key) in items {
+        let btn = menu_item(tool_icon(tk), label, Some(key));
         let ew = Rc::clone(editor_weak);
-        let sb = shapes_btn.clone();
         let p_ref = pop.clone();
         btn.connect_clicked(move |_| {
-            sb.set_label(label);
-            if let Some(ed) = ew.borrow().as_ref().and_then(|w| w.upgrade()) {
-                ed.select_tool(tk);
-            }
             p_ref.popdown();
+            with_editor(&ew, |ed| ed.select_tool(tk));
         });
+        tool_marks
+            .borrow_mut()
+            .push((vec![tk], btn.clone().upcast()));
         vbox.append(&btn);
     }
-    pop.set_child(Some(&vbox));
-    pop
-}
-
-fn build_blur_popover(
-    blur_btn: &gtk::MenuButton,
-    editor_weak: &Rc<RefCell<Option<std::rc::Weak<EditorWindow>>>>,
-) -> gtk::Popover {
-    let pop = gtk::Popover::new();
-    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    vbox.set_margin_top(6);
-    vbox.set_margin_bottom(6);
-    vbox.set_margin_start(6);
-    vbox.set_margin_end(6);
-
-    for (tk, label) in [
-        (ToolKind::Blur, "☁ Blur Region"),
-        (ToolKind::Pixelate, "▦ Pixelate Mosaic"),
-    ] {
-        let btn = gtk::Button::with_label(label);
-        btn.add_css_class("tool-btn");
-        let ew = Rc::clone(editor_weak);
-        let bb = blur_btn.clone();
-        let p_ref = pop.clone();
-        btn.connect_clicked(move |_| {
-            bb.set_label(label);
-            if let Some(ed) = ew.borrow().as_ref().and_then(|w| w.upgrade()) {
-                ed.select_tool(tk);
-            }
-            p_ref.popdown();
-        });
-        vbox.append(&btn);
+    if let Some(extra) = footer {
+        let rule = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        rule.add_css_class("sv-rule");
+        vbox.append(&rule);
+        extra.set_margin_top(4);
+        extra.set_margin_bottom(6);
+        extra.set_margin_start(9);
+        extra.set_margin_end(9);
+        vbox.append(extra);
     }
     pop.set_child(Some(&vbox));
-    pop
 }
 
-fn build_eraser_options_btn(
-    canvas: &Rc<EditorCanvas>,
-    editor_weak: &Rc<RefCell<Option<std::rc::Weak<EditorWindow>>>>,
-) -> gtk::MenuButton {
-    let mb = gtk::MenuButton::new();
-    mb.add_css_class("tool-btn");
-    mb.set_tooltip_text(Some("Erase all ink"));
-
-    let pop = gtk::Popover::new();
-    let btn = gtk::Button::with_label("Erase all ink");
-    btn.add_css_class("danger-pill");
+fn build_eraser_popover(canvas: &Rc<EditorCanvas>, editor_weak: &EditorWeak) -> gtk::Popover {
+    let pop = new_popover(false);
+    let btn = menu_item(Icon::Trash, "Erase everything drawn", None);
+    btn.add_css_class("danger");
+    btn.set_tooltip_text(Some("Removes all pen and highlighter marks. Ctrl+Z brings them back."));
     let c_ref = Rc::clone(canvas);
     let ew = Rc::clone(editor_weak);
     let p_ref = pop.clone();
     btn.connect_clicked(move |_| {
+        p_ref.popdown();
         let changed = c_ref.state.borrow_mut().doc.erase_all_ink();
         if changed {
             c_ref.queue_draw();
-            if let Some(ed) = ew.borrow().as_ref().and_then(|w| w.upgrade()) {
+            with_editor(&ew, |ed| {
                 ed.sync_status();
                 ed.schedule_auto_copy();
-                ed.show_toast("Erased all ink");
-            }
+                ed.show_toast("Erased · Ctrl+Z brings it back");
+            });
         }
-        p_ref.popdown();
     });
     pop.set_child(Some(&btn));
-    mb.set_popover(Some(&pop));
-    mb
+    pop
 }
 
 fn build_settings_popover(
     settings: &Rc<RefCell<SnipSettings>>,
-    editor_weak: &Rc<RefCell<Option<std::rc::Weak<EditorWindow>>>>,
+    editor_weak: &EditorWeak,
 ) -> gtk::Popover {
-    let pop = gtk::Popover::new();
-    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    vbox.set_margin_top(10);
-    vbox.set_margin_bottom(10);
-    vbox.set_margin_start(12);
-    vbox.set_margin_end(12);
-    vbox.set_size_request(260, -1);
+    let pop = new_popover(false);
+    let outer = gtk::Box::new(gtk::Orientation::Vertical, 2);
 
-    let th_lbl = gtk::Label::new(Some("THEME"));
-    th_lbl.add_css_class("pref-eyebrow");
-    th_lbl.set_halign(gtk::Align::Start);
-    vbox.append(&th_lbl);
+    type Action = fn(&Rc<EditorWindow>);
+    let actions: [(Icon, &str, &str, Action); 3] = [
+        (Icon::Folder, "Open a picture…", "Ctrl+O", |ed| ed.open_picture_dialog()),
+        (Icon::Print, "Print…", "Ctrl+P", |ed| ed.print()),
+        (Icon::Folder, "Show the Screenshots folder", "", |ed| ed.open_screenshots_folder()),
+    ];
+    for (ic, label, key, run) in actions {
+        let item = menu_item(ic, label, if key.is_empty() { None } else { Some(key) });
+        let ew = Rc::clone(editor_weak);
+        let p_ref = pop.clone();
+        item.connect_clicked(move |_| {
+            p_ref.popdown();
+            with_editor(&ew, run);
+        });
+        outer.append(&item);
+    }
+    let rule = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    rule.add_css_class("sv-rule");
+    outer.append(&rule);
 
-    let theme_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    let modes = [
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    vbox.set_size_request(280, -1);
+    vbox.set_margin_top(4);
+    vbox.set_margin_bottom(8);
+    vbox.set_margin_start(9);
+    vbox.set_margin_end(9);
+    outer.append(&vbox);
+
+    vbox.append(&eyebrow("Appearance"));
+    let theme_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    theme_row.add_css_class("sv-segment");
+    theme_row.set_homogeneous(true);
+    let theme_btns: Rc<RefCell<Vec<(ThemeMode, gtk::Button)>>> = Rc::default();
+    for (mode, label) in [
         (ThemeMode::Auto, "System"),
         (ThemeMode::Dark, "Dark"),
         (ThemeMode::Light, "Light"),
-    ];
-    let theme_btns: Rc<RefCell<Vec<(ThemeMode, gtk::Button)>>> = Rc::default();
-    for (mode, label) in modes {
+    ] {
         let btn = gtk::Button::with_label(label);
-        btn.add_css_class("tool-btn");
+        btn.add_css_class("sv-btn");
         if settings.borrow().theme == mode {
             btn.add_css_class("active");
         }
@@ -985,16 +1623,17 @@ fn build_settings_popover(
                     b.remove_css_class("active");
                 }
             }
-            if let Some(ed) = ew.borrow().as_ref().and_then(|w| w.upgrade()) {
-                ed.refresh_theme();
-            }
+            with_editor(&ew, |ed| ed.refresh_theme());
         });
         theme_row.append(&btn);
         theme_btns.borrow_mut().push((mode, btn));
     }
     vbox.append(&theme_row);
 
-    let ac_cap = gtk::CheckButton::with_label("Auto-copy when snip completes");
+    let clip_lbl = eyebrow("After a snip");
+    clip_lbl.set_margin_top(6);
+    vbox.append(&clip_lbl);
+    let ac_cap = gtk::CheckButton::with_label("Copy every new snip automatically");
     ac_cap.set_active(settings.borrow().auto_copy_on_capture);
     {
         let s_ref = Rc::clone(settings);
@@ -1006,7 +1645,19 @@ fn build_settings_popover(
     }
     vbox.append(&ac_cap);
 
-    let ac_edit = gtk::CheckButton::with_label("Auto-copy after edits & crops");
+    let as_cap = gtk::CheckButton::with_label("Save every new snip in Screenshots");
+    as_cap.set_active(settings.borrow().auto_save);
+    {
+        let s_ref = Rc::clone(settings);
+        as_cap.connect_toggled(move |c| {
+            let mut s = s_ref.borrow_mut();
+            s.auto_save = c.is_active();
+            let _ = s.save();
+        });
+    }
+    vbox.append(&as_cap);
+
+    let ac_edit = gtk::CheckButton::with_label("Update the copy while I edit");
     ac_edit.set_active(settings.borrow().auto_copy_on_edit);
     {
         let s_ref = Rc::clone(settings);
@@ -1018,7 +1669,37 @@ fn build_settings_popover(
     }
     vbox.append(&ac_edit);
 
-    pop.set_child(Some(&vbox));
+    let keys_lbl = eyebrow("Shortcuts");
+    keys_lbl.set_margin_top(6);
+    vbox.append(&keys_lbl);
+    let grid = gtk::Grid::new();
+    grid.set_row_spacing(5);
+    grid.set_column_spacing(18);
+    for (i, (what, key)) in [
+        ("New snip", "Win+Shift+S"),
+        ("Pick a tool", "P  H  E  A  T  B  C"),
+        ("Undo / redo", "Ctrl+Z / Ctrl+Y"),
+        ("Copy / save", "Ctrl+C / Ctrl+S"),
+        ("Crop", "Ctrl+R"),
+        ("Zoom", "Ctrl+scroll"),
+        ("Straight lines, squares", "hold Shift"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let a = gtk::Label::new(Some(what));
+        a.set_halign(gtk::Align::Start);
+        a.set_hexpand(true);
+        a.add_css_class("sv-shortcut-name");
+        let b = gtk::Label::new(Some(key));
+        b.set_halign(gtk::Align::End);
+        b.add_css_class("pref-value");
+        grid.attach(&a, 0, i as i32, 1, 1);
+        grid.attach(&b, 1, i as i32, 1, 1);
+    }
+    vbox.append(&grid);
+
+    pop.set_child(Some(&outer));
     pop
 }
 
@@ -1048,9 +1729,9 @@ pub fn sample_annotated_document(is_dark: bool, crop_mode: bool) -> (SnipDocumen
     doc.push_annotation(Annotation::Rectangle {
         rect: RectF {
             x: 112.0,
-            y: 114.0,
-            w: 440.0,
-            h: 48.0,
+            y: 112.0,
+            w: 444.0,
+            h: 50.0,
         },
         color: Color::rgb(0.231, 0.510, 0.965),
         width: 3.5,
@@ -1059,8 +1740,8 @@ pub fn sample_annotated_document(is_dark: bool, crop_mode: bool) -> (SnipDocumen
     });
     // Arrow pointing at release notes
     doc.push_annotation(Annotation::Arrow {
-        start: (640.0, 320.0),
-        end: (455.0, 232.0),
+        start: (640.0, 318.0),
+        end: (575.0, 262.0),
         color: Color::rgb(0.937, 0.267, 0.267),
         width: 4.0,
     });
@@ -1077,7 +1758,7 @@ pub fn sample_annotated_document(is_dark: bool, crop_mode: bool) -> (SnipDocumen
     });
     // Step numbers
     doc.push_annotation(Annotation::StepNumber {
-        center: (96.0, 136.0),
+        center: (112.0, 112.0),
         number: 1,
         color: Color::rgb(0.937, 0.267, 0.267),
         radius: 15.0,

@@ -210,3 +210,136 @@ fn window_hit_test_and_shift_constraints_and_viewport() {
     assert_eq!(parsed.theme, ThemeMode::Dark);
     assert!(parsed.auto_copy_on_edit);
 }
+
+#[test]
+fn clicking_without_moving_adds_no_undo_step_and_moves_undo_in_one_step() {
+    let mut doc = SnipDocument::new(RgbaBuffer::new_empty(40, 40));
+    doc.push_annotation(Annotation::Line {
+        start: (5.0, 5.0),
+        end: (30.0, 5.0),
+        color: Color::rgb(1.0, 0.0, 0.0),
+        width: 4.0,
+    });
+    assert!(doc.undo());
+    assert!(!doc.can_undo());
+    assert!(doc.redo());
+
+    // Click only: selects, but Ctrl+Z must still undo the line itself.
+    assert!(doc.select_at((10.0, 5.0), 4.0).is_some());
+    assert!(doc.begin_move_selected());
+    assert!(!doc.translate_selected(0.0, 0.0));
+    assert!(doc.undo());
+    assert!(doc.annotations.is_empty());
+    assert!(doc.redo());
+
+    // A real drag made of many small steps is one single undo step.
+    assert!(doc.select_at((10.0, 5.0), 4.0).is_some());
+    assert!(doc.begin_move_selected());
+    for _ in 0..5 {
+        assert!(doc.translate_selected(2.0, 1.0));
+    }
+    assert!(doc.undo());
+    assert_eq!(
+        doc.annotations[0],
+        Annotation::Line {
+            start: (5.0, 5.0),
+            end: (30.0, 5.0),
+            color: Color::rgb(1.0, 0.0, 0.0),
+            width: 4.0,
+        }
+    );
+}
+
+#[test]
+fn crop_becomes_working_photo_and_undo_redo_round_trips() {
+    let mut doc = SnipDocument::new(RgbaBuffer::new_empty(100, 80));
+    let full_rev = doc.base_rev();
+    doc.push_annotation(Annotation::Line {
+        start: (20.0, 20.0),
+        end: (60.0, 20.0),
+        color: Color::rgb(1.0, 0.0, 0.0),
+        width: 4.0,
+    });
+    // Ink added before the crop shares the screenshot pixels instead of copying them.
+    assert!(doc.apply_crop(RectI::new(10, 10, 60, 40)));
+    assert_eq!((doc.width(), doc.height()), (60, 40));
+    let cropped_rev = doc.base_rev();
+    assert_ne!(cropped_rev, full_rev);
+
+    // Keep working on the cropped photo…
+    doc.push_annotation(Annotation::Line {
+        start: (1.0, 1.0),
+        end: (9.0, 9.0),
+        color: Color::rgb(0.0, 0.0, 1.0),
+        width: 2.0,
+    });
+    // …then walk all the way back: ink on crop, the crop itself, the first line.
+    assert!(doc.undo());
+    assert_eq!((doc.width(), doc.height()), (60, 40));
+    assert_eq!(doc.base_rev(), cropped_rev);
+    assert!(doc.undo());
+    assert_eq!((doc.width(), doc.height()), (100, 80));
+    assert_eq!(doc.base_rev(), full_rev);
+    assert_eq!(doc.annotations.len(), 1);
+    assert!(doc.undo());
+    assert!(doc.annotations.is_empty());
+    assert!(!doc.can_undo());
+
+    // And forward again.
+    assert!(doc.redo());
+    assert!(doc.redo());
+    assert_eq!((doc.width(), doc.height()), (60, 40));
+    assert_eq!(doc.base_rev(), cropped_rev);
+    assert!(doc.redo());
+    assert_eq!(doc.annotations.len(), 2);
+    assert!(!doc.can_redo());
+}
+
+#[test]
+fn reshaping_an_arrow_or_box_is_one_undo_step_and_keeps_the_anchor() {
+    let mut doc = SnipDocument::new(RgbaBuffer::new_empty(200, 200));
+    doc.push_annotation(Annotation::Arrow {
+        start: (10.0, 10.0),
+        end: (100.0, 10.0),
+        color: Color::rgb(1.0, 0.0, 0.0),
+        width: 4.0,
+    });
+    let anchor = doc.annotations[0].handle_anchor(1).unwrap();
+    assert_eq!(anchor, (10.0, 10.0));
+    assert!(doc.begin_move_selected());
+    assert!(doc.reshape_selected(1, anchor, (120.0, 60.0)));
+    assert!(doc.reshape_selected(1, anchor, (150.0, 90.0)));
+    // Dropping the tip onto the tail is refused instead of making a broken arrow.
+    assert!(!doc.reshape_selected(1, anchor, (10.5, 10.5)));
+    match &doc.annotations[0] {
+        Annotation::Arrow { start, end, .. } => {
+            assert_eq!(*start, (10.0, 10.0));
+            assert_eq!(*end, (150.0, 90.0));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(doc.undo());
+    match &doc.annotations[0] {
+        Annotation::Arrow { end, .. } => assert_eq!(*end, (100.0, 10.0)),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Box: drag the bottom-right corner past the top-left one; it flips cleanly.
+    doc.push_annotation(Annotation::Rectangle {
+        rect: RectF { x: 50.0, y: 50.0, w: 40.0, h: 30.0 },
+        color: Color::rgb(0.0, 0.0, 1.0),
+        width: 3.0,
+        fill: None,
+        radius: 4.0,
+    });
+    let anchor = doc.annotations[1].handle_anchor(2).unwrap();
+    assert_eq!(anchor, (50.0, 50.0));
+    assert!(doc.begin_move_selected());
+    assert!(doc.reshape_selected(2, anchor, (20.0, 30.0)));
+    match &doc.annotations[1] {
+        Annotation::Rectangle { rect, .. } => {
+            assert_eq!(*rect, RectF { x: 20.0, y: 30.0, w: 30.0, h: 20.0 });
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}

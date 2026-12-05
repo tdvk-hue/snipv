@@ -519,6 +519,49 @@ pub fn generate_sample_desktop_rgba(w: u32, h: u32, is_dark: bool) -> RgbaBuffer
     cairo_surface_to_rgba(&mut surf).expect("sample surface rgba")
 }
 
+/// Shown instead of a screenshot when the desktop bridge is not loaded yet (first install,
+/// before logging out and in). It is never copied or saved, so no fake picture ends up in
+/// the clipboard or the Screenshots folder.
+pub fn generate_setup_notice_rgba(is_dark: bool) -> RgbaBuffer {
+    let (w, h) = (860, 360);
+    let mut surf =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).expect("notice surface");
+    let cr = cairo::Context::new(&surf).expect("notice context");
+    let (bg, fg, muted) = if is_dark {
+        ((0.13, 0.14, 0.17), (0.94, 0.95, 0.97), (0.66, 0.69, 0.75))
+    } else {
+        ((0.97, 0.98, 0.99), (0.10, 0.12, 0.16), (0.38, 0.42, 0.48))
+    };
+    cr.set_source_rgb(bg.0, bg.1, bg.2);
+    let _ = cr.paint();
+
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(26.0);
+    cr.set_source_rgb(fg.0, fg.1, fg.2);
+    cr.move_to(56.0, 120.0);
+    let _ = cr.show_text("One step left: log out and back in");
+
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    cr.set_font_size(17.0);
+    cr.set_source_rgb(muted.0, muted.1, muted.2);
+    for (i, line) in [
+        "SnipV could not grab the screen because its desktop helper is not running yet.",
+        "It starts by itself the next time you log in. After that, Win + Shift + S",
+        "freezes the screen instantly and lets you pick what to capture.",
+        "",
+        "Until then you can still open any picture here with Ctrl + O.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        cr.move_to(56.0, 166.0 + i as f64 * 28.0);
+        let _ = cr.show_text(line);
+    }
+    drop(cr);
+    surf.flush();
+    cairo_surface_to_rgba(&mut surf).expect("notice surface rgba")
+}
+
 pub fn cairo_surface_to_rgba(surf: &mut cairo::ImageSurface) -> Result<RgbaBuffer, String> {
     let w = surf.width() as u32;
     let h = surf.height() as u32;
