@@ -196,6 +196,7 @@ Shift-straight ink, single-letter tool keys, select/move/reshape anything afterw
 pen-tip pointer in true size and colour.
 
 ## Known gaps / ideas
+- **Other Linux desktops / distros (beyond GNOME) [roadmap]:** use each desktop's native system screenshot/compositor backend (`xdg-desktop-portal` Screenshot/ScreenCast, KDE/KWin, or `wlr-layer-shell` + `wlr-screencopy` on wlroots) so capture always floats above everything natively via the backend—just like the GNOME Shell layer here—never falling back to a fullscreen app window, while reusing the exact same Rust editor and workflow.
 - Exact pixel scaling (4K at `125 %`) and dual-monitor bar placement are now verified in the headless Shell (`scenario_4k_multimonitor.py`), though the real 4K TV still needs a live eye check for visual sharpness, glass feel, and sound/picture sync by ear.
 - Microphone capture could not be tested: Stue-PC has no microphone, so its recorder quits and the bar hides the mic icon (by design). Worth a try on the laptop.
 - `tesseract` is not installed, so Text actions were only tested up to the "needs one small package" bar and with sample data.
