@@ -1,5 +1,5 @@
 """Drives the invisible GNOME Shell: real pointer/keyboard input + screenshots."""
-import os, shutil, subprocess, sys, time
+import math, os, shutil, subprocess, sys, time
 import gi
 gi.require_version('Gio', '2.0')
 from gi.repository import Gio, GLib
@@ -20,12 +20,16 @@ rd('Start')
 _pos = [0.0, 0.0]
 
 def home():
-    rd('NotifyPointerMotionRelative', GLib.Variant('(dd)', (-6000.0, -6000.0)))
+    # Small steps avoid Mutter capping large relative pointer jumps at high resolutions.
+    for _ in range(12):
+        rd('NotifyPointerMotionRelative', GLib.Variant('(dd)', (-450.0, -450.0)))
     _pos[0] = _pos[1] = 0.0
     time.sleep(0.05)
 
-def move(x, y, steps=1, pause=0.012):
+def move(x, y, steps=None, pause=0.005):
     sx, sy = _pos
+    if steps is None:
+        steps = max(1, int(math.hypot(x - sx, y - sy) / 40))
     for i in range(1, steps + 1):
         tx = sx + (x - sx) * i / steps
         ty = sy + (y - sy) * i / steps
@@ -178,3 +182,46 @@ def click_bar(name):
 
 def layer_open():
     return 'Cancel' in bar_buttons()
+
+def png_size(path):
+    """Exact pixel (width, height) from a PNG file's IHDR header."""
+    import struct
+    with open(path, 'rb') as f:
+        hdr = f.read(24)
+    if hdr[:8] != b'\x89PNG\r\n\x1a\n':
+        raise ValueError(f'{path} is not a PNG')
+    return struct.unpack('>II', hdr[16:24])
+
+def latest_saved_snip():
+    """Newest PNG saved in XDG_PICTURES_DIR/Screenshots, if any."""
+    import glob
+    files = glob.glob(os.path.join(os.environ['XDG_PICTURES_DIR'], 'Screenshots', '*.png'))
+    return max(files, key=os.path.getmtime) if files else None
+
+def wait_for_new_snip(prev_path, timeout=8.0):
+    """Polls until a newly auto-saved non-empty PNG appears after `prev_path`."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        cur = latest_saved_snip()
+        if cur and cur != prev_path and os.path.getsize(cur) > 0:
+            time.sleep(0.08)
+            return cur
+        time.sleep(0.12)
+    return latest_saved_snip()
+
+def set_display_scale(scale):
+    """Changes all headless monitors to `scale` (e.g. 1.25) via Mutter DisplayConfig."""
+    res = call('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
+               'org.gnome.Mutter.DisplayConfig', 'GetCurrentState')
+    serial, monitors, logical, _ = res.unpack()
+    new_logical = []
+    for i, m in enumerate(monitors):
+        conn = m[0][0]
+        cur_mode = next(mode[0] for mode in m[1] if mode[6].get('is-current'))
+        x, y = (logical[i][0], logical[i][1]) if i < len(logical) else (0, 0)
+        new_logical.append((x, y, float(scale), 0, i == 0, [(conn, cur_mode, {})]))
+    call('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
+         'org.gnome.Mutter.DisplayConfig', 'ApplyMonitorsConfig',
+         GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', (serial, 1, new_logical, {})))
+    time.sleep(0.8)
+    home()

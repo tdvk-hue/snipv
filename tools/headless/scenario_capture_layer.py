@@ -12,18 +12,39 @@ titles_before = sorted(w[0] for w in windows())
 
 key('super', 'shift', 's'); wait(1.0)
 shot('k01-layer-open')
-check('capture bar is up with all four modes', all(n in bar_buttons() for n in ('Rectangle', 'Window', 'Full screen', 'Freeform')), sorted(bar_buttons()))
+btns = bar_buttons()
+check('capture bar is up with all four modes', all(n in btns for n in ('Rectangle', 'Window', 'Full screen', 'Freeform')), sorted(btns))
+check('capture bar sits below the GNOME top bar', btns['Rectangle'][1] >= 32, btns['Rectangle'])
 check('no window is opened for the capture screen', sorted(w[0] for w in windows()) == titles_before,
       [w[0] for w in windows()])
 check('the editor behind is untouched (still there, same place)', has_win('Snippit'))
+# Keys typed while the capture layer is open must stay isolated from the editor.
+key('p'); key('ctrl', 'z'); key('a'); wait(0.3)
+check('keys typed while open do not close layer or leak', layer_open() and has_win('Snippit'))
+# Double-pressing Win+Shift+S while open must not break state.
+key('super', 'shift', 's'); wait(0.5)
+check('double Win+Shift+S stays clean', layer_open() and sorted(w[0] for w in windows()) == titles_before)
 key('esc'); wait(0.5)
 check('Esc closes it and the editor is still there', has_win('Snippit') and not layer_open())
 
-# Rectangle
+# Cancel button exits cleanly and restores input to the editor (e.g. draw a pen line + undo)
 key('super', 'shift', 's'); wait(1.0)
+click_bar('Cancel'); wait(0.5)
+check('Cancel button closes the capture layer', not layer_open() and has_win('Snippit'))
+
+# Rectangle (also drag into the top-center bar zone where the hidden bar was!)
+key('super', 'shift', 's'); wait(1.0)
+bar_rect = bar_buttons()['Rectangle']
+top_mid_y = bar_rect[1] + bar_rect[3] / 2
 move(500, 300); down(); move(900, 520, 10); shot('k02-dragging'); move(1100, 640, 6); up(); wait(1.5)
 st = state(); shot('k03-snip-in-editor')
 check('rectangle snip arrives in the editor at the dragged size', st['image'] == (600, 340), st['image'])
+key('super', 'shift', 's'); wait(1.0)
+drag(700, 320, 960, top_mid_y, steps=10); wait(1.5)
+# Actually top_mid_y (~50) < 320, so h = 320 - top_mid_y
+st2 = state()
+check('drag through top-center where hidden bar sat succeeds cleanly',
+      st2['image'][0] == 260 and abs(st2['image'][1] - round(320 - top_mid_y)) <= 1, st2['image'])
 
 # Window mode: click the editor window itself
 key('super', 'shift', 's'); wait(1.0)

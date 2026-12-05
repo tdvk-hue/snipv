@@ -16,7 +16,7 @@ reasonably possible.
 | Piece | Where | What it does |
 |---|---|---|
 | `snipv-core` | `crates/snipv-core` | Pure Rust, no UI. Pixels (crop, blur, pixelate, freeform mask), drawing items (`Annotation`), document + undo/redo (`SnipDocument`), pure-Rust pointer/crop/undo state machine (`interaction.rs` / `EditorSession`), OCR TSV + sensitive-data detection (`ocr.rs`), recording geometry/trim/ffmpeg builders (`recording.rs`), geometry (crop handles, Shift snapping, viewport), settings. Fully unit-tested; put logic here whenever it does not need GTK. |
-| `snipv-ui` | `crates/snipv-ui` | Rust + GTK4 app (`snipv`). Capture screen, editor, video review, rendering, D-Bus calls. |
+| `snipv-ui` | `crates/snipv-ui` | Rust + GTK4 app (`snipv`). Editor, video review, rendering, D-Bus calls. |
 | Shell bridge | `extension/snipv@thomasdavik` | The only JavaScript, because GNOME Shell extensions must be JS. Hotkeys (`Win+Shift+S` and `Win+Shift+R`), **the capture screen itself (`overlay.js` + `stylesheet.css`)**, glass blur, clipboard, and placing the recording bar. It holds exactly what only the compositor can do; what happens with a snip or recording is the Rust app's job. Never move app logic here. Note: on Wayland a window is announced before it has an app id or title, so the bridge identifies windows when those arrive (`_trackWindow`). |
 | Test tool | `tools/headless` | Invisible GNOME Shell + real pointer/keyboard driver that aims by name + scenarios. See "Checking your work". |
 | README pictures | `docs/screenshots` | The only PNGs in Git (`.gitignore` exception). Taken by the test tool; refresh them from `_work/headless/` after a visible change. |
@@ -44,8 +44,9 @@ reasonably possible.
 
 **Capture** (`extension/snipv@thomasdavik/overlay.js`)
 - **The capture screen is a layer of the Shell, never a window.** It works the way GNOME's own screenshot tool does (`js/ui/screenshot.js`): grab the stage into a texture, show it frozen in `Main.layoutManager.screenshotUIGroup`, take a modal grab, cut the chosen part out of the same texture. Only the compositor can float above everything (top bar, menus, full-screen apps) without a window opening, animating in, taking focus or showing up in Alt+Tab. The first versions did this with a full-screen GTK window showing a screenshot; on a real screen that looks and feels like "a photo of the desktop opens in a window", and it must not come back.
-- The hotkey opens the layer directly in the Shell, with no round trip through the app. The app only asks for it (`BeginCapture` on the bridge) from its New button.
-- The layer hands its result to the app on the command line: `--shell-snip <png> [--shell-polygon <json>]`, `--shell-record x y w h sys mic stageW stageH` (all zero size = whole screen), `--shell-cancel` (only when the app asked for the capture). Coordinates are logical pixels; the PNG is in physical pixels.
+- The hotkeys (`Win+Shift+S` for photo, `Win+Shift+R` for video start/stop) act directly in the Shell with no round trip through the app. The app asks for the layer (`BeginCapture` on the bridge) from its New button, and cancels any pending delayed countdown if another capture event arrives first.
+- The layer sits cleanly below GNOME's top bar (`wa.y + 14` on normal desktop, `mon.y + 14` over fullscreen apps), hides (rather than leaving transparent) while dragging, shows plain-English hover labels for icon-only buttons, and cancels cleanly on `Esc`, close click, session-mode lock/transition, or monitor hotplug.
+- When the resident app is running (`local.snipv.ui`), the layer delivers results directly via `org.gtk.Actions` (`shell-snip`, `shell-record`, `shell-cancel`, `stop-recording`), falling back to CLI args (`--shell-snip [--shell-polygon]`, `--shell-record`, `--shell-cancel`) if not yet running. Coordinates are logical pixels; physical cut-outs are edge-rounded and clamped to the stage texture bounds so fractional scaling (e.g. `125 %` at 4K) never overflows or blurs.
 - Shell API facts learned the hard way (GNOME 51): `Main.pushModal` returns a grab with no `get_seat_state`; the pointer shape is set with `actor.set_cursor_type(Clutter.CursorType.…)`, not on the display; stopping a press/release event on a parent cancels its `St.Button` children's `clicked` (filter by `stage.get_event_actor(ev)` instead); a `BindConstraint` size is not applied until the next layout, so use `global.stage.width/height`; an `async` handler's failure only logs "Unhandled promise rejection", so wrap it and always release the layer.
 - Last capture mode and the sound toggles live in the extension's GSettings (`capture-mode`, `record-system-audio`, `record-mic`).
 - Hotkey = instant, never delayed. The delay (next to New) applies only to the New button.
@@ -130,6 +131,8 @@ tools/headless/run.sh python3 tools/headless/scenario_window_fit.py
 tools/headless/run.sh python3 tools/headless/scenario_menus_text.py
 tools/headless/run.sh python3 tools/headless/scenario_record_trim.py        # THEME=light|dark
 tools/headless/run.sh python3 tools/headless/scenario_fullscreen_record.py
+MONITORS="3840x2160" tools/headless/run.sh python3 tools/headless/scenario_4k_multimonitor.py 4k125
+MONITORS="1920x1080 1280x720" tools/headless/run.sh python3 tools/headless/scenario_4k_multimonitor.py dual
 ```
 Each prints `PASS`/`FAIL` for its checks and `alive`/`DEAD` per step; also look at
 `_work/headless/last/out/*.png`, `app.log` (panics) and `shell.log` (`JS ERROR`).
@@ -137,8 +140,7 @@ A run that only says "alive" proves little: add a `check(...)` for what should h
 
 **Aim by name, never by screen coordinates.** The window resizes and moves, so fixed pixel
 positions silently click the wrong thing. In test runs the app publishes where its controls
-and the picture are (`SNIPV_TEST_LAYOUT`, written by `publish_layout_for_tests`, plus `.capture.json`
-for the capture overlay pill), and a
+and the picture are (`SNIPV_TEST_LAYOUT`, written by `publish_layout_for_tests`), and a
 test-only Shell helper (`tools/headless/snippit-test@local`, never installed for real use)
 reports where windows are and can maximize, move or resize one. `drv.py` builds on both:
 `click_on('Crop')` (start of a tooltip or label), `drag_img(0.1, 0.1, 0.5, 0.5)` (fractions
@@ -194,12 +196,11 @@ Shift-straight ink, single-letter tool keys, select/move/reshape anything afterw
 pen-tip pointer in true size and colour.
 
 ## Known gaps / ideas
-- Not yet tried on the real 4K TV at 125 % scaling (the headless Shell runs at 1920×1080, scale 1): fractional-scale sharpness, real glass look, and sound/picture sync by ear.
+- Exact pixel scaling (4K at `125 %`) and dual-monitor bar placement are now verified in the headless Shell (`scenario_4k_multimonitor.py`), though the real 4K TV still needs a live eye check for visual sharpness, glass feel, and sound/picture sync by ear.
 - Microphone capture could not be tested: Stue-PC has no microphone, so its recorder quits and the bar hides the mic icon (by design). Worth a try on the laptop.
 - `tesseract` is not installed, so Text actions were only tested up to the "needs one small package" bar and with sample data.
 - A whole-screen recording necessarily contains the small recording bar (GNOME cannot exclude a window from its recorder); stopping with Win+Shift+R is the clean way.
 - Recording quality/bitrate is GNOME's default pipeline; a custom `pipeline` option could raise it for 4K but needs testing on the real GPU.
 - Moving or resizing a blur area re-processes the whole picture each step (fine at 1080p, heavier at 4K).
 - Text labels remain single-line.
-- Multi-monitor capture is untested (Stue-PC has one screen).
 - Share, Print and the file dialogs open system windows and were not driven in tests.

@@ -25,13 +25,20 @@ export SNIPV_BIN="$REPO/target/release/snipv"
 # The app writes where its buttons and the picture are (test runs only), so scenarios can
 # click things by name: see at()/img() in drv.py.
 export SNIPV_TEST_LAYOUT="$HS/out/layout.json"
+export MONITORS="${MONITORS:-1920x1080}"
 dbus-run-session -- bash -c '
   gsettings set org.gnome.shell welcome-dialog-last-shown-version "999"
   gsettings set org.gnome.desktop.interface enable-animations false
+  gsettings set org.gnome.desktop.peripherals.mouse accel-profile "flat"
+  gsettings set org.gnome.desktop.peripherals.mouse speed 0.0
   gsettings set org.gnome.shell disable-user-extensions false
   gsettings set org.gnome.shell enabled-extensions "[\"snipv@thomasdavik\", \"snippit-test@local\"]"
   gsettings --schemadir "$HS/data/gnome-shell/extensions/snipv@thomasdavik/schemas" set org.gnome.shell.extensions.snipv keep-resident false
-  gnome-shell --headless --wayland --no-x11 --wayland-display snipv-hs --virtual-monitor 1920x1080 >"$HS/out/shell.log" 2>&1 &
+  VM_ARGS=()
+  for m in $MONITORS; do
+    VM_ARGS+=(--virtual-monitor "$m")
+  done
+  gnome-shell --headless --wayland --no-x11 --wayland-display snipv-hs "${VM_ARGS[@]}" >"$HS/out/shell.log" 2>&1 &
   SHELL_PID=$!
   for i in $(seq 1 40); do
     gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 && break
