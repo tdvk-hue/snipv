@@ -1,5 +1,8 @@
 use crate::icons::{Icon, icon_button};
-use crate::render::{bake_redactions, paint_annotation, rgba_to_cairo_surface, trace_rounded_rect};
+use crate::render::{
+    BorderStyle, bake_redactions, paint_annotation, paint_border, rgba_to_cairo_surface,
+    trace_rounded_rect,
+};
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use snipv_core::{
@@ -18,6 +21,7 @@ pub struct CanvasState {
     pub zoom: f64,
     pub pan: (f64, f64),
     pub hover_img_pt: Option<(f64, f64)>,
+    pub border: Option<BorderStyle>,
     /// Physical pixels per logical pixel (1.25 on a display scaled to 125 %).
     pub device_scale: f64,
     /// Screenshot with blur/pixelate applied, kept between redraws so drawing stays smooth
@@ -59,6 +63,7 @@ impl CanvasState {
             zoom: 1.0,
             pan: (0.0, 0.0),
             hover_img_pt: None,
+            border: None,
             device_scale: 1.0,
             bake_cache: RefCell::new(None),
         }
@@ -722,6 +727,14 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
         }
         if let Some(prev) = &s.session.preview {
             let _ = paint_annotation(cr, prev, false, Some(baked));
+        }
+        if let Some(border) = s.border {
+            paint_border(
+                cr,
+                s.session.doc.width() as f64,
+                s.session.doc.height() as f64,
+                border,
+            );
         }
         let _ = cr.restore();
     }

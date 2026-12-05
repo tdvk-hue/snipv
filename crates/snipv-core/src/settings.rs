@@ -31,11 +31,15 @@ pub struct SnipSettings {
     pub delay_secs: u32,
     pub pen_color_hex: String,
     pub pen_width: f64,
+    pub shape_fill_hex: Option<String>,
     pub highlighter_color_hex: String,
     pub highlighter_width: f64,
     pub blur_radius: u32,
     pub pixelate_block_size: u32,
     pub show_window_outline: bool,
+    pub snip_border: bool,
+    pub snip_border_color_hex: String,
+    pub snip_border_width: u32,
 }
 
 impl Default for SnipSettings {
@@ -51,11 +55,15 @@ impl Default for SnipSettings {
             delay_secs: 0,
             pen_color_hex: "#EF4444".to_string(),
             pen_width: 4.0,
+            shape_fill_hex: None,
             highlighter_color_hex: "#FFEB3B7A".to_string(),
             highlighter_width: 24.0,
             blur_radius: 14,
             pixelate_block_size: 16,
             show_window_outline: true,
+            snip_border: false,
+            snip_border_color_hex: "#3D7EF0".to_string(),
+            snip_border_width: 2,
         }
     }
 }
@@ -97,6 +105,15 @@ impl SnipSettings {
     pub fn pen_color(&self) -> Color {
         Color::from_hex(&self.pen_color_hex)
             .unwrap_or(Color::rgb(0.937, 0.267, 0.267))
+    }
+
+    pub fn shape_fill(&self) -> Option<Color> {
+        self.shape_fill_hex.as_deref().and_then(Color::from_hex)
+    }
+
+    pub fn border_color(&self) -> Color {
+        Color::from_hex(&self.snip_border_color_hex)
+            .unwrap_or(Color::rgb(0.239, 0.494, 0.941))
     }
 
     pub fn highlighter_color(&self) -> Color {

@@ -101,11 +101,31 @@ pub fn bake_redactions(
     out
 }
 
-/// Renders the full document (base + blur/pixelate + vector ink/shapes/text/steps)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorderStyle {
+    pub color: Color,
+    pub width: u32,
+}
+
+pub fn paint_border(cr: &cairo::Context, w: f64, h: f64, border: BorderStyle) {
+    let bw = (border.width as f64).max(1.0);
+    if w < bw * 2.0 || h < bw * 2.0 {
+        return;
+    }
+    let _ = cr.save();
+    set_color(cr, border.color);
+    cr.set_line_width(bw);
+    cr.rectangle(bw * 0.5, bw * 0.5, w - bw, h - bw);
+    let _ = cr.stroke();
+    let _ = cr.restore();
+}
+
+/// Renders the full document (base + blur/pixelate + vector ink/shapes/text/steps + optional border)
 /// to an offscreen Cairo surface for both clipboard copy and PNG/JPEG export.
-pub fn render_document_surface(
+pub fn render_document_surface_with_border(
     doc: &SnipDocument,
     preview: Option<&Annotation>,
+    border: Option<BorderStyle>,
 ) -> Result<cairo::ImageSurface, String> {
     let baked = bake_redactions(&doc.base, &doc.annotations, preview);
     let base_surf = rgba_to_cairo_surface(&baked)?;
@@ -126,27 +146,37 @@ pub fn render_document_surface(
     if let Some(p) = preview {
         paint_annotation(&cr, p, false, Some(&baked))?;
     }
+    if let Some(b) = border {
+        paint_border(&cr, doc.width() as f64, doc.height() as f64, b);
+    }
     drop(cr);
     out.flush();
     Ok(out)
 }
 
 /// Renders `doc` to straight RGBA8 bytes (matching `RgbaBuffer`) and encodes to PNG bytes.
-pub fn export_document_png_bytes(doc: &SnipDocument) -> Result<Vec<u8>, String> {
-    let mut surf = render_document_surface(doc, None)?;
+pub fn export_document_png_bytes(
+    doc: &SnipDocument,
+    border: Option<BorderStyle>,
+) -> Result<Vec<u8>, String> {
+    let mut surf = render_document_surface_with_border(doc, None, border)?;
     let rgba = cairo_surface_to_rgba(&mut surf)?;
     let tex = rgba_to_gdk_texture(&rgba);
     Ok(tex.save_to_png_bytes().to_vec())
 }
 
-pub fn save_document_to_file(doc: &SnipDocument, path: &Path) -> Result<(), String> {
+pub fn save_document_to_file(
+    doc: &SnipDocument,
+    path: &Path,
+    border: Option<BorderStyle>,
+) -> Result<(), String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "png".to_string());
 
-    let mut surf = render_document_surface(doc, None)?;
+    let mut surf = render_document_surface_with_border(doc, None, border)?;
     let rgba = cairo_surface_to_rgba(&mut surf)?;
     if ext == "jpg" || ext == "jpeg" {
         let bytes = glib::Bytes::from(&rgba.data);

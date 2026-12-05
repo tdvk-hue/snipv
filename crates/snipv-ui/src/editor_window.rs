@@ -1,10 +1,10 @@
 use crate::canvas::{CanvasCallbacks, EditorCanvas};
 use crate::icons::{Icon, IconView, icon, icon_button, icon_label_button};
 use crate::render::{
-    export_document_png_bytes, generate_sample_desktop_rgba, load_rgba_from_file,
-    render_document_surface, save_document_to_file,
+    BorderStyle, export_document_png_bytes, generate_sample_desktop_rgba, load_rgba_from_file,
+    render_document_surface_with_border, save_document_to_file,
 };
-use crate::shell::{GlassTracker, ShellBridge};
+use crate::shell::{GlassTracker, ShellBridge, runtime_dir};
 use crate::theme::{
     EDITOR_H, EDITOR_W, apply_theme_classes, dynamic_css, resolve_is_dark,
 };
@@ -222,10 +222,15 @@ impl EditorWindow {
             let mut cs = canvas.state.borrow_mut();
             cs.session.pen_color = s.pen_color();
             cs.session.pen_width = s.pen_width;
+            cs.session.shape_fill = s.shape_fill();
             cs.session.highlighter_color = s.highlighter_color();
             cs.session.highlighter_width = s.highlighter_width;
             cs.session.blur_radius = s.blur_radius;
             cs.session.pixelate_block_size = s.pixelate_block_size;
+            cs.border = s.snip_border.then(|| BorderStyle {
+                color: s.border_color(),
+                width: s.snip_border_width,
+            });
         }
         canvas.overlay.add_overlay(&crop_bar);
         canvas.overlay.add_overlay(&toast_rev);
@@ -537,7 +542,8 @@ impl EditorWindow {
             n += 1;
         }
         let doc = self.canvas.state.borrow().session.doc.clone();
-        match save_document_to_file(&doc, &path) {
+        let border = self.border_style();
+        match save_document_to_file(&doc, &path, border) {
             Ok(()) => Some(path),
             Err(e) => {
                 eprintln!("snipv auto-save failed: {e}");
@@ -547,6 +553,7 @@ impl EditorWindow {
     }
 
     pub fn open_picture_dialog(self: &Rc<Self>) {
+        self.canvas.commit_pending_text();
         let filter = gtk::FileFilter::new();
         filter.set_name(Some("Pictures"));
         filter.add_mime_type("image/*");
@@ -578,11 +585,33 @@ impl EditorWindow {
         );
     }
 
+    /// Shares the current picture using GNOME's app chooser ("Open With / Share").
+    pub fn share_picture(&self) {
+        self.canvas.commit_pending_text();
+        let doc = self.canvas.state.borrow().session.doc.clone();
+        let border = self.border_style();
+        let Ok(png) = export_document_png_bytes(&doc, border) else {
+            self.show_toast("Could not prepare the picture to share");
+            return;
+        };
+        let dir = runtime_dir().join("share");
+        let _ = std::fs::create_dir_all(&dir);
+        let name = Local::now().format("SnipV_%Y-%m-%d_%H-%M-%S.png").to_string();
+        let path = dir.join(name);
+        if std::fs::write(&path, png).is_err() {
+            self.show_toast("Could not prepare the picture to share");
+            return;
+        }
+        let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&path)));
+        launcher.set_always_ask(true);
+        launcher.launch(Some(&self.win), gio::Cancellable::NONE, |_| {});
+    }
+
     /// Prints the picture with everything drawn on it, scaled to fit one page.
     pub fn print(&self) {
         self.canvas.commit_pending_text();
         let doc = self.canvas.state.borrow().session.doc.clone();
-        let Ok(surface) = render_document_surface(&doc, None) else {
+        let Ok(surface) = render_document_surface_with_border(&doc, None, self.border_style()) else {
             self.show_toast("Could not prepare the picture for printing");
             return;
         };
@@ -776,9 +805,25 @@ impl EditorWindow {
         }
     }
 
+    fn border_style(&self) -> Option<BorderStyle> {
+        let s = self.settings.borrow();
+        s.snip_border.then(|| BorderStyle {
+            color: s.border_color(),
+            width: s.snip_border_width,
+        })
+    }
+
+    pub fn sync_border(&self) {
+        let border = self.border_style();
+        self.canvas.state.borrow_mut().border = border;
+        self.canvas.queue_draw();
+        self.schedule_auto_copy();
+    }
+
     fn copy_quiet(&self) -> bool {
         let doc = self.canvas.state.borrow().session.doc.clone();
-        match export_document_png_bytes(&doc) {
+        let border = self.border_style();
+        match export_document_png_bytes(&doc, border) {
             Ok(png) => self.shell.copy_png_bytes(&png),
             Err(e) => {
                 eprintln!("snipv copy failed: {e}");
@@ -800,6 +845,7 @@ impl EditorWindow {
             Rc::clone(&self.canvas),
             self.shell.clone(),
             Rc::clone(&self.copy_debounce),
+            self.border_style(),
         );
     }
 
@@ -824,6 +870,7 @@ impl EditorWindow {
             .build();
 
         let canvas = Rc::clone(&self.canvas);
+        let border = self.border_style();
         let toast_lbl = self.toast_lbl.clone();
         let toast_rev = self.toast_rev.clone();
         let toast_gen = Rc::clone(&self.toast_gen);
@@ -831,7 +878,7 @@ impl EditorWindow {
             if let Ok(file) = res {
                 if let Some(path) = file.path() {
                     let doc = canvas.state.borrow().session.doc.clone();
-                    match save_document_to_file(&doc, &path) {
+                    match save_document_to_file(&doc, &path, border) {
                         Ok(()) => show_toast_parts(
                             &toast_lbl,
                             &toast_rev,
@@ -915,6 +962,7 @@ fn arm_auto_copy(
     canvas: Rc<EditorCanvas>,
     shell: ShellBridge,
     slot: Rc<RefCell<Option<glib::SourceId>>>,
+    border: Option<BorderStyle>,
 ) {
     let slot_c = Rc::clone(&slot);
     let id = glib::timeout_add_local_once(std::time::Duration::from_millis(450), move || {
@@ -923,14 +971,14 @@ fn arm_auto_copy(
             let s = canvas.state.borrow();
             if s.is_drawing() {
                 drop(s);
-                arm_auto_copy(canvas, shell, slot_c);
+                arm_auto_copy(canvas, shell, slot_c, border);
                 return;
             }
             s.session.doc.clone()
         };
         // Encode PNG off the main thread so 4K captures never stall drawing
         std::thread::spawn(move || {
-            if let Ok(png) = export_document_png_bytes(&doc) {
+            if let Ok(png) = export_document_png_bytes(&doc, border) {
                 glib::MainContext::default().invoke(move || {
                     shell.copy_png_bytes(&png);
                 });
@@ -1155,6 +1203,7 @@ fn build_toolbar(p: ToolbarParts) -> Toolbar {
         &shapes_pop,
         None,
     );
+    shape_ink.append(&fill_controls(p.canvas, p.settings, ew, &shapes_pop));
     build_tool_menu(
         &shapes_pop,
         &[
@@ -1516,6 +1565,125 @@ fn ink_controls(
     vbox
 }
 
+fn fill_controls(
+    canvas: &Rc<EditorCanvas>,
+    settings: &Rc<RefCell<SnipSettings>>,
+    editor_weak: &EditorWeak,
+    pop: &gtk::Popover,
+) -> gtk::Box {
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    vbox.set_margin_top(4);
+    vbox.append(&eyebrow("Fill"));
+
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+    row.set_margin_top(2);
+    row.set_margin_bottom(2);
+    row.set_margin_start(2);
+    row.set_margin_end(2);
+
+    let current = canvas.state.borrow().session.shape_fill.map(|c| c.to_hex());
+    let swatches: Rc<RefCell<Vec<(Option<String>, gtk::Button)>>> = Rc::default();
+
+    let none_btn = icon_button(Icon::NoFill, "No fill");
+    none_btn.add_css_class("swatch-btn");
+    if current.is_none() {
+        none_btn.add_css_class("active");
+    }
+    {
+        let c_ref = Rc::clone(canvas);
+        let s_ref = Rc::clone(settings);
+        let ew = Rc::clone(editor_weak);
+        let p_ref = pop.clone();
+        let all = Rc::clone(&swatches);
+        none_btn.connect_clicked(move |_| {
+            for (h, b) in all.borrow().iter() {
+                if h.is_none() {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
+            }
+            {
+                let mut s = s_ref.borrow_mut();
+                s.shape_fill_hex = None;
+                let _ = s.save();
+            }
+            let updated = {
+                let mut cs = c_ref.state.borrow_mut();
+                cs.session.shape_fill = None;
+                cs.session.has_visible_selection()
+                    && cs.session.doc.update_selected_style(None, None, Some(None))
+            };
+            p_ref.popdown();
+            if updated {
+                c_ref.queue_draw();
+                with_editor(&ew, |ed| {
+                    ed.sync_status();
+                    ed.schedule_auto_copy();
+                });
+            }
+        });
+    }
+    row.append(&none_btn);
+    swatches.borrow_mut().push((None, none_btn));
+
+    for &(name, color) in PEN_PALETTE {
+        let btn = gtk::Button::new();
+        btn.add_css_class("swatch-btn");
+        btn.set_tooltip_text(Some(name));
+        let hex = color.to_hex();
+        if current.as_deref() == Some(hex.as_str()) {
+            btn.add_css_class("active");
+        }
+        let css = gtk::CssProvider::new();
+        css.load_from_string(&format!(
+            "button {{ background-color: {hex}; background-image: none; }}"
+        ));
+        #[allow(deprecated)]
+        btn.style_context()
+            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+
+        let c_ref = Rc::clone(canvas);
+        let s_ref = Rc::clone(settings);
+        let ew = Rc::clone(editor_weak);
+        let p_ref = pop.clone();
+        let all = Rc::clone(&swatches);
+        let hex_c = hex.clone();
+        btn.connect_clicked(move |_| {
+            for (h, b) in all.borrow().iter() {
+                if h.as_deref() == Some(hex_c.as_str()) {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
+            }
+            {
+                let mut s = s_ref.borrow_mut();
+                s.shape_fill_hex = Some(hex_c.clone());
+                let _ = s.save();
+            }
+            let updated = {
+                let mut cs = c_ref.state.borrow_mut();
+                cs.session.shape_fill = Some(color);
+                cs.session.has_visible_selection()
+                    && cs.session.doc.update_selected_style(None, None, Some(Some(color)))
+            };
+            p_ref.popdown();
+            if updated {
+                c_ref.queue_draw();
+                with_editor(&ew, |ed| {
+                    ed.sync_status();
+                    ed.schedule_auto_copy();
+                });
+            }
+        });
+        row.append(&btn);
+        swatches.borrow_mut().push((Some(hex), btn));
+    }
+    vbox.append(&row);
+    vbox
+}
+
 fn menu_item(kind: Icon, label: &str, shortcut: Option<&str>) -> gtk::Button {
     let btn = gtk::Button::new();
     btn.add_css_class("sv-menu-item");
@@ -1602,8 +1770,9 @@ fn build_settings_popover(
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 2);
 
     type Action = fn(&Rc<EditorWindow>);
-    let actions: [(Icon, &str, &str, Action); 3] = [
-        (Icon::Folder, "Open a picture…", "Ctrl+O", |ed| ed.open_picture_dialog()),
+    let actions: [(Icon, &str, &str, Action); 4] = [
+        (Icon::Image, "Open a picture…", "Ctrl+O", |ed| ed.open_picture_dialog()),
+        (Icon::Share, "Share…", "", |ed| ed.share_picture()),
         (Icon::Print, "Print…", "Ctrl+P", |ed| ed.print()),
         (Icon::Folder, "Show the Screenshots folder", "", |ed| ed.open_screenshots_folder()),
     ];
@@ -1705,6 +1874,22 @@ fn build_settings_popover(
         });
     }
     vbox.append(&ac_edit);
+
+    let border_chk = gtk::CheckButton::with_label("Add a border to every snip");
+    border_chk.set_active(settings.borrow().snip_border);
+    {
+        let s_ref = Rc::clone(settings);
+        let ew = Rc::clone(editor_weak);
+        border_chk.connect_toggled(move |c| {
+            {
+                let mut s = s_ref.borrow_mut();
+                s.snip_border = c.is_active();
+                let _ = s.save();
+            }
+            with_editor(&ew, |ed| ed.sync_border());
+        });
+    }
+    vbox.append(&border_chk);
 
     let keys_lbl = eyebrow("Shortcuts");
     keys_lbl.set_margin_top(6);
