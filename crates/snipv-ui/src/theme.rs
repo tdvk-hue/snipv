@@ -408,6 +408,16 @@ button.sv-btn.danger {
   padding: 0 12px 0 9px;
 }
 button.sv-btn.danger:hover { opacity: 0.90; }
+window.snipv-recbar { background: transparent; color: var(--sv-fg); }
+.rec-source { color: var(--sv-muted); margin: 0 1px; }
+button.sv-btn.rec-discard { color: var(--sv-muted); }
+button.sv-btn.rec-discard:hover { color: var(--sv-fg); }
+button.sv-btn.rec-discard.armed {
+  padding: 0 11px 0 8px;
+  color: var(--sv-danger);
+  background-color: var(--sv-danger-bg);
+  font-weight: 600;
+}
 
 .sv-seg-mini {
   border-radius: 8px;
@@ -428,7 +438,7 @@ button.sv-btn.danger:hover { opacity: 0.90; }
 }
 
 .video-review-stage {
-  background-color: var(--sv-canvas);
+  background-color: var(--sv-well);
   padding: 16px;
 }
 .video-trim-bar {

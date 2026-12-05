@@ -37,3 +37,45 @@ fn trim_range_clamping_and_ffmpeg_args_work() {
     let gif = ffmpeg_gif_args("in.mp4", 0.0, 3.0, "out.gif");
     assert!(gif.iter().any(|a| a.contains("palettegen")));
 }
+
+#[test]
+fn sound_tracks_are_shifted_to_line_up_with_the_picture() {
+    use snipv_core::{AudioTrack, ffmpeg_mux_tracks};
+    let one = ffmpeg_mux_tracks("v.mp4", &[AudioTrack::new("sys.wav", 0.137)], "out.mp4", "aac");
+    let pos = one.iter().position(|a| a == "-itsoffset").unwrap();
+    assert_eq!(one[pos + 1], "0.137");
+    assert_eq!(one[pos + 3], "sys.wav");
+    assert!(one.windows(2).any(|w| w == ["-c:v", "copy"]));
+    assert!(one.contains(&"+faststart".to_string()));
+    assert_eq!(one.last().unwrap(), "out.mp4");
+
+    let two = ffmpeg_mux_tracks(
+        "v.webm",
+        &[AudioTrack::new("sys.wav", 0.1), AudioTrack::new("mic.wav", 0.25)],
+        "out.webm",
+        "libopus",
+    );
+    assert_eq!(two.iter().filter(|a| *a == "-itsoffset").count(), 2);
+    assert!(two.iter().any(|a| a.contains("amix=inputs=2")));
+    assert!(two.contains(&"libopus".to_string()));
+    assert!(!two.contains(&"+faststart".to_string()));
+
+    let none = ffmpeg_mux_tracks("v.mp4", &[], "out.mp4", "aac");
+    assert!(none.windows(2).any(|w| w == ["-c", "copy"]));
+
+    // Offsets are sanitised: never negative, NaN or huge.
+    assert_eq!(AudioTrack::new("a", -3.0).start_offset_secs, 0.0);
+    assert_eq!(AudioTrack::new("a", f64::NAN).start_offset_secs, 0.0);
+    assert_eq!(AudioTrack::new("a", 99.0).start_offset_secs, 5.0);
+}
+
+#[test]
+fn exports_never_overwrite_an_earlier_file() {
+    use snipv_core::unique_file_name;
+    let taken = ["clip-trimmed.mp4", "clip-trimmed-2.mp4"];
+    assert_eq!(unique_file_name("clip", "gif", |n| taken.contains(&n)), "clip.gif");
+    assert_eq!(
+        unique_file_name("clip-trimmed", "mp4", |n| taken.contains(&n)),
+        "clip-trimmed-3.mp4"
+    );
+}

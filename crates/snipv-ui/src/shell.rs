@@ -136,6 +136,24 @@ impl ShellBridge {
         copy_bytes_fallback("text/plain;charset=utf-8", text.as_bytes())
     }
 
+    /// Tells the Shell bridge which part of the screen is about to be recorded (logical
+    /// pixels; `None` = whole screen) so it can park the recording bar outside that area.
+    pub fn set_recording_area(&self, area: Option<RecordArea>) {
+        let Some(bus) = &self.bus else { return };
+        let (x, y, w, h) = area.map(|a| (a.x, a.y, a.w, a.h)).unwrap_or((0, 0, 0, 0));
+        let _ = bus.call_sync(
+            Some(BUS),
+            PATH,
+            BUS,
+            "SetRecordingArea",
+            Some(&(x, y, w, h).to_variant()),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            400,
+            gio::Cancellable::NONE,
+        );
+    }
+
     pub fn start_screencast(
         &self,
         area: Option<RecordArea>,
@@ -157,7 +175,16 @@ impl ShellBridge {
                 SCREENCAST_PATH,
                 SCREENCAST_BUS,
                 "ScreencastArea",
-                Some(&(r.x, r.y, r.w, r.h, file_template, opts).to_variant()),
+                // Built by hand: `(…, opts).to_variant()` would wrap the options as a plain
+                // variant ("v") and GNOME rejects the call; it must be a dictionary ("a{sv}").
+                Some(&glib::Variant::tuple_from_iter([
+                    r.x.to_variant(),
+                    r.y.to_variant(),
+                    r.w.to_variant(),
+                    r.h.to_variant(),
+                    file_template.to_variant(),
+                    opts,
+                ])),
                 Some(reply_ty),
                 gio::DBusCallFlags::NONE,
                 5000,
@@ -169,7 +196,7 @@ impl ShellBridge {
                 SCREENCAST_PATH,
                 SCREENCAST_BUS,
                 "Screencast",
-                Some(&(file_template, opts).to_variant()),
+                Some(&glib::Variant::tuple_from_iter([file_template.to_variant(), opts])),
                 Some(reply_ty),
                 gio::DBusCallFlags::NONE,
                 5000,

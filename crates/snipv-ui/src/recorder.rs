@@ -2,10 +2,10 @@ use crate::icons::{Icon, IconView};
 use crate::shell::{ShellBridge, runtime_dir};
 use crate::theme::apply_theme_classes;
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib};
+use gtk::{gio, glib};
 use snipv_core::{
-    RecordArea, RecordingAudio, TrimRange, ffmpeg_gif_args, ffmpeg_mux_args, ffmpeg_trim_args,
-    format_mmss, format_mmss_tenths,
+    AudioTrack, RecordArea, RecordingAudio, TrimRange, ffmpeg_gif_args, ffmpeg_mux_tracks,
+    ffmpeg_trim_args, format_mmss, format_mmss_tenths, unique_file_name,
 };
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -40,6 +40,10 @@ pub struct ActiveRecording {
     mic_wav: Option<PathBuf>,
     sys_child: Option<Child>,
     mic_child: Option<Child>,
+    /// Seconds after the picture started that each sound capture began.
+    sys_offset: f64,
+    mic_offset: f64,
+    /// What the user asked for (the live state is `live_audio()`).
     pub audio: RecordingAudio,
     started: Instant,
     dest_dir: PathBuf,
@@ -58,17 +62,20 @@ pub fn start_recording(
     let template = rec_dir.join(format!("raw-{stamp}"));
     let raw_str = shell.start_screencast(area, &template.to_string_lossy())?;
     let raw_video = PathBuf::from(raw_str);
+    let started = Instant::now();
 
     let (sys_wav, sys_child) = if audio.system {
         spawn_system_audio(&rec_dir, stamp)
     } else {
         (None, None)
     };
+    let sys_offset = started.elapsed().as_secs_f64();
     let (mic_wav, mic_child) = if audio.mic {
         spawn_mic_audio(&rec_dir, stamp)
     } else {
         (None, None)
     };
+    let mic_offset = started.elapsed().as_secs_f64();
 
     Ok(ActiveRecording {
         shell: shell.clone(),
@@ -77,32 +84,61 @@ pub fn start_recording(
         mic_wav,
         sys_child,
         mic_child,
+        sys_offset,
+        mic_offset,
         audio,
-        started: Instant::now(),
+        started,
         dest_dir,
     })
 }
 
-fn default_sink_monitor() -> Option<String> {
-    let out = Command::new("pactl").arg("get-default-sink").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if sink.is_empty() {
-        None
+/// `pw-record`, tied to this app's life: if Snippit is closed or crashes mid-recording, the
+/// sound capture is told to stop too instead of running on forever and filling memory.
+fn sound_recorder() -> Command {
+    if Path::new("/usr/bin/setpriv").exists() {
+        let mut c = Command::new("/usr/bin/setpriv");
+        c.args(["--pdeathsig", "INT", "pw-record"]);
+        c
     } else {
-        Some(format!("{sink}.monitor"))
+        Command::new("pw-record")
     }
 }
 
-fn spawn_system_audio(rec_dir: &Path, stamp: i64) -> (Option<PathBuf>, Option<Child>) {
-    let Some(monitor) = default_sink_monitor() else {
-        return (None, None);
+/// Removes temporary recording pieces left behind by an earlier run that ended abruptly.
+/// Only files older than ten minutes are touched, so a recording in progress is safe.
+pub fn sweep_stale_recording_files() {
+    let Ok(entries) = std::fs::read_dir(runtime_dir().join("rec")) else {
+        return;
     };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(600));
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Records what the PC is playing. PipeWire has no ".monitor" device names (that was the
+/// old PulseAudio way and makes `pw-record` quit at once); instead the stream asks to listen
+/// in on the default output with `stream.capture.sink`.
+fn spawn_system_audio(rec_dir: &Path, stamp: i64) -> (Option<PathBuf>, Option<Child>) {
     let wav = rec_dir.join(format!("sys-{stamp}.wav"));
-    let child = Command::new("pw-record")
-        .args(["--target", &monitor, "--format", "s16", "--rate", "48000", "--channels", "2"])
+    let child = sound_recorder()
+        .args([
+            "-P",
+            "{ stream.capture.sink = true }",
+            "--format",
+            "s16",
+            "--rate",
+            "48000",
+            "--channels",
+            "2",
+        ])
         .arg(&wav)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -118,7 +154,7 @@ fn spawn_system_audio(rec_dir: &Path, stamp: i64) -> (Option<PathBuf>, Option<Ch
 
 fn spawn_mic_audio(rec_dir: &Path, stamp: i64) -> (Option<PathBuf>, Option<Child>) {
     let wav = rec_dir.join(format!("mic-{stamp}.wav"));
-    let child = Command::new("pw-record")
+    let child = sound_recorder()
         .args(["--format", "s16", "--rate", "48000", "--channels", "1"])
         .arg(&wav)
         .stdin(Stdio::null())
@@ -175,6 +211,19 @@ impl ActiveRecording {
         self.started.elapsed().as_secs()
     }
 
+    /// Which sound sources are really being captured right now. A source that was asked for
+    /// but is missing (for example no microphone plugged in) makes its recorder quit at once.
+    pub fn live_audio(&mut self) -> RecordingAudio {
+        let alive = |c: &mut Option<Child>| {
+            c.as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+        };
+        RecordingAudio {
+            system: alive(&mut self.sys_child),
+            mic: alive(&mut self.mic_child),
+        }
+    }
+
     pub fn discard(mut self) {
         let sys_child = self.sys_child.take();
         let mic_child = self.mic_child.take();
@@ -205,13 +254,21 @@ impl ActiveRecording {
         let mic_wav = self.mic_wav.clone();
         let dest_dir = self.dest_dir.clone();
         let stem = timestamp_stem();
+        let (sys_offset, mic_offset) = (self.sys_offset, self.mic_offset);
 
         let (tx, rx) = mpsc::channel::<Result<PathBuf, String>>();
         std::thread::spawn(move || {
             stop_audio_child(sys_child);
             stop_audio_child(mic_child);
 
-            let res = finalize_recording_files(&raw_video, &sys_wav, &mic_wav, &dest_dir, &stem);
+            let res = finalize_recording_files(
+                &raw_video,
+                &sys_wav,
+                &mic_wav,
+                (sys_offset, mic_offset),
+                &dest_dir,
+                &stem,
+            );
             if let Some(p) = sys_wav {
                 let _ = std::fs::remove_file(p);
             }
@@ -232,7 +289,7 @@ impl ActiveRecording {
             Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
             Err(mpsc::TryRecvError::Disconnected) => {
                 if let Some(f) = cb.borrow_mut().take() {
-                    f(Err("Recording worker stopped unexpectedly".to_string()));
+                    f(Err("The recording could not be saved".to_string()));
                 }
                 glib::ControlFlow::Break
             }
@@ -240,173 +297,141 @@ impl ActiveRecording {
     }
 }
 
+fn run_ffmpeg(args: &[String]) -> bool {
+    Command::new("ffmpeg")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    dir.join(unique_file_name(stem, ext, |name| dir.join(name).exists()))
+}
+
 fn finalize_recording_files(
     raw_video: &Path,
     sys_wav: &Option<PathBuf>,
     mic_wav: &Option<PathBuf>,
+    offsets: (f64, f64),
     dest_dir: &Path,
     stem: &str,
 ) -> Result<PathBuf, String> {
     if !raw_video.exists() {
-        return Err("Screencast video file was not written by GNOME Shell".to_string());
+        return Err("The screen recording was not written".to_string());
     }
     std::fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("Could not create Videos folder: {e}"))?;
+        .map_err(|e| format!("Could not create the Videos folder: {e}"))?;
 
     let ext = raw_video
         .extension()
         .and_then(|e| e.to_str())
         .filter(|e| !e.is_empty())
-        .unwrap_or("mp4");
-    let sys = non_empty_file(sys_wav);
-    let mic = non_empty_file(mic_wav);
+        .unwrap_or("mp4")
+        .to_string();
+    let tracks: Vec<AudioTrack> = [(sys_wav, offsets.0), (mic_wav, offsets.1)]
+        .into_iter()
+        .filter_map(|(wav, off)| non_empty_file(wav).map(|p| AudioTrack::new(p, off)))
+        .collect();
 
-    if sys.is_none() && mic.is_none() {
-        let out = dest_dir.join(format!("{stem}.{ext}"));
-        move_or_copy(raw_video, &out).map_err(|e| format!("Could not save recording: {e}"))?;
-        return Ok(out);
-    }
-
-    let raw_str = raw_video.to_string_lossy();
-    let out_mp4 = dest_dir.join(format!("{stem}.mp4"));
-    let args = ffmpeg_mux_args(
-        &raw_str,
-        sys.as_deref(),
-        mic.as_deref(),
-        &out_mp4.to_string_lossy(),
-    );
-    let ok = Command::new("ffmpeg")
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if ok && out_mp4.exists() {
-        let _ = std::fs::remove_file(raw_video);
-        return Ok(out_mp4);
-    }
-    let _ = std::fs::remove_file(&out_mp4);
-
-    // Fallback for WebM/VP8 containers that cannot stream-copy into MP4 with AAC.
-    if ext.eq_ignore_ascii_case("webm") {
-        let out_webm = dest_dir.join(format!("{stem}.webm"));
-        let mut wargs = vec!["-y".into(), "-i".into(), raw_str.to_string()];
-        match (sys.as_deref(), mic.as_deref()) {
-            (Some(s), Some(m)) => wargs.extend([
-                "-i".into(),
-                s.into(),
-                "-i".into(),
-                m.into(),
-                "-filter_complex".into(),
-                "[1:a][2:a]amix=inputs=2:duration=longest:normalize=0[aout]".into(),
-                "-map".into(),
-                "0:v:0".into(),
-                "-map".into(),
-                "[aout]".into(),
-                "-c:v".into(),
-                "copy".into(),
-                "-c:a".into(),
-                "libopus".into(),
-                "-b:a".into(),
-                "160k".into(),
-                "-shortest".into(),
-            ]),
-            (Some(a), None) | (None, Some(a)) => wargs.extend([
-                "-i".into(),
-                a.into(),
-                "-map".into(),
-                "0:v:0".into(),
-                "-map".into(),
-                "1:a:0".into(),
-                "-c:v".into(),
-                "copy".into(),
-                "-c:a".into(),
-                "libopus".into(),
-                "-b:a".into(),
-                "160k".into(),
-                "-shortest".into(),
-            ]),
-            (None, None) => {}
+    if !tracks.is_empty() {
+        let raw_str = raw_video.to_string_lossy();
+        // MP4 with AAC sound first; WebM recordings (software fallback) get Opus instead.
+        let attempts: &[(&str, &str)] = if ext.eq_ignore_ascii_case("webm") {
+            &[("webm", "libopus")]
+        } else {
+            &[("mp4", "aac"), ("mkv", "aac")]
+        };
+        for (out_ext, codec) in attempts {
+            let out = unique_path(dest_dir, stem, out_ext);
+            let args = ffmpeg_mux_tracks(&raw_str, &tracks, &out.to_string_lossy(), codec);
+            if run_ffmpeg(&args) && out.exists() {
+                let _ = std::fs::remove_file(raw_video);
+                return Ok(out);
+            }
+            let _ = std::fs::remove_file(&out);
         }
-        wargs.push(out_webm.to_string_lossy().into_owned());
-        let wok = Command::new("ffmpeg")
-            .args(&wargs)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if wok && out_webm.exists() {
-            let _ = std::fs::remove_file(raw_video);
-            return Ok(out_webm);
-        }
-        let _ = std::fs::remove_file(&out_webm);
     }
 
-    // Last resort: keep the raw video so the user never loses the capture.
-    let fallback = dest_dir.join(format!("{stem}.{ext}"));
-    move_or_copy(raw_video, &fallback).map_err(|e| format!("Could not save recording: {e}"))?;
-    Ok(fallback)
+    // No sound, or adding it failed: keep the picture so the capture is never lost.
+    let out = unique_path(dest_dir, stem, &ext);
+    move_or_copy(raw_video, &out).map_err(|e| format!("Could not save the recording: {e}"))?;
+    Ok(out)
 }
 
-fn build_recording_pill(
-    timer_label: &gtk::Label,
-    audio: RecordingAudio,
-    on_stop: Option<Rc<dyn Fn()>>,
-    on_discard: Option<Rc<dyn Fn()>>,
-) -> gtk::Box {
+struct RecordingPill {
+    root: gtk::Box,
+    sys_icon: gtk::DrawingArea,
+    mic_icon: gtk::DrawingArea,
+    stop_btn: gtk::Button,
+    trash_btn: gtk::Button,
+    trash_label: gtk::Label,
+}
+
+fn build_recording_pill(timer_label: &gtk::Label, audio: RecordingAudio) -> RecordingPill {
     let pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     pill.add_css_class("rec-bar");
     pill.set_valign(gtk::Align::Center);
     pill.set_halign(gtk::Align::Center);
 
     let dot = IconView::new(Icon::RecordDot);
-    dot.widget.set_margin_start(4);
+    dot.widget.set_margin_start(6);
     pill.append(&dot.widget);
 
     timer_label.add_css_class("rec-timer");
     pill.append(timer_label);
 
-    if audio.system {
-        let sys_ic = IconView::new(Icon::Speaker);
-        sys_ic.widget.set_opacity(0.8);
-        sys_ic.widget.set_tooltip_text(Some("System audio active"));
-        pill.append(&sys_ic.widget);
-    }
-    if audio.mic {
-        let mic_ic = IconView::new(Icon::Mic);
-        mic_ic.widget.set_opacity(0.8);
-        mic_ic.widget.set_tooltip_text(Some("Microphone active"));
-        pill.append(&mic_ic.widget);
-    }
+    let sys_icon = IconView::new(Icon::Speaker).widget;
+    sys_icon.add_css_class("rec-source");
+    sys_icon.set_can_target(true);
+    sys_icon.set_tooltip_text(Some("Recording the PC's sound"));
+    sys_icon.set_visible(audio.system);
+    pill.append(&sys_icon);
+    let mic_icon = IconView::new(Icon::Mic).widget;
+    mic_icon.add_css_class("rec-source");
+    mic_icon.set_can_target(true);
+    mic_icon.set_tooltip_text(Some("Recording the microphone"));
+    mic_icon.set_visible(audio.mic);
+    pill.append(&mic_icon);
 
     let stop_btn = gtk::Button::new();
     stop_btn.add_css_class("sv-btn");
     stop_btn.add_css_class("danger");
     stop_btn.set_focusable(false);
-    let stop_row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    stop_btn.set_tooltip_text(Some("Stop and save (Win+Shift+R)"));
+    let stop_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     stop_row.set_halign(gtk::Align::Center);
     stop_row.append(&IconView::new(Icon::Stop).widget);
     stop_row.append(&gtk::Label::new(Some("Stop")));
     stop_btn.set_child(Some(&stop_row));
-    if let Some(cb) = on_stop {
-        stop_btn.connect_clicked(move |_| cb());
-    }
     pill.append(&stop_btn);
 
+    // Throwing a recording away takes two clicks, so a slip never loses it.
     let trash_btn = gtk::Button::new();
     trash_btn.add_css_class("sv-btn");
-    trash_btn.add_css_class("icon-only");
+    trash_btn.add_css_class("rec-discard");
     trash_btn.set_focusable(false);
-    trash_btn.set_tooltip_text(Some("Discard recording (Esc)"));
-    trash_btn.set_child(Some(&IconView::new(Icon::Trash).widget));
-    if let Some(cb) = on_discard {
-        trash_btn.connect_clicked(move |_| cb());
-    }
+    trash_btn.set_tooltip_text(Some("Throw this recording away"));
+    let trash_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    trash_row.set_halign(gtk::Align::Center);
+    trash_row.append(&IconView::new(Icon::Trash).widget);
+    let trash_label = gtk::Label::new(Some("Discard?"));
+    trash_label.set_visible(false);
+    trash_row.append(&trash_label);
+    trash_btn.set_child(Some(&trash_row));
     pill.append(&trash_btn);
 
-    pill
+    RecordingPill {
+        root: pill,
+        sys_icon,
+        mic_icon,
+        stop_btn,
+        trash_btn,
+        trash_label,
+    }
 }
 
 pub fn build_recording_bar_preview(is_dark: bool) -> gtk::Box {
@@ -420,30 +445,44 @@ pub fn build_recording_bar_preview(is_dark: bool) -> gtk::Box {
             system: true,
             mic: true,
         },
-        None,
-        None,
     );
-    pill.set_margin_top(12);
-    pill.set_margin_bottom(12);
-    wrap.append(&pill);
+    pill.root.set_margin_top(12);
+    pill.root.set_margin_bottom(12);
+    wrap.append(&pill.root);
     wrap
 }
 
+/// Lets the app stop a running recording from outside the bar (Win+Shift+R pressed again).
+#[derive(Clone)]
+pub struct RecordingHandle {
+    stop: Rc<dyn Fn()>,
+}
+
+impl RecordingHandle {
+    pub fn stop_and_save(&self) {
+        (self.stop)();
+    }
+}
+
+/// Shows the small floating bar for a running recording.
+///
+/// The bar never reacts to the keyboard: it may hold keyboard focus right after it appears,
+/// and a stray Enter or Esc typed for the app being recorded must not end the recording.
+/// `on_finished(path, error)`: saved file, or an error text, or neither when discarded.
 pub fn show_recording_bar(
     app: &gtk::Application,
     recording: ActiveRecording,
     is_dark: bool,
     on_finished: impl Fn(Option<PathBuf>, Option<String>) + 'static,
-) {
+) -> RecordingHandle {
     let win = gtk::Window::builder()
         .application(app)
         .title("Snippit Recording")
         .decorated(false)
         .resizable(false)
-        .default_width(280)
-        .default_height(56)
+        .focus_visible(false)
         .build();
-    win.add_css_class("sv-backdrop");
+    win.add_css_class("snipv-recbar");
     apply_theme_classes(&win, is_dark);
 
     let audio = recording.audio;
@@ -458,7 +497,8 @@ pub fn show_recording_bar(
         let on_done = on_done_rc.clone();
         let closed = closed_early.clone();
         Rc::new(move || {
-            if let Some(rec) = rec_cell.borrow_mut().take() {
+            let taken = rec_cell.borrow_mut().take();
+            if let Some(rec) = taken {
                 closed.set(true);
                 win.close();
                 let on_done2 = on_done.clone();
@@ -476,7 +516,8 @@ pub fn show_recording_bar(
         let on_done = on_done_rc.clone();
         let closed = closed_early.clone();
         Rc::new(move || {
-            if let Some(rec) = rec_cell.borrow_mut().take() {
+            let taken = rec_cell.borrow_mut().take();
+            if let Some(rec) = taken {
                 closed.set(true);
                 rec.discard();
                 win.close();
@@ -485,12 +526,40 @@ pub fn show_recording_bar(
         })
     };
 
-    let pill = build_recording_pill(&timer, audio, Some(stop_fn.clone()), Some(discard_fn.clone()));
-    win.set_child(Some(&pill));
+    let pill = build_recording_pill(&timer, audio);
+    {
+        let stop = stop_fn.clone();
+        pill.stop_btn.connect_clicked(move |_| stop());
+    }
+    {
+        // First click arms ("Discard?"), second click within 3 s really discards.
+        let armed = Rc::new(Cell::new(0u32));
+        let discard = discard_fn.clone();
+        let label = pill.trash_label.clone();
+        pill.trash_btn.connect_clicked(move |btn| {
+            if label.is_visible() {
+                discard();
+                return;
+            }
+            let generation = armed.get().wrapping_add(1);
+            armed.set(generation);
+            label.set_visible(true);
+            btn.add_css_class("armed");
+            let (armed, label, btn) = (armed.clone(), label.clone(), btn.clone());
+            glib::timeout_add_local_once(Duration::from_secs(3), move || {
+                if armed.get() == generation {
+                    label.set_visible(false);
+                    btn.remove_css_class("armed");
+                }
+            });
+        });
+    }
+    win.set_child(Some(&pill.root));
 
     let tick_rec = Rc::downgrade(&rec_cell);
     let tick_lbl = timer.clone();
     let tick_win = win.clone();
+    let (sys_icon, mic_icon) = (pill.sys_icon.clone(), pill.mic_icon.clone());
     glib::timeout_add_local(Duration::from_millis(250), move || {
         if !tick_win.is_visible() {
             return glib::ControlFlow::Break;
@@ -498,42 +567,40 @@ pub fn show_recording_bar(
         let Some(rc) = tick_rec.upgrade() else {
             return glib::ControlFlow::Break;
         };
-        let borrow = rc.borrow();
-        if let Some(r) = borrow.as_ref() {
-            tick_lbl.set_text(&format_mmss(r.elapsed_secs()));
-            glib::ControlFlow::Continue
-        } else {
-            glib::ControlFlow::Break
+        let state = rc
+            .borrow_mut()
+            .as_mut()
+            .map(|r| (r.elapsed_secs(), r.live_audio()));
+        match state {
+            Some((secs, live)) => {
+                tick_lbl.set_text(&format_mmss(secs));
+                // Only show a sound source while it is really being captured.
+                sys_icon.set_visible(live.system);
+                mic_icon.set_visible(live.mic);
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
         }
     });
-
-    let key = gtk::EventControllerKey::new();
-    let discard_esc = discard_fn.clone();
-    let stop_enter = stop_fn.clone();
-    key.connect_key_pressed(move |_, k, _, _| match k {
-        gdk::Key::Escape => {
-            discard_esc();
-            glib::Propagation::Stop
-        }
-        gdk::Key::Return | gdk::Key::KP_Enter => {
-            stop_enter();
-            glib::Propagation::Stop
-        }
-        _ => glib::Propagation::Proceed,
-    });
-    win.add_controller(key);
 
     win.connect_close_request(move |_| {
         if !closed_early.get() {
-            if let Some(rec) = rec_cell.borrow_mut().take() {
-                rec.discard();
-                on_done_rc(None, None);
+            // Closed by the system (not by our buttons): keep the recording, never lose it.
+            let taken = rec_cell.borrow_mut().take();
+            if let Some(rec) = taken {
+                closed_early.set(true);
+                let on_done = on_done_rc.clone();
+                rec.stop_and_finalize(move |res| match res {
+                    Ok(path) => on_done(Some(path), None),
+                    Err(err) => on_done(None, Some(err)),
+                });
             }
         }
         glib::Propagation::Proceed
     });
 
     win.present();
+    RecordingHandle { stop: stop_fn }
 }
 
 fn probe_duration_secs(path: &Path) -> f64 {
@@ -560,14 +627,14 @@ fn probe_duration_secs(path: &Path) -> f64 {
     10.0
 }
 
+/// Puts the video *file* on the clipboard, so it can be pasted into a chat, mail or folder.
 pub fn copy_video_uri(path: &Path) -> bool {
-    let uri = format!("file://{}\r\n", path.to_string_lossy());
-    if let Some(display) = gdk::Display::default() {
-        display.clipboard().set_text(&path.to_string_lossy());
-    }
+    let uri = format!("{}\r\n", gio::File::for_path(path).uri());
     if let Ok(mut child) = Command::new("wl-copy")
         .args(["--type", "text/uri-list"])
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
     {
         if let Some(mut stdin) = child.stdin.take() {

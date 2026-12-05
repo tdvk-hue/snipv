@@ -23,7 +23,8 @@ pub use pixel_ops::{
     pixelate_region, sample_pixel,
 };
 pub use recording::{
-    CaptureKind, RecordArea, RecordingAudio, TrimRange, ffmpeg_gif_args, ffmpeg_mux_args,
+    AudioTrack, CaptureKind, RecordArea, RecordingAudio, TrimRange, ffmpeg_gif_args,
+    ffmpeg_mux_args, ffmpeg_mux_tracks, unique_file_name,
     ffmpeg_trim_args, format_mmss, format_mmss_tenths, stage_rect_to_logical,
 };
 pub use settings::{SnipSettings, ThemeMode};

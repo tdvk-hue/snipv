@@ -33,6 +33,12 @@ const IFACE = `
     <method name="CopyImage">
       <arg type="s" direction="in" name="png_path"/>
     </method>
+    <method name="SetRecordingArea">
+      <arg type="i" direction="in" name="x"/>
+      <arg type="i" direction="in" name="y"/>
+      <arg type="i" direction="in" name="width"/>
+      <arg type="i" direction="in" name="height"/>
+    </method>
   </interface>
 </node>`;
 
@@ -41,6 +47,8 @@ export default class SnipVBridge extends Extension {
         this._settings = this.getSettings(SCHEMA);
         this._glass = new Glass(this._settings);
         this._uiOwner = null;
+        this._recArea = null;
+        this._glassWin = null;
         this._prewarmId = 0;
         this._seq = 0;
 
@@ -129,23 +137,107 @@ export default class SnipVBridge extends Extension {
         this._settings = null;
     }
 
+    // On Wayland a window is announced before it has told us its app id and title, so a
+    // window that cannot be identified yet is looked at again when those arrive.
     _trackWindow(win) {
-        if (!win)
+        if (!win || win._snippitSeen)
             return;
-        const id = win.get_gtk_application_id?.() ?? win.get_wm_class?.() ?? '';
-        if (id !== UI_APP_ID)
+        const identify = () => {
+            const id = win.get_gtk_application_id?.() || win.get_wm_class?.() || '';
+            const title = win.get_title?.() || '';
+            if (id && id !== UI_APP_ID)
+                return 'other';
+            if (!id || !title)
+                return 'unknown';
+            return title;
+        };
+        const settle = () => {
+            const what = identify();
+            if (what === 'unknown')
+                return false;
+            win._snippitSeen = true;
+            win.disconnectObject(this);
+            if (what === 'other' || what === 'Snippit Capture')
+                return true;
+            if (what === 'Snippit Recording') {
+                this._parkRecordingBar(win);
+                return true;
+            }
+            this._attachGlass(win);
+            win.connectObject('unmanaged', () => this._detachGlass(win), this);
+            return true;
+        };
+        if (settle())
             return;
-        const title = win.get_title?.() ?? '';
-        if (title === 'Snippit Capture')
-            return;
-        this._attachGlass(win);
-        win.connectObject('unmanaged', () => this._glass?.detach(win), this);
+        win.connectObject(
+            'notify::gtk-application-id', () => settle(),
+            'notify::wm-class', () => settle(),
+            'notify::title', () => settle(),
+            'unmanaged', () => win.disconnectObject(this),
+            this,
+        );
     }
 
-    _attachGlass(win) {
+    SetRecordingArea(x, y, width, height) {
+        this._recArea = width > 0 && height > 0 ? {x, y, width, height} : null;
+    }
+
+    // The recording bar is an ordinary window, and only the compositor can decide where a
+    // window goes. Keep it on top, on every workspace, out of the recorded area when there
+    // is room, and give keyboard focus back to the window the user was working in.
+    _parkRecordingBar(win) {
         const actor = win.get_compositor_private?.();
-        if (actor && this._glass)
-            this._glass.attach(win, actor);
+        if (!actor)
+            return;
+        const previous = global.display
+            .get_tab_list(Meta.TabList.NORMAL, null)
+            .find(w => w !== win && (w.get_gtk_application_id?.() ?? '') !== UI_APP_ID);
+        const place = () => {
+            try {
+                win.make_above();
+                win.stick();
+                const frame = win.get_frame_rect();
+                const work = Main.layoutManager.getWorkAreaForMonitor(win.get_monitor());
+                const gap = 12;
+                const area = this._recArea;
+                let x = work.x + Math.round((work.width - frame.width) / 2);
+                let y = work.y + work.height - frame.height - gap;
+                if (area) {
+                    x = area.x + Math.round((area.width - frame.width) / 2);
+                    const below = area.y + area.height + gap;
+                    const above = area.y - gap - frame.height;
+                    if (below + frame.height <= work.y + work.height)
+                        y = below;
+                    else if (above >= work.y)
+                        y = above;
+                }
+                x = Math.max(work.x, Math.min(x, work.x + work.width - frame.width));
+                y = Math.max(work.y, Math.min(y, work.y + work.height - frame.height));
+                win.move_frame(true, x, y);
+                if (previous && !previous.minimized)
+                    previous.activate(global.get_current_time());
+            } catch (e) {
+                console.warn(`Snippit: could not place the recording bar: ${e.message}`);
+            }
+        };
+        // Place it as soon as it has a size: right away if it is already drawn, otherwise
+        // on its first frame.
+        if (win.get_frame_rect().width > 1)
+            place();
+        actor.connectObject('first-frame', () => place(), this);
+    }
+
+    // Frosted glass belongs to the editor window (the one window that reports glass panes).
+    _attachGlass(win) {
+        this._glassWin = win;
+        this._glass?.setWindow(win);
+    }
+
+    _detachGlass(win) {
+        if (this._glassWin !== win)
+            return;
+        this._glassWin = null;
+        this._glass?.setWindow(null);
     }
 
     SetGlass(panes) {
@@ -202,6 +294,11 @@ export default class SnipVBridge extends Extension {
                     appId,
                 ]);
             }
+
+            // The capture screen is a normal window and cannot appear over the Activities
+            // overview. The overview is already in the frozen picture, so close the real one.
+            if (Main.overview.visible)
+                Main.overview.hide();
 
             invocation.return_value(
                 new GLib.Variant('(sda(iiiiss))', [pngPath, effScale, windows]),

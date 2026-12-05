@@ -14,7 +14,10 @@ use capture_overlay::{
 use editor_window::{EditorWindow, sample_annotated_document};
 use gtk::prelude::*;
 use gtk::{gio, glib, gsk};
-use recorder::{build_recording_bar_preview, default_video_dir, show_recording_bar, start_recording};
+use recorder::{
+    RecordingHandle, build_recording_bar_preview, default_video_dir, show_recording_bar,
+    start_recording,
+};
 use render::{generate_sample_desktop_rgba, generate_setup_notice_rgba, load_rgba_from_file};
 use shell::ShellBridge;
 use snipv_core::{CaptureKind, RecordingAudio, RectI, SnipDocument, SnipSettings, ToolKind};
@@ -214,6 +217,8 @@ struct SnipVApp {
     dyn_css: gtk::CssProvider,
     editor: RefCell<Option<Rc<EditorWindow>>>,
     capturing: Rc<RefCell<bool>>,
+    /// Set while the screen is being recorded.
+    recording: RefCell<Option<RecordingHandle>>,
 }
 
 impl SnipVApp {
@@ -222,6 +227,7 @@ impl SnipVApp {
         let is_dark = resolve_is_dark(settings.borrow().theme);
         let dyn_css = load_css(&dynamic_css(&settings.borrow(), is_dark));
         let shell = ShellBridge::new(app);
+        recorder::sweep_stale_recording_files();
 
         Rc::new(Self {
             app: app.clone(),
@@ -230,6 +236,7 @@ impl SnipVApp {
             dyn_css,
             editor: RefCell::new(None),
             capturing: Rc::new(RefCell::new(false)),
+            recording: RefCell::new(None),
         })
     }
 
@@ -254,6 +261,19 @@ impl SnipVApp {
         ed
     }
 
+    /// Tells the user something in plain words: as a toast when the editor is on screen,
+    /// otherwise as a normal desktop notification (so a failure is never silent).
+    fn tell(&self, msg: &str) {
+        let editor = self.editor.borrow().clone();
+        if let Some(ed) = editor.filter(|ed| ed.win.is_visible()) {
+            ed.show_toast(msg);
+            return;
+        }
+        let note = gio::Notification::new("Snippit");
+        note.set_body(Some(msg));
+        self.app.send_notification(Some("snippit-status"), &note);
+    }
+
     fn open_file(self: &Rc<Self>, path: &str) {
         match load_rgba_from_file(std::path::Path::new(path)) {
             Ok(buf) => {
@@ -267,6 +287,14 @@ impl SnipVApp {
     /// `use_delay`: true for the editor's New button (honours the chosen delay, so a menu can
     /// be opened first); false for the Win+Shift+S / Win+Shift+R hotkey, which is always instant.
     fn start_capture(self: &Rc<Self>, use_delay: bool, kind: CaptureKind) {
+        // Win+Shift+R while recording = stop and save (the same key starts and stops).
+        if kind == CaptureKind::Video {
+            let running = self.recording.borrow().clone();
+            if let Some(handle) = running {
+                handle.stop_and_save();
+                return;
+            }
+        }
         if *self.capturing.borrow() {
             return;
         }
@@ -355,39 +383,42 @@ impl SnipVApp {
                         Some(CaptureOutcome::Video { area, audio }) => {
                             let dest_dir =
                                 default_video_dir(&me_done.settings.borrow().video_save_dir);
+                            me_done.shell.set_recording_area(area);
                             match start_recording(&me_done.shell, area, audio, dest_dir) {
                                 Ok(rec) => {
                                     let me_rec = Rc::clone(&me_done);
-                                    show_recording_bar(&me_done.app, rec, is_dark, move |path, err| {
-                                        if let Some(p) = path {
-                                            let dummy = generate_sample_desktop_rgba(
-                                                640, 360, is_dark,
-                                            );
-                                            let ed = me_rec.ensure_editor(SnipDocument::new(dummy));
-                                            ed.load_video(&p);
-                                        } else if let Some(msg) = err {
-                                            if let Some(ed) = me_rec.editor.borrow().as_ref() {
-                                                ed.present();
-                                                ed.show_toast(&msg);
-                                            } else {
-                                                eprintln!("snipv recording failed: {msg}");
+                                    let handle = show_recording_bar(
+                                        &me_done.app,
+                                        rec,
+                                        is_dark,
+                                        move |path, err| {
+                                            *me_rec.recording.borrow_mut() = None;
+                                            if let Some(p) = path {
+                                                // The picture pane stays empty behind the
+                                                // video; never a made-up screenshot.
+                                                let blank = snipv_core::RgbaBuffer::new_empty(64, 36);
+                                                let ed =
+                                                    me_rec.ensure_editor(SnipDocument::new(blank));
+                                                ed.load_video(&p);
+                                            } else if let Some(msg) = err {
+                                                me_rec.tell(&msg);
+                                            } else if editor_was_visible {
+                                                if let Some(ed) = me_rec.editor.borrow().as_ref() {
+                                                    ed.present();
+                                                }
                                             }
-                                        } else if editor_was_visible {
-                                            if let Some(ed) = me_rec.editor.borrow().as_ref() {
-                                                ed.present();
-                                            }
-                                        }
-                                    });
+                                        },
+                                    );
+                                    *me_done.recording.borrow_mut() = Some(handle);
                                 }
                                 Err(msg) => {
+                                    eprintln!("snipv start recording failed: {msg}");
                                     if editor_was_visible {
                                         if let Some(ed) = me_done.editor.borrow().as_ref() {
                                             ed.present();
-                                            ed.show_toast(&msg);
-                                            return;
                                         }
                                     }
-                                    eprintln!("snipv start recording failed: {msg}");
+                                    me_done.tell("The screen recording could not start");
                                 }
                             }
                         }

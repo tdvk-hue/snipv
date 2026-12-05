@@ -104,6 +104,78 @@ pub fn format_mmss_tenths(secs: f64) -> String {
     format!("{m:02}:{s:02}.{t}")
 }
 
+/// One recorded sound track and how many seconds after the video it started. Sound capture
+/// starts a moment after the picture, so without this offset the sound would play early.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioTrack {
+    pub path: String,
+    pub start_offset_secs: f64,
+}
+
+impl AudioTrack {
+    pub fn new(path: impl Into<String>, start_offset_secs: f64) -> Self {
+        Self {
+            path: path.into(),
+            // Guard against clock oddities: never negative, never absurd.
+            start_offset_secs: if start_offset_secs.is_finite() {
+                start_offset_secs.clamp(0.0, 5.0)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// Builds `ffmpeg` arguments to add the recorded sound (system and/or microphone) to the
+/// silent screen video. The picture is copied untouched; sound is encoded with `audio_codec`
+/// (`"aac"` for MP4, `"libopus"` for WebM) and shifted by each track's start offset.
+pub fn ffmpeg_mux_tracks(
+    video_path: &str,
+    tracks: &[AudioTrack],
+    out_path: &str,
+    audio_codec: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-y".into(), "-i".into(), video_path.into()];
+    for t in tracks.iter().take(2) {
+        args.extend([
+            "-itsoffset".into(),
+            format!("{:.3}", t.start_offset_secs),
+            "-i".into(),
+            t.path.clone(),
+        ]);
+    }
+    match tracks.len().min(2) {
+        2 => args.extend([
+            "-filter_complex".into(),
+            "[1:a][2:a]amix=inputs=2:duration=longest:normalize=0[aout]".into(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "[aout]".into(),
+        ]),
+        1 => args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into()]),
+        _ => {}
+    }
+    if tracks.is_empty() {
+        args.extend(["-c".into(), "copy".into()]);
+    } else {
+        args.extend([
+            "-c:v".into(),
+            "copy".into(),
+            "-c:a".into(),
+            audio_codec.into(),
+            "-b:a".into(),
+            "160k".into(),
+            "-shortest".into(),
+        ]);
+    }
+    if out_path.ends_with(".mp4") {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    args.push(out_path.into());
+    args
+}
+
 /// Builds `ffmpeg` arguments to mux a silent MP4 screen recording with optional system and/or
 /// microphone WAV tracks into a single MP4 with AAC audio.
 pub fn ffmpeg_mux_args(
@@ -112,56 +184,25 @@ pub fn ffmpeg_mux_args(
     mic_wav: Option<&str>,
     out_mp4: &str,
 ) -> Vec<String> {
-    let mut args = vec![
-        "-y".to_string(),
-        "-i".to_string(),
-        video_path.to_string(),
-    ];
-    match (sys_wav, mic_wav) {
-        (Some(sys), Some(mic)) => {
-            args.extend([
-                "-i".into(),
-                sys.into(),
-                "-i".into(),
-                mic.into(),
-                "-filter_complex".into(),
-                "[1:a][2:a]amix=inputs=2:duration=longest:normalize=0[aout]".into(),
-                "-map".into(),
-                "0:v:0".into(),
-                "-map".into(),
-                "[aout]".into(),
-                "-c:v".into(),
-                "copy".into(),
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                "160k".into(),
-                "-shortest".into(),
-            ]);
-        }
-        (Some(aud), None) | (None, Some(aud)) => {
-            args.extend([
-                "-i".into(),
-                aud.into(),
-                "-map".into(),
-                "0:v:0".into(),
-                "-map".into(),
-                "1:a:0".into(),
-                "-c:v".into(),
-                "copy".into(),
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                "160k".into(),
-                "-shortest".into(),
-            ]);
-        }
-        (None, None) => {
-            args.extend(["-c".into(), "copy".into()]);
-        }
+    let tracks: Vec<AudioTrack> = [sys_wav, mic_wav]
+        .into_iter()
+        .flatten()
+        .map(|p| AudioTrack::new(p, 0.0))
+        .collect();
+    ffmpeg_mux_tracks(video_path, &tracks, out_mp4, "aac")
+}
+
+/// Picks a file name in `existing` style that does not collide: `stem.ext`, then
+/// `stem-2.ext`, `stem-3.ext`, … `taken` says whether a candidate is already used.
+pub fn unique_file_name(stem: &str, ext: &str, taken: impl Fn(&str) -> bool) -> String {
+    let first = format!("{stem}.{ext}");
+    if !taken(&first) {
+        return first;
     }
-    args.extend(["-movflags".into(), "+faststart".into(), out_mp4.into()]);
-    args
+    (2..10_000)
+        .map(|n| format!("{stem}-{n}.{ext}"))
+        .find(|c| !taken(c))
+        .unwrap_or(first)
 }
 
 /// Builds `ffmpeg` arguments to trim `src_mp4` cleanly to `[start_secs, end_secs]`.
