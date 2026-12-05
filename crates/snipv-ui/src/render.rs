@@ -575,7 +575,7 @@ pub fn generate_setup_notice_rgba(is_dark: bool) -> RgbaBuffer {
     cr.set_font_size(17.0);
     cr.set_source_rgb(muted.0, muted.1, muted.2);
     for (i, line) in [
-        "SnipV could not grab the screen because its desktop helper is not running yet.",
+        "Snippit could not grab the screen because its desktop helper is not running yet.",
         "It starts by itself the next time you log in. After that, Win + Shift + S",
         "freezes the screen instantly and lets you pick what to capture.",
         "",

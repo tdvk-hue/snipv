@@ -1,6 +1,6 @@
-# SnipV — Project Rules
+# Snippit — Project Rules
 
-- **Workspace:** `~/Projects/snipv`
+- **Workspace:** `~/Projects/snipv` (app display name: **Snippit**; folder, Rust crates, and internal extension/D-Bus IDs stay `snipv`)
 - **Purpose:** Byte-for-byte Windows 11 Snipping Tool behavior on Linux (GNOME Wayland, 4K @ 125% scaling) — improved with blur/pixelate redaction, step badges, color picker, and seamless ClipV integration.
 - **Start here:** `docs/ARCHITECTURE.md` — the map of the code, the behaviour and design rules that must not regress, and the Windows-parity checklist (what is done, what is missing). Update it when you change behaviour.
 - **Goal:** every feature of Windows 11 Snipping Tool as a minimum, same workflow and behaviour, only better. Simple and friendly; undo and the drawing tools matter most to Thomas.

@@ -3,19 +3,19 @@
   <schema id="org.gnome.shell.extensions.snipv" path="/org/gnome/shell/extensions/snipv/">
     <key name="snipv-capture-shortcut" type="as">
       <default>['&lt;Shift&gt;&lt;Super&gt;s']</default>
-      <summary>Shortcut to start SnipV screen capture</summary>
+      <summary>Shortcut to start Snippit screen capture</summary>
     </key>
     <key name="snipv-video-shortcut" type="as">
       <default>['&lt;Shift&gt;&lt;Super&gt;r']</default>
-      <summary>Shortcut reserved for SnipV screen recording (Phase 3)</summary>
+      <summary>Shortcut to start Snippit screen recording</summary>
     </key>
     <key name="keep-resident" type="b">
       <default>true</default>
-      <summary>Prewarm snipv hidden at login so Super+Shift+S opens instantly</summary>
+      <summary>Prewarm Snippit hidden at login so Super+Shift+S opens instantly</summary>
     </key>
     <key name="glass-blur" type="b">
       <default>true</default>
-      <summary>Enable compositor Dual Kawase frosted glass behind SnipV</summary>
+      <summary>Enable compositor Dual Kawase frosted glass behind Snippit</summary>
     </key>
     <key name="glass-blur-radius" type="i">
       <default>32</default>

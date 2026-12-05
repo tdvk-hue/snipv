@@ -29,8 +29,8 @@ fn timestamp_stem() -> String {
     glib::DateTime::now_local()
         .ok()
         .and_then(|d| d.format("%Y-%m-%d-%H-%M-%S").ok())
-        .map(|g| format!("SnipV-{g}"))
-        .unwrap_or_else(|| format!("SnipV-{}", glib::monotonic_time()))
+        .map(|g| format!("Snippit-{g}"))
+        .unwrap_or_else(|| format!("Snippit-{}", glib::monotonic_time()))
 }
 
 pub struct ActiveRecording {
@@ -437,7 +437,7 @@ pub fn show_recording_bar(
 ) {
     let win = gtk::Window::builder()
         .application(app)
-        .title("SnipV Recording")
+        .title("Snippit Recording")
         .decorated(false)
         .resizable(false)
         .default_width(280)
@@ -778,7 +778,7 @@ impl VideoReviewBox {
         let stem = src
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("SnipV-clip");
+            .unwrap_or("Snippit-clip");
         let out = if as_gif {
             parent.join(format!("{stem}.gif"))
         } else {

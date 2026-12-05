@@ -1,4 +1,6 @@
-# SnipV — how it is built, and where it stands against Windows
+# Snippit — how it is built, and where it stands against Windows
+
+_App name shown to Thomas: **Snippit** (formerly SnipV; folder, Rust packages, and internal IDs stay `snipv`)._
 
 Read this before changing anything. It is the shared map for every AI model working here.
 Keep it current: when you add a feature or change a behaviour, update the matching line.
@@ -24,7 +26,7 @@ reasonably possible.
 - `editor_window.rs` — the editor: toolbar, photo/video `gtk::Stack`, menus, shortcuts, undo/redo policy (`step_history`), copy/save/open/share/print, Text actions OCR overlay, toasts, status bar.
 - `canvas.rs` — the drawing area: delegates pointer/drag/crop/undo to `EditorSession`, renders annotations/selection handles/crop frame/live OCR word highlights cleanly without holding `RefCell` borrows across GTK calls.
 - `render.rs` — turns a document into pixels (screen, clipboard, file, print, optional snip border) and loads pictures.
-- `icons.rs` — SnipV's own icon set, drawn with Cairo.
+- `icons.rs` — Snippit's own icon set, drawn with Cairo.
 - `theme.rs` — all CSS and the dark/light colour tokens.
 - `shell.rs` — D-Bus client for the Shell bridge and `org.gnome.Shell.Screencast`, clipboard fallback (`wl-copy`), glass tracker.
 

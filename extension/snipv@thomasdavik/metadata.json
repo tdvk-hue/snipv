@@ -1,7 +1,7 @@
 {
   "uuid": "snipv@thomasdavik",
-  "name": "SnipV",
-  "description": "Minimal GNOME Shell bridge for SnipV: Windows-style Win+Shift+S capture & frosted-glass editor.",
+  "name": "Snippit",
+  "description": "Minimal GNOME Shell bridge for Snippit: Windows-style Win+Shift+S capture, Win+Shift+R recording & frosted-glass editor.",
   "shell-version": [
     "50",
     "51"

@@ -36,7 +36,7 @@ pub fn show_capture_overlay(
     let win = gtk::ApplicationWindow::builder()
         .application(app)
         .decorated(false)
-        .title("SnipV Capture")
+        .title("Snippit Capture")
         .build();
     win.add_css_class("snipv-overlay");
     apply_theme_classes(&win, is_dark);

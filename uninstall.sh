@@ -9,6 +9,7 @@ pkill -x snipv 2>/dev/null || true
 gnome-extensions disable "$UUID" 2>/dev/null || true
 rm -rf "$EXT" \
     "$BIN" \
+    "$HOME/.local/bin/snippit" \
     "$HOME/.local/share/dbus-1/services/local.snipv.ui.service" \
     "$HOME/.config/autostart/snipv-ui.desktop" \
     "$HOME/.local/share/applications/local.snipv.ui.desktop"
@@ -28,4 +29,4 @@ if printf '%s' "$LIST" | grep -q "$KB"; then
     dconf write "$KBS" "$UPDATED" 2>/dev/null || true
 fi
 
-echo "SnipV uninstalled."
+echo "Snippit uninstalled."

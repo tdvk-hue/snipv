@@ -128,7 +128,7 @@ impl EditorWindow {
         on_new_snip: Rc<dyn Fn()>,
     ) -> Rc<Self> {
         let win = gtk::Window::builder()
-            .title("SnipV")
+            .title("Snippit")
             .default_width(EDITOR_W)
             .default_height(EDITOR_H)
             .decorated(true)
@@ -740,7 +740,7 @@ impl EditorWindow {
         };
         let dir = runtime_dir().join("share");
         let _ = std::fs::create_dir_all(&dir);
-        let name = Local::now().format("SnipV_%Y-%m-%d_%H-%M-%S.png").to_string();
+        let name = Local::now().format("Snippit_%Y-%m-%d_%H-%M-%S.png").to_string();
         let path = dir.join(name);
         if std::fs::write(&path, png).is_err() {
             self.show_toast("Could not prepare the picture to share");
@@ -761,7 +761,7 @@ impl EditorWindow {
         };
         let op = gtk::PrintOperation::new();
         op.set_n_pages(1);
-        op.set_job_name("SnipV screenshot");
+        op.set_job_name("Snippit screenshot");
         op.connect_draw_page(move |_, ctx, _| {
             let cr = ctx.cairo_context();
             let (pw, ph) = (ctx.width(), ctx.height());

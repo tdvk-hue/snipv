@@ -40,10 +40,11 @@ fi
 echo "== Building release binary"
 cargo build --release --offline --workspace
 
-echo "== Installing snipv binary and desktop/D-Bus entries"
+echo "== Installing Snippit binary and desktop/D-Bus entries"
 mkdir -p "$BIN_DIR" "$HOME/.local/share/dbus-1/services" "$HOME/.config/autostart" "$HOME/.local/share/applications"
 install -m 755 target/release/snipv "$BIN_DIR/snipv.new"
 mv -f "$BIN_DIR/snipv.new" "$BIN_DIR/snipv"
+ln -sf "$BIN_DIR/snipv" "$BIN_DIR/snippit"
 
 cat > "$HOME/.local/share/dbus-1/services/local.snipv.ui.service" <<SVC
 [D-BUS Service]
@@ -54,7 +55,7 @@ SVC
 cat > "$HOME/.config/autostart/snipv-ui.desktop" <<DESK
 [Desktop Entry]
 Type=Application
-Name=SnipV (background)
+Name=Snippit (background)
 Exec=$BIN_DIR/snipv --background
 NoDisplay=true
 X-GNOME-Autostart-enabled=true
@@ -63,14 +64,14 @@ DESK
 cat > "$HOME/.local/share/applications/local.snipv.ui.desktop" <<DESK
 [Desktop Entry]
 Type=Application
-Name=SnipV
-Comment=Windows-style Snipping Tool and editor (Super+Shift+S)
+Name=Snippit
+Comment=Windows-style Snipping Tool and editor (Super+Shift+S / Super+Shift+R)
 Exec=$BIN_DIR/snipv --capture
 Icon=applets-screenshooter
 DBusActivatable=true
 StartupNotify=true
 Categories=Utility;Graphics;
-Keywords=screenshot;snip;snipping;annotate;blur;crop;win+shift+s;
+Keywords=snippit;screenshot;snip;snipping;record;annotate;blur;crop;win+shift+s;
 DESK
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 
@@ -106,9 +107,9 @@ case "$LIST" in
     *) HAVE_FALLBACK=0 ;;
 esac
 if [ "$EXT_ACTIVE" = "1" ] && [ "$HAVE_FALLBACK" = "0" ]; then
-    echo "Super+Shift+S is already handled by the running SnipV extension"
+    echo "Super+Shift+S is already handled by the running Snippit extension"
 else
-    dconf write "${KB}name" "'SnipV Capture'"
+    dconf write "${KB}name" "'Snippit Capture'"
     dconf write "${KB}command" "'$BIN_DIR/snipv --capture'"
     dconf write "${KB}binding" "'<Shift><Super>s'"
     case "$LIST" in
@@ -127,7 +128,7 @@ if ! gnome-extensions enable "$UUID" 2>/dev/null; then
     esac
 fi
 
-echo "== Prewarming SnipV in background"
+echo "== Prewarming Snippit in background"
 pkill -x snipv 2>/dev/null && sleep 0.3 || true
 if [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
     for var in WAYLAND_DISPLAY DISPLAY; do
@@ -140,4 +141,4 @@ if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
 fi
 
 echo
-echo "Done! Log out and log back in once so GNOME Shell loads SnipV on Super+Shift+S."
+echo "Done! Log out and log back in once so GNOME Shell loads Snippit on Super+Shift+S."

@@ -136,7 +136,7 @@ export default class SnipVBridge extends Extension {
         if (id !== UI_APP_ID)
             return;
         const title = win.get_title?.() ?? '';
-        if (title === 'SnipV Capture')
+        if (title === 'Snippit Capture')
             return;
         this._attachGlass(win);
         win.connectObject('unmanaged', () => this._glass?.detach(win), this);
@@ -227,7 +227,7 @@ export default class SnipVBridge extends Extension {
                 bytes,
             );
         } catch (e) {
-            console.warn(`SnipV: CopyImage failed: ${e.message}`);
+            console.warn(`Snippit: CopyImage failed: ${e.message}`);
         }
     }
 
@@ -258,7 +258,7 @@ export default class SnipVBridge extends Extension {
             const proc = Gio.Subprocess.new([bin, ...args], Gio.SubprocessFlags.NONE);
             proc.wait_async(null, null);
         } catch (e) {
-            console.warn(`SnipV: failed to launch snipv: ${e.message}`);
+            console.warn(`Snippit: failed to launch snipv: ${e.message}`);
         }
     }
 
