@@ -578,9 +578,27 @@ impl EditorWindow {
                     return glib::Propagation::Stop;
                 }
                 let in_crop = ed_ref.canvas.state.borrow().session.tool == ToolKind::Crop;
-                if in_crop && (key == gdk::Key::Return || key == gdk::Key::KP_Enter) {
-                    ed_ref.apply_crop();
-                    return glib::Propagation::Stop;
+                if key == gdk::Key::Return || key == gdk::Key::KP_Enter {
+                    if in_crop {
+                        ed_ref.apply_crop();
+                        return glib::Propagation::Stop;
+                    }
+                    let on_button = gtk::prelude::GtkWindowExt::focus(&ed_ref.win).is_some_and(|w| {
+                        w.is::<gtk::Button>()
+                            || w.is::<gtk::ToggleButton>()
+                            || w.is::<gtk::MenuButton>()
+                    });
+                    if !on_button {
+                        let cleared = {
+                            let mut st = ed_ref.canvas.state.borrow_mut();
+                            st.session.has_visible_selection() && st.session.clear_selection()
+                        };
+                        if cleared {
+                            ed_ref.canvas.queue_draw();
+                            ed_ref.sync_status();
+                            return glib::Propagation::Stop;
+                        }
+                    }
                 }
                 if key == gdk::Key::Escape {
                     if ed_ref.text_bar.is_visible() {
@@ -588,8 +606,9 @@ impl EditorWindow {
                     } else if in_crop {
                         ed_ref.cancel_crop();
                     } else {
-                        ed_ref.canvas.state.borrow_mut().session.doc.selected = None;
+                        ed_ref.canvas.state.borrow_mut().session.clear_selection();
                         ed_ref.canvas.queue_draw();
+                        ed_ref.sync_status();
                     }
                     return glib::Propagation::Stop;
                 }

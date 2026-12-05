@@ -92,6 +92,10 @@ impl EditorSession {
         tool_edits_shapes(self.tool) && !ann.handles().is_empty()
     }
 
+    pub fn clear_selection(&mut self) -> bool {
+        self.doc.selected.take().is_some()
+    }
+
     pub fn set_tool(&mut self, tool: ToolKind) {
         if matches!(self.drag, DragState::Erasing) {
             self.doc.end_erase_drag();
@@ -319,6 +323,9 @@ impl EditorSession {
                 out.needs_redraw = true;
             }
             ToolKind::Line => {
+                if self.doc.selected.take().is_some() {
+                    out.needs_redraw = true;
+                }
                 self.drag = DragState::Drawing;
                 self.preview = Some(Annotation::Line {
                     start: clamped,
@@ -329,6 +336,9 @@ impl EditorSession {
                 out.needs_redraw = true;
             }
             ToolKind::Arrow => {
+                if self.doc.selected.take().is_some() {
+                    out.needs_redraw = true;
+                }
                 self.drag = DragState::Drawing;
                 self.preview = Some(Annotation::Arrow {
                     start: clamped,
@@ -339,6 +349,9 @@ impl EditorSession {
                 out.needs_redraw = true;
             }
             ToolKind::Rectangle => {
+                if self.doc.selected.take().is_some() {
+                    out.needs_redraw = true;
+                }
                 self.drag = DragState::Drawing;
                 self.preview = Some(Annotation::Rectangle {
                     rect: RectF::from_points(clamped.0, clamped.1, clamped.0, clamped.1),
@@ -350,6 +363,9 @@ impl EditorSession {
                 out.needs_redraw = true;
             }
             ToolKind::Ellipse => {
+                if self.doc.selected.take().is_some() {
+                    out.needs_redraw = true;
+                }
                 self.drag = DragState::Drawing;
                 self.preview = Some(Annotation::Ellipse {
                     rect: RectF::from_points(clamped.0, clamped.1, clamped.0, clamped.1),
@@ -360,6 +376,9 @@ impl EditorSession {
                 out.needs_redraw = true;
             }
             ToolKind::Blur => {
+                if self.doc.selected.take().is_some() {
+                    out.needs_redraw = true;
+                }
                 self.drag = DragState::Drawing;
                 self.preview = Some(Annotation::Blur {
                     rect: RectF::from_points(clamped.0, clamped.1, clamped.0, clamped.1),
@@ -368,6 +387,9 @@ impl EditorSession {
                 out.needs_redraw = true;
             }
             ToolKind::Pixelate => {
+                if self.doc.selected.take().is_some() {
+                    out.needs_redraw = true;
+                }
                 self.drag = DragState::Drawing;
                 self.preview = Some(Annotation::Pixelate {
                     rect: RectF::from_points(clamped.0, clamped.1, clamped.0, clamped.1),

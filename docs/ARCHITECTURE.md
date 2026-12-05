@@ -55,7 +55,7 @@ reasonably possible.
 
 **Drawing**
 - Pen colour + thickness are shared by pen, shapes and text; the Pen and Shapes menus edit the same values and stay in sync (`InkShared`).
-- Shapes, blur and pixelate areas get grab-handles right after drawing; grabbing a handle adjusts instead of drawing a new shape.
+- Shapes, blur and pixelate areas get grab-handles right after drawing; grabbing a handle adjusts instead of drawing a new shape, and clicking elsewhere without dragging (or pressing Enter / Esc) finishes adjusting and hides the handles.
 - Shift: straight pen/highlighter stroke, 15° steps for lines/arrows, square/circle for boxes/ovals.
 - Clicking the active tool again opens its options (as in Windows).
 

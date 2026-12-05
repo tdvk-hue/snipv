@@ -264,3 +264,56 @@ fn clicking_an_existing_label_edits_it_instead_of_stacking_a_new_one() {
     assert!(sess.doc.update_text(0, "  ".to_string()));
     assert!(sess.doc.annotations.is_empty());
 }
+
+#[test]
+fn clicking_elsewhere_or_clearing_dismisses_blur_and_shape_handles() {
+    let mut sess = EditorSession::new(blank_doc(500, 400));
+    sess.set_tool(ToolKind::Blur);
+
+    // Draw a Blur area -> it is selected and shows 4 resize handles.
+    sess.pointer_down((40.0, 40.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((140.0, 120.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.doc.annotations.len(), 1);
+    assert_eq!(sess.doc.selected, Some(0));
+    assert_eq!(sess.visible_handles().len(), 4);
+
+    // Grabbing the bottom-right handle reshapes it and keeps handles visible.
+    let down_h = sess.pointer_down((140.0, 120.0), false, 11.0, 8.0, 1);
+    assert!(down_h.needs_redraw == false); // Reshaping started cleanly
+    sess.pointer_move((180.0, 150.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.doc.selected, Some(0));
+    assert_eq!(sess.visible_handles().len(), 4);
+
+    // Clicking somewhere else (without dragging) finishes resizing and hides handles
+    // without adding a second blur area.
+    let down_away = sess.pointer_down((320.0, 260.0), false, 11.0, 8.0, 1);
+    assert!(down_away.needs_redraw);
+    let up_away = sess.pointer_up();
+    assert!(!up_away.modified);
+    assert_eq!(sess.doc.annotations.len(), 1);
+    assert_eq!(sess.doc.selected, None);
+    assert!(sess.visible_handles().is_empty());
+
+    // Dragging a second Blur area still draws and selects it; clear_selection() (Enter/Esc) hides handles.
+    sess.pointer_down((220.0, 180.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((300.0, 250.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.doc.annotations.len(), 2);
+    assert_eq!(sess.doc.selected, Some(1));
+    assert!(sess.clear_selection());
+    assert!(sess.visible_handles().is_empty());
+    assert!(!sess.clear_selection());
+
+    // Same for Rectangle: clicking outside finishes resizing without creating a dot/box.
+    sess.set_tool(ToolKind::Rectangle);
+    sess.pointer_down((50.0, 200.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((150.0, 280.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.doc.selected, Some(2));
+    sess.pointer_down((380.0, 320.0), false, 11.0, 8.0, 1);
+    assert!(!sess.pointer_up().modified);
+    assert_eq!(sess.doc.annotations.len(), 3);
+    assert!(sess.visible_handles().is_empty());
+}
