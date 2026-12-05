@@ -105,7 +105,7 @@ impl OcrDocument {
                     break;
                 }
                 let gap = next.rect.x - combined.right();
-                if gap > next.rect.h * 1.4 {
+                if gap < -next.rect.h * 0.25 || gap > next.rect.h * 1.4 {
                     break;
                 }
                 total_digits += count_digits(&next.text);
@@ -152,7 +152,7 @@ pub fn parse_tesseract_tsv(tsv: &str) -> OcrDocument {
             continue;
         }
         let conf = cols[10].trim().parse::<f32>().unwrap_or(-1.0);
-        if conf < 15.0 {
+        if !conf.is_finite() || conf < 15.0 {
             continue;
         }
         let Ok(block_num) = cols[2].trim().parse::<i32>() else {
@@ -176,7 +176,13 @@ pub fn parse_tesseract_tsv(tsv: &str) -> OcrDocument {
         let Ok(height) = cols[9].trim().parse::<f64>() else {
             continue;
         };
-        if width < 1.0 || height < 1.0 {
+        if !left.is_finite()
+            || !top.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width < 1.0
+            || height < 1.0
+        {
             continue;
         }
         words.push(OcrWord {
@@ -213,9 +219,37 @@ fn looks_like_email(s: &str) -> bool {
         && !domain.contains(char::is_whitespace)
 }
 
+fn looks_like_date(s: &str) -> bool {
+    for sep in ['-', '.', '/'] {
+        let parts: Vec<&str> = s.split(sep).collect();
+        if parts.len() == 3 {
+            if let (Ok(a), Ok(b), Ok(c)) = (
+                parts[0].parse::<u32>(),
+                parts[1].parse::<u32>(),
+                parts[2].parse::<u32>(),
+            ) {
+                // YYYY-MM-DD / YYYY.MM.DD
+                if parts[0].len() == 4 && (1900..=2100).contains(&a) && (1..=12).contains(&b) && (1..=31).contains(&c) {
+                    return true;
+                }
+                // DD.MM.YYYY / DD-MM-YYYY
+                if parts[2].len() == 4 && (1..=31).contains(&a) && (1..=12).contains(&b) && (1900..=2100).contains(&c) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_ipv4(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
+}
+
 fn is_phone_token(raw: &str) -> bool {
     let s = trim_outer_punct(raw);
-    if s.is_empty() {
+    if s.is_empty() || looks_like_date(s) || looks_like_ipv4(s) {
         return false;
     }
     let digits = count_digits(s);

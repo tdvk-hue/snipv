@@ -35,10 +35,10 @@ fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
-        let out_path = args
-            .get(pos + 1)
-            .expect("usage: --render-preview <png-path> [--dark|--light] [--overlay|--crop|--editor]")
-            .clone();
+        let Some(out_path) = args.get(pos + 1).cloned() else {
+            eprintln!("usage: --render-preview <png-path> [--dark|--light] [--overlay|--crop|--editor]");
+            return glib::ExitCode::FAILURE;
+        };
         let is_dark = !args.iter().any(|a| a == "--light");
         let overlay_mode = args.iter().any(|a| a == "--overlay");
         let video_overlay_mode = args.iter().any(|a| a == "--video-overlay");
@@ -228,6 +228,7 @@ impl SnipVApp {
         let dyn_css = load_css(&dynamic_css(&settings.borrow(), is_dark));
         let shell = ShellBridge::new(app);
         recorder::sweep_stale_recording_files();
+        editor_window::sweep_stale_share_files();
 
         Rc::new(Self {
             app: app.clone(),

@@ -92,7 +92,26 @@ impl SnipSettings {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
+        s.glass_opacity = if s.glass_opacity.is_finite() {
+            s.glass_opacity.clamp(0.45, 0.98)
+        } else {
+            0.78
+        };
+        s.pen_width = if s.pen_width.is_finite() {
+            s.pen_width.clamp(1.0, 64.0)
+        } else {
+            4.0
+        };
+        s.highlighter_width = if s.highlighter_width.is_finite() {
+            s.highlighter_width.clamp(2.0, 96.0)
+        } else {
+            24.0
+        };
+        s.blur_radius = s.blur_radius.clamp(2, 64);
+        s.pixelate_block_size = s.pixelate_block_size.clamp(2, 128);
+        s.snip_border_width = s.snip_border_width.clamp(1, 32);
+        s
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -102,9 +121,19 @@ impl SnipSettings {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(tmp, path)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_file_name(format!("settings.{}.{nanos}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, json) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(())
     }
 

@@ -658,6 +658,8 @@ pub struct VideoReviewBox {
     save_trim_btn: gtk::Button,
     path: RefCell<Option<PathBuf>>,
     trim: Cell<TrimRange>,
+    load_gen: Cell<u64>,
+    exporting: Cell<bool>,
     /// Which end is being dragged: 0 = start, 1 = end, 2 = just scrubbing the playhead.
     grabbed: Cell<u8>,
     drag_origin_x: Cell<f64>,
@@ -740,6 +742,8 @@ impl VideoReviewBox {
             save_trim_btn: btn_save_trim.clone(),
             path: RefCell::new(None),
             trim: Cell::new(TrimRange::full(10.0)),
+            load_gen: Cell::new(0),
+            exporting: Cell::new(false),
             grabbed: Cell::new(2),
             drag_origin_x: Cell::new(0.0),
             notify,
@@ -875,11 +879,33 @@ impl VideoReviewBox {
         }
     }
 
-    pub fn load_file(&self, path: &Path) {
+    pub fn load_file(self: &Rc<Self>, path: &Path) {
+        let next_gen = self.load_gen.get().wrapping_add(1);
+        self.load_gen.set(next_gen);
         *self.path.borrow_mut() = Some(path.to_path_buf());
         self.video.set_file(Some(&gio::File::for_path(path)));
-        self.trim.set(TrimRange::full(probe_duration_secs(path)));
+        self.trim.set(TrimRange::full(10.0));
         self.sync();
+
+        let probe_path = path.to_path_buf();
+        let (tx, rx) = mpsc::channel::<f64>();
+        std::thread::spawn(move || {
+            let _ = tx.send(probe_duration_secs(&probe_path));
+        });
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(30), move || match rx.try_recv() {
+            Ok(dur) => {
+                if let Some(me) = weak.upgrade() {
+                    if me.load_gen.get() == next_gen {
+                        me.trim.set(TrimRange::full(dur));
+                        me.sync();
+                    }
+                }
+                glib::ControlFlow::Break
+            }
+            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+        });
     }
 
     fn time_to_x(&self, secs: f64, width: f64) -> f64 {
@@ -1012,9 +1038,14 @@ impl VideoReviewBox {
     }
 
     fn run_export(self: &Rc<Self>, as_gif: bool) {
+        if self.exporting.get() {
+            (self.notify)("Still saving the previous clip…");
+            return;
+        }
         let Some(src) = self.path.borrow().clone() else {
             return;
         };
+        self.exporting.set(true);
         let tr = self.trim.get();
         let parent = src.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let stem = src
@@ -1055,6 +1086,7 @@ impl VideoReviewBox {
         glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
             Ok(ok) => {
                 if let Some(me) = weak.upgrade() {
+                    me.exporting.set(false);
                     if ok {
                         let name = out.file_name().and_then(|s| s.to_str()).unwrap_or("clip");
                         (me.notify)(&format!("Saved {name}"));
@@ -1067,7 +1099,12 @@ impl VideoReviewBox {
                 glib::ControlFlow::Break
             }
             Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(me) = weak.upgrade() {
+                    me.exporting.set(false);
+                }
+                glib::ControlFlow::Break
+            }
         });
     }
 }

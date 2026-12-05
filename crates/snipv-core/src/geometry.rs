@@ -39,9 +39,9 @@ impl WindowRect {
 
     pub fn contains(&self, px: f64, py: f64) -> bool {
         px >= self.x as f64
-            && px < (self.x + self.w) as f64
+            && px < self.x as f64 + self.w as f64
             && py >= self.y as f64
-            && py < (self.y + self.h) as f64
+            && py < self.y as f64 + self.h as f64
     }
 }
 
@@ -146,18 +146,22 @@ pub fn apply_crop_drag(
     img_w: u32,
     img_h: u32,
 ) -> RectI {
-    let min_w = MIN_CROP_SIZE.min(img_w as i32);
-    let min_h = MIN_CROP_SIZE.min(img_h as i32);
+    let bound_w = img_w.min(i32::MAX as u32) as i32;
+    let bound_h = img_h.min(i32::MAX as u32) as i32;
+    let min_w = MIN_CROP_SIZE.min(bound_w);
+    let min_h = MIN_CROP_SIZE.min(bound_h);
 
     if handle == CropHandle::Move {
-        let nx = start_crop
-            .x
-            .saturating_add(dx)
-            .clamp(0, (img_w as i32 - start_crop.w).max(0));
-        let ny = start_crop
-            .y
-            .saturating_add(dy)
-            .clamp(0, (img_h as i32 - start_crop.h).max(0));
+        let nx = clamp_safe(
+            start_crop.x.saturating_add(dx),
+            0,
+            bound_w.saturating_sub(start_crop.w).max(0),
+        );
+        let ny = clamp_safe(
+            start_crop.y.saturating_add(dy),
+            0,
+            bound_h.saturating_sub(start_crop.h).max(0),
+        );
         return RectI::new(nx, ny, start_crop.w, start_crop.h);
     }
 
@@ -168,37 +172,42 @@ pub fn apply_crop_drag(
 
     match handle {
         CropHandle::Nw => {
-            left = clamp_safe(left + dx, 0, right - min_w);
-            top = clamp_safe(top + dy, 0, bottom - min_h);
+            left = clamp_safe(left.saturating_add(dx), 0, right.saturating_sub(min_w));
+            top = clamp_safe(top.saturating_add(dy), 0, bottom.saturating_sub(min_h));
         }
         CropHandle::N => {
-            top = clamp_safe(top + dy, 0, bottom - min_h);
+            top = clamp_safe(top.saturating_add(dy), 0, bottom.saturating_sub(min_h));
         }
         CropHandle::Ne => {
-            right = clamp_safe(right + dx, left + min_w, img_w as i32);
-            top = clamp_safe(top + dy, 0, bottom - min_h);
+            right = clamp_safe(right.saturating_add(dx), left.saturating_add(min_w), bound_w);
+            top = clamp_safe(top.saturating_add(dy), 0, bottom.saturating_sub(min_h));
         }
         CropHandle::E => {
-            right = clamp_safe(right + dx, left + min_w, img_w as i32);
+            right = clamp_safe(right.saturating_add(dx), left.saturating_add(min_w), bound_w);
         }
         CropHandle::Se => {
-            right = clamp_safe(right + dx, left + min_w, img_w as i32);
-            bottom = clamp_safe(bottom + dy, top + min_h, img_h as i32);
+            right = clamp_safe(right.saturating_add(dx), left.saturating_add(min_w), bound_w);
+            bottom = clamp_safe(bottom.saturating_add(dy), top.saturating_add(min_h), bound_h);
         }
         CropHandle::S => {
-            bottom = clamp_safe(bottom + dy, top + min_h, img_h as i32);
+            bottom = clamp_safe(bottom.saturating_add(dy), top.saturating_add(min_h), bound_h);
         }
         CropHandle::Sw => {
-            left = clamp_safe(left + dx, 0, right - min_w);
-            bottom = clamp_safe(bottom + dy, top + min_h, img_h as i32);
+            left = clamp_safe(left.saturating_add(dx), 0, right.saturating_sub(min_w));
+            bottom = clamp_safe(bottom.saturating_add(dy), top.saturating_add(min_h), bound_h);
         }
         CropHandle::W => {
-            left = clamp_safe(left + dx, 0, right - min_w);
+            left = clamp_safe(left.saturating_add(dx), 0, right.saturating_sub(min_w));
         }
         CropHandle::Move | CropHandle::None => {}
     }
 
-    RectI::new(left, top, right - left, bottom - top)
+    RectI::new(
+        left,
+        top,
+        right.saturating_sub(left).max(0),
+        bottom.saturating_sub(top).max(0),
+    )
 }
 
 /// Snaps a line or arrow endpoint to 15-degree increments when `Shift` is held.

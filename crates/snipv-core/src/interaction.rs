@@ -93,6 +93,17 @@ impl EditorSession {
     }
 
     pub fn set_tool(&mut self, tool: ToolKind) {
+        if matches!(self.drag, DragState::Erasing) {
+            self.doc.end_erase_drag();
+        } else if matches!(self.drag, DragState::Moving { .. } | DragState::Reshaping { .. }) {
+            self.doc.end_move_selected();
+        }
+        self.drag = DragState::None;
+        self.preview = None;
+        self.did_mutate = false;
+        self.shift_straight_latched = false;
+        self.freehand_started_free = false;
+
         if self.tool == ToolKind::Crop && tool != ToolKind::Crop {
             self.cancel_crop_mode();
         }
@@ -168,9 +179,11 @@ impl EditorSession {
     }
 
     pub fn clamp_pt(&self, pt: (f64, f64)) -> (f64, f64) {
+        let x = if pt.0.is_finite() { pt.0 } else { 0.0 };
+        let y = if pt.1.is_finite() { pt.1 } else { 0.0 };
         (
-            pt.0.clamp(0.0, self.doc.width() as f64),
-            pt.1.clamp(0.0, self.doc.height() as f64),
+            x.clamp(0.0, self.doc.width() as f64),
+            y.clamp(0.0, self.doc.height() as f64),
         )
     }
 
@@ -184,10 +197,16 @@ impl EditorSession {
         hit_tol: f64,
         click_count: i32,
     ) -> PointerEventResult {
+        if matches!(self.drag, DragState::Erasing) {
+            self.doc.end_erase_drag();
+        } else if matches!(self.drag, DragState::Moving { .. } | DragState::Reshaping { .. }) {
+            self.doc.end_move_selected();
+        }
         let mut out = PointerEventResult::default();
         let clamped = self.clamp_pt(img_pt);
         self.drag_origin = clamped;
         self.drag = DragState::None;
+        self.preview = None;
         self.did_mutate = false;
         self.shift_straight_latched = false;
         self.freehand_started_free = false;
@@ -369,6 +388,9 @@ impl EditorSession {
         let mut out = PointerEventResult::default();
         let curr_img = self.clamp_pt(img_pt);
 
+        let max_w = self.doc.width() as f64;
+        let max_h = self.doc.height() as f64;
+
         match self.drag {
             DragState::Reshaping { handle, anchor } => {
                 let is_line = self
@@ -376,12 +398,11 @@ impl EditorSession {
                     .selected
                     .and_then(|i| self.doc.annotations.get(i))
                     .is_some_and(|a| a.handles().len() == 2);
-                let raw_to = match (shift_held, is_line) {
-                    (true, true) => constrain_shift_line(anchor, curr_img),
-                    (true, false) => constrain_shift_rect(anchor, curr_img),
+                let to = match (shift_held, is_line) {
+                    (true, true) => self.clamp_pt(constrain_shift_line(anchor, curr_img)),
+                    (true, false) => constrain_shift_rect_in_bounds(anchor, curr_img, max_w, max_h),
                     (false, _) => curr_img,
                 };
-                let to = self.clamp_pt(raw_to);
                 if self.doc.reshape_selected(handle, anchor, to) {
                     self.did_mutate = true;
                     out.needs_redraw = true;
@@ -460,17 +481,11 @@ impl EditorSession {
                 | Annotation::Blur { rect, .. }
                 | Annotation::Pixelate { rect, .. } => {
                     let target = if shift_held {
-                        constrain_shift_rect(start_img, curr_img)
+                        constrain_shift_rect_in_bounds(start_img, curr_img, max_w, max_h)
                     } else {
                         curr_img
                     };
-                    let clamped_target = (target.0.clamp(0.0, max_w), target.1.clamp(0.0, max_h));
-                    *rect = RectF::from_points(
-                        start_img.0,
-                        start_img.1,
-                        clamped_target.0,
-                        clamped_target.1,
-                    );
+                    *rect = RectF::from_points(start_img.0, start_img.1, target.0, target.1);
                 }
                 _ => {}
             }
@@ -483,6 +498,8 @@ impl EditorSession {
         let mut out = PointerEventResult::default();
         if matches!(self.drag, DragState::Erasing) {
             self.doc.end_erase_drag();
+        } else if matches!(self.drag, DragState::Moving { .. } | DragState::Reshaping { .. }) {
+            self.doc.end_move_selected();
         }
         self.drag = DragState::None;
         self.shift_straight_latched = false;
@@ -547,6 +564,31 @@ impl EditorSession {
         let base_changed = self.doc.base_rev() != rev;
         (changed, base_changed, false)
     }
+}
+
+fn constrain_shift_rect_in_bounds(
+    anchor: (f64, f64),
+    curr: (f64, f64),
+    max_w: f64,
+    max_h: f64,
+) -> (f64, f64) {
+    let raw = constrain_shift_rect(anchor, curr);
+    let dx = raw.0 - anchor.0;
+    let dy = raw.1 - anchor.1;
+    let sx = if dx >= 0.0 { 1.0 } else { -1.0 };
+    let sy = if dy >= 0.0 { 1.0 } else { -1.0 };
+    let avail_x = if sx > 0.0 {
+        (max_w - anchor.0).max(0.0)
+    } else {
+        anchor.0.max(0.0)
+    };
+    let avail_y = if sy > 0.0 {
+        (max_h - anchor.1).max(0.0)
+    } else {
+        anchor.1.max(0.0)
+    };
+    let side = dx.abs().max(dy.abs()).min(avail_x).min(avail_y);
+    (anchor.0 + side * sx, anchor.1 + side * sy)
 }
 
 /// Tools in which the handles of the selected shape can be grabbed to adjust it.

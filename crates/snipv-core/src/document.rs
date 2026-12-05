@@ -20,6 +20,13 @@ pub struct DocSnapshot {
     pub next_step: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchUndo {
+    Inactive,
+    Pending,
+    Recorded,
+}
+
 /// Active screenshot document in SnipV's editor.
 #[derive(Debug, Clone)]
 pub struct SnipDocument {
@@ -30,10 +37,10 @@ pub struct SnipDocument {
     /// Changes every time the base pixels are replaced (new snip, crop, undo/redo),
     /// so the UI can cache expensive per-image work between redraws.
     base_rev: u64,
-    /// A selected item was grabbed but has not actually moved yet.
-    move_pending: bool,
-    /// An eraser drag has started, so multiple erased strokes share one undo step.
-    erase_pending: bool,
+    /// Multi-event move/reshape batch undo state.
+    move_batch: BatchUndo,
+    /// Continuous eraser drag batch undo state.
+    erase_batch: BatchUndo,
     undo_stack: Vec<DocSnapshot>,
     redo_stack: Vec<DocSnapshot>,
 }
@@ -48,8 +55,8 @@ impl SnipDocument {
             selected: None,
             next_step: 1,
             base_rev: next_base_rev(),
-            move_pending: false,
-            erase_pending: false,
+            move_batch: BatchUndo::Inactive,
+            erase_batch: BatchUndo::Inactive,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -95,8 +102,8 @@ impl SnipDocument {
     fn restore(&mut self, snap: DocSnapshot) {
         self.base = snap.base;
         self.base_rev = snap.base_rev;
-        self.move_pending = false;
-        self.erase_pending = false;
+        self.move_batch = BatchUndo::Inactive;
+        self.erase_batch = BatchUndo::Inactive;
         self.annotations = snap.annotations;
         self.next_step = snap.next_step;
         self.selected = None;
@@ -105,7 +112,7 @@ impl SnipDocument {
     pub fn push_annotation(&mut self, ann: Annotation) {
         self.push_undo();
         if let Annotation::StepNumber { number, .. } = &ann {
-            self.next_step = (*number + 1).max(self.next_step);
+            self.next_step = number.saturating_add(1).max(self.next_step);
         }
         self.annotations.push(ann);
         self.selected = Some(self.annotations.len() - 1);
@@ -118,7 +125,7 @@ impl SnipDocument {
         self.push_undo();
         for ann in items {
             if let Annotation::StepNumber { number, .. } = &ann {
-                self.next_step = (*number + 1).max(self.next_step);
+                self.next_step = number.saturating_add(1).max(self.next_step);
             }
             self.annotations.push(ann);
         }
@@ -142,10 +149,11 @@ impl SnipDocument {
     }
 
     pub fn begin_erase_drag(&mut self) {
-        self.erase_pending = true;
+        self.erase_batch = BatchUndo::Pending;
     }
 
     /// Erases during a continuous drag, grouping all removed items into ONE undo step.
+    /// If called without `begin_erase_drag`, still records an undo snapshot cleanly.
     pub fn erase_at_in_drag(&mut self, pt: (f64, f64), tolerance: f64) -> bool {
         let Some(idx) = self
             .annotations
@@ -154,9 +162,15 @@ impl SnipDocument {
         else {
             return false;
         };
-        if self.erase_pending {
-            self.erase_pending = false;
-            self.push_undo();
+        match self.erase_batch {
+            BatchUndo::Pending => {
+                self.erase_batch = BatchUndo::Recorded;
+                self.push_undo();
+            }
+            BatchUndo::Inactive => {
+                self.push_undo();
+            }
+            BatchUndo::Recorded => {}
         }
         self.annotations.remove(idx);
         self.selected = None;
@@ -164,7 +178,7 @@ impl SnipDocument {
     }
 
     pub fn end_erase_drag(&mut self) {
-        self.erase_pending = false;
+        self.erase_batch = BatchUndo::Inactive;
     }
 
     pub fn erase_all_ink(&mut self) -> bool {
@@ -202,8 +216,17 @@ impl SnipDocument {
     /// Begins a move of the selected item. The undo step is only recorded once the item
     /// really moves, so simply clicking something never adds an empty step to Ctrl+Z.
     pub fn begin_move_selected(&mut self) -> bool {
-        self.move_pending = self.selected.is_some_and(|i| i < self.annotations.len());
-        self.move_pending
+        let valid = self.selected.is_some_and(|i| i < self.annotations.len());
+        self.move_batch = if valid {
+            BatchUndo::Pending
+        } else {
+            BatchUndo::Inactive
+        };
+        valid
+    }
+
+    pub fn end_move_selected(&mut self) {
+        self.move_batch = BatchUndo::Inactive;
     }
 
     /// Returns `true` if the selected item moved.
@@ -214,9 +237,13 @@ impl SnipDocument {
         let Some(idx) = self.selected.filter(|i| *i < self.annotations.len()) else {
             return false;
         };
-        if self.move_pending {
-            self.move_pending = false;
-            self.push_undo();
+        match self.move_batch {
+            BatchUndo::Pending => {
+                self.move_batch = BatchUndo::Recorded;
+                self.push_undo();
+            }
+            BatchUndo::Inactive => self.push_undo(),
+            BatchUndo::Recorded => {}
         }
         self.annotations[idx].translate(dx, dy);
         true
@@ -232,9 +259,13 @@ impl SnipDocument {
         if !next.reshape(handle, anchor, to) || next == self.annotations[idx] {
             return false;
         }
-        if self.move_pending {
-            self.move_pending = false;
-            self.push_undo();
+        match self.move_batch {
+            BatchUndo::Pending => {
+                self.move_batch = BatchUndo::Recorded;
+                self.push_undo();
+            }
+            BatchUndo::Inactive => self.push_undo(),
+            BatchUndo::Recorded => {}
         }
         self.annotations[idx] = next;
         true

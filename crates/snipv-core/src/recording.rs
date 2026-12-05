@@ -30,24 +30,38 @@ pub fn stage_rect_to_logical(
     stage_w: u32,
     stage_h: u32,
 ) -> RecordArea {
-    let scale = stage_scale.max(0.25);
-    let max_lw = ((stage_w as f64) / scale).floor().max(16.0) as i32;
-    let max_lh = ((stage_h as f64) / scale).floor().max(16.0) as i32;
+    let scale = if stage_scale.is_finite() {
+        stage_scale.max(0.25)
+    } else {
+        1.0
+    };
+    let max_lw = ((stage_w as f64) / scale)
+        .floor()
+        .clamp(2.0, i32::MAX as f64) as i32;
+    let max_lh = ((stage_h as f64) / scale)
+        .floor()
+        .clamp(2.0, i32::MAX as f64) as i32;
+    let min_w = 16.min(max_lw);
+    let min_h = 16.min(max_lh);
 
-    let lx = ((rect.x as f64) / scale).floor().clamp(0.0, (max_lw - 16) as f64) as i32;
-    let ly = ((rect.y as f64) / scale).floor().clamp(0.0, (max_lh - 16) as f64) as i32;
-    let raw_w = ((rect.w as f64) / scale).round() as i32;
-    let raw_h = ((rect.h as f64) / scale).round() as i32;
+    let lx = ((rect.x as f64) / scale)
+        .floor()
+        .clamp(0.0, (max_lw - min_w) as f64) as i32;
+    let ly = ((rect.y as f64) / scale)
+        .floor()
+        .clamp(0.0, (max_lh - min_h) as f64) as i32;
+    let raw_w = ((rect.w as f64) / scale).round().clamp(0.0, max_lw as f64) as i32;
+    let raw_h = ((rect.h as f64) / scale).round().clamp(0.0, max_lh as f64) as i32;
 
-    let avail_w = (max_lw - lx).max(16);
-    let avail_h = (max_lh - ly).max(16);
-    let mut w = raw_w.clamp(16, avail_w);
-    let mut h = raw_h.clamp(16, avail_h);
+    let avail_w = (max_lw - lx).max(min_w);
+    let avail_h = (max_lh - ly).max(min_h);
+    let mut w = raw_w.clamp(min_w, avail_w);
+    let mut h = raw_h.clamp(min_h, avail_h);
     // H.264 / VAAPI encoders require even dimensions
-    if w > 16 && w % 2 != 0 {
+    if w > 2 && w % 2 != 0 {
         w -= 1;
     }
-    if h > 16 && h % 2 != 0 {
+    if h > 2 && h % 2 != 0 {
         h -= 1;
     }
 
@@ -68,7 +82,11 @@ pub struct TrimRange {
 
 impl TrimRange {
     pub fn full(duration_secs: f64) -> Self {
-        let d = duration_secs.max(0.2);
+        let d = if duration_secs.is_finite() {
+            duration_secs.max(0.2)
+        } else {
+            10.0
+        };
         Self {
             start_secs: 0.0,
             end_secs: d,
@@ -77,10 +95,16 @@ impl TrimRange {
     }
 
     pub fn set_start(&mut self, s: f64) {
+        if !s.is_finite() {
+            return;
+        }
         self.start_secs = s.clamp(0.0, (self.end_secs - 0.2).max(0.0));
     }
 
     pub fn set_end(&mut self, e: f64) {
+        if !e.is_finite() {
+            return;
+        }
         self.end_secs = e.clamp((self.start_secs + 0.2).min(self.duration_secs), self.duration_secs);
     }
 
@@ -126,6 +150,14 @@ impl AudioTrack {
     }
 }
 
+fn safe_ffmpeg_path(path: &str) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_string()
+    }
+}
+
 /// Builds `ffmpeg` arguments to add the recorded sound (system and/or microphone) to the
 /// silent screen video. The picture is copied untouched; sound is encoded with `audio_codec`
 /// (`"aac"` for MP4, `"libopus"` for WebM) and shifted by each track's start offset.
@@ -135,13 +167,13 @@ pub fn ffmpeg_mux_tracks(
     out_path: &str,
     audio_codec: &str,
 ) -> Vec<String> {
-    let mut args: Vec<String> = vec!["-y".into(), "-i".into(), video_path.into()];
+    let mut args: Vec<String> = vec!["-y".into(), "-i".into(), safe_ffmpeg_path(video_path)];
     for t in tracks.iter().take(2) {
         args.extend([
             "-itsoffset".into(),
             format!("{:.3}", t.start_offset_secs),
             "-i".into(),
-            t.path.clone(),
+            safe_ffmpeg_path(&t.path),
         ]);
     }
     match tracks.len().min(2) {
@@ -172,7 +204,7 @@ pub fn ffmpeg_mux_tracks(
     if out_path.ends_with(".mp4") {
         args.extend(["-movflags".into(), "+faststart".into()]);
     }
-    args.push(out_path.into());
+    args.push(safe_ffmpeg_path(out_path));
     args
 }
 
@@ -199,10 +231,31 @@ pub fn unique_file_name(stem: &str, ext: &str, taken: impl Fn(&str) -> bool) -> 
     if !taken(&first) {
         return first;
     }
-    (2..10_000)
+    if let Some(c) = (2..10_000)
         .map(|n| format!("{stem}-{n}.{ext}"))
         .find(|c| !taken(c))
-        .unwrap_or(first)
+    {
+        return c;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(10_000);
+    format!("{stem}-{nanos}.{ext}")
+}
+
+fn sanitize_trim_bounds(start_secs: f64, end_secs: f64) -> (f64, f64) {
+    let start = if start_secs.is_finite() {
+        start_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let end = if end_secs.is_finite() {
+        end_secs.max(start)
+    } else {
+        start
+    };
+    (start, (end - start).max(0.2))
 }
 
 /// Builds `ffmpeg` arguments to trim `src_mp4` cleanly to `[start_secs, end_secs]`.
@@ -212,13 +265,13 @@ pub fn ffmpeg_trim_args(
     end_secs: f64,
     out_mp4: &str,
 ) -> Vec<String> {
-    let dur = (end_secs - start_secs).max(0.2);
+    let (start, dur) = sanitize_trim_bounds(start_secs, end_secs);
     vec![
         "-y".into(),
         "-ss".into(),
-        format!("{start_secs:.3}"),
+        format!("{start:.3}"),
         "-i".into(),
-        src_mp4.into(),
+        safe_ffmpeg_path(src_mp4),
         "-t".into(),
         format!("{dur:.3}"),
         "-c:v".into(),
@@ -231,7 +284,7 @@ pub fn ffmpeg_trim_args(
         "aac".into(),
         "-movflags".into(),
         "+faststart".into(),
-        out_mp4.into(),
+        safe_ffmpeg_path(out_mp4),
     ]
 }
 
@@ -242,19 +295,19 @@ pub fn ffmpeg_gif_args(
     end_secs: f64,
     out_gif: &str,
 ) -> Vec<String> {
-    let dur = (end_secs - start_secs).max(0.2);
+    let (start, dur) = sanitize_trim_bounds(start_secs, end_secs);
     vec![
         "-y".into(),
         "-ss".into(),
-        format!("{start_secs:.3}"),
+        format!("{start:.3}"),
         "-t".into(),
         format!("{dur:.3}"),
         "-i".into(),
-        src_mp4.into(),
+        safe_ffmpeg_path(src_mp4),
         "-vf".into(),
         "fps=15,scale=min(1280\\,iw):-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3".into(),
         "-loop".into(),
         "0".into(),
-        out_gif.into(),
+        safe_ffmpeg_path(out_gif),
     ]
 }

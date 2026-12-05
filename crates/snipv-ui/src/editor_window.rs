@@ -18,6 +18,8 @@ use snipv_core::{
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type EditorWeak = Rc<RefCell<Option<std::rc::Weak<EditorWindow>>>>;
 
@@ -98,6 +100,8 @@ pub struct EditorWindow {
     toast_rev: gtk::Revealer,
     toast_gen: Rc<Cell<u64>>,
     copy_debounce: Rc<RefCell<Option<glib::SourceId>>>,
+    copy_gen: Arc<AtomicU64>,
+    ocr_gen: Rc<Cell<u64>>,
     /// (tools that light this control up, the control)
     tool_marks: Rc<RefCell<Vec<(Vec<ToolKind>, gtk::Widget)>>>,
     shape_icon: IconView,
@@ -231,6 +235,8 @@ impl EditorWindow {
 
         let toast_gen = Rc::new(Cell::new(0u64));
         let copy_debounce: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
+        let copy_gen = Arc::new(AtomicU64::new(0));
+        let ocr_gen = Rc::new(Cell::new(0u64));
 
         // Canvas callbacks are wired to the editor through a late-bound weak reference
         let editor_weak: EditorWeak = Rc::default();
@@ -398,6 +404,8 @@ impl EditorWindow {
             toast_rev,
             toast_gen,
             copy_debounce,
+            copy_gen,
+            ocr_gen,
             tool_marks,
             shape_icon,
             redact_icon,
@@ -665,6 +673,10 @@ impl EditorWindow {
     fn show_picture(&self, buf: RgbaBuffer) {
         self.video_review.pause();
         self.close_text_actions();
+        self.copy_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(id) = self.copy_debounce.borrow_mut().take() {
+            id.remove();
+        }
         self.photo_strip.set_visible(true);
         for w in &self.photo_actions {
             w.set_visible(true);
@@ -769,6 +781,7 @@ impl EditorWindow {
         };
         let dir = runtime_dir().join("share");
         let _ = std::fs::create_dir_all(&dir);
+        sweep_stale_share_files();
         let name = Local::now().format("Snippit_%Y-%m-%d_%H-%M-%S.png").to_string();
         let path = dir.join(name);
         if std::fs::write(&path, png).is_err() {
@@ -1005,6 +1018,10 @@ impl EditorWindow {
     }
 
     fn copy_quiet(&self) -> bool {
+        self.copy_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(id) = self.copy_debounce.borrow_mut().take() {
+            id.remove();
+        }
         let doc = self.canvas.state.borrow().session.doc.clone();
         let border = self.border_style();
         match export_document_png_bytes(&doc, border) {
@@ -1025,10 +1042,13 @@ impl EditorWindow {
         if let Some(id) = self.copy_debounce.borrow_mut().take() {
             id.remove();
         }
+        let expected_gen = self.copy_gen.fetch_add(1, Ordering::AcqRel) + 1;
         arm_auto_copy(
             Rc::clone(&self.canvas),
             self.shell.clone(),
             Rc::clone(&self.copy_debounce),
+            Arc::clone(&self.copy_gen),
+            expected_gen,
             self.border_style(),
         );
     }
@@ -1106,6 +1126,8 @@ impl EditorWindow {
         }
 
         self.text_status_lbl.set_text("Reading text…");
+        let ocr_gen = self.ocr_gen.get().wrapping_add(1);
+        self.ocr_gen.set(ocr_gen);
         let doc = self.canvas.state.borrow().session.doc.clone();
         let picture_rev = doc.base_rev();
         let (tx, rx) = std::sync::mpsc::channel::<Result<OcrDocument, String>>();
@@ -1122,6 +1144,9 @@ impl EditorWindow {
                 }
             };
             if let Some(ed) = ed_weak.upgrade() {
+                if ed.ocr_gen.get() != ocr_gen {
+                    return glib::ControlFlow::Break;
+                }
                 // A new snip or a crop arrived while reading: these words belong to the
                 // old picture, so drop them instead of drawing them in the wrong places.
                 let same_picture =
@@ -1149,6 +1174,7 @@ impl EditorWindow {
     }
 
     pub fn close_text_actions(&self) {
+        self.ocr_gen.set(self.ocr_gen.get().wrapping_add(1));
         if !self.text_bar.is_visible() && self.canvas.state.borrow().ocr.is_none() {
             return;
         }
@@ -1323,30 +1349,62 @@ fn arm_auto_copy(
     canvas: Rc<EditorCanvas>,
     shell: ShellBridge,
     slot: Rc<RefCell<Option<glib::SourceId>>>,
+    copy_gen: Arc<AtomicU64>,
+    expected_gen: u64,
     border: Option<BorderStyle>,
 ) {
     let slot_c = Rc::clone(&slot);
+    let gen_ref = Arc::clone(&copy_gen);
     let id = glib::timeout_add_local_once(std::time::Duration::from_millis(450), move || {
         *slot_c.borrow_mut() = None;
+        if gen_ref.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
         let doc = {
             let s = canvas.state.borrow();
             if s.is_drawing() {
                 drop(s);
-                arm_auto_copy(canvas, shell, slot_c, border);
+                arm_auto_copy(canvas, shell, slot_c, gen_ref, expected_gen, border);
                 return;
             }
             s.session.doc.clone()
         };
         // Encode PNG off the main thread so 4K captures never stall drawing
         std::thread::spawn(move || {
+            if gen_ref.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
             if let Ok(png) = export_document_png_bytes(&doc, border) {
+                if gen_ref.load(Ordering::Acquire) != expected_gen {
+                    return;
+                }
                 glib::MainContext::default().invoke(move || {
-                    shell.copy_png_bytes(&png);
+                    if gen_ref.load(Ordering::Acquire) == expected_gen {
+                        shell.copy_png_bytes(&png);
+                    }
                 });
             }
         });
     });
     *slot.borrow_mut() = Some(id);
+}
+
+/// Removes temporary share PNGs older than 10 minutes from runtime storage.
+pub fn sweep_stale_share_files() {
+    let Ok(entries) = std::fs::read_dir(runtime_dir().join("share")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(600));
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn show_toast_parts(
@@ -1732,15 +1790,16 @@ fn run_tesseract_on_doc(doc: &SnipDocument) -> Result<OcrDocument, String> {
         .args(["-l", "nor+eng", "--psm", "3", "tsv"])
         .output();
     let out = match out {
-        Ok(o) if o.status.success() => o,
+        Ok(o) if o.status.success() => Ok(o),
         _ => std::process::Command::new("tesseract")
             .arg(&tmp)
             .arg("stdout")
             .args(["-l", "eng", "--psm", "3", "tsv"])
             .output()
-            .map_err(|e| format!("Could not run text recognition: {e}"))?,
+            .map_err(|e| format!("Could not run text recognition: {e}")),
     };
     let _ = std::fs::remove_file(&tmp);
+    let out = out?;
     if !out.status.success() {
         return Err("Text recognition failed".to_string());
     }

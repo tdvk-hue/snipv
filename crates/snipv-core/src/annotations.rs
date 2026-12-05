@@ -22,7 +22,7 @@ impl Color {
 
     pub fn from_hex(hex: &str) -> Option<Self> {
         let h = hex.trim().trim_start_matches('#');
-        if h.len() != 6 && h.len() != 8 {
+        if !h.is_ascii() || (h.len() != 6 && h.len() != 8) {
             return None;
         }
         let r = u8::from_str_radix(&h[0..2], 16).ok()? as f64 / 255.0;

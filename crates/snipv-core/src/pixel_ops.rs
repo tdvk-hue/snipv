@@ -16,15 +16,21 @@ impl RectI {
 
     /// Creates a normalized positive-width/height rectangle from any two corners.
     pub fn from_points(x0: f64, y0: f64, x1: f64, y1: f64) -> Self {
-        let min_x = x0.min(x1).floor() as i32;
-        let min_y = y0.min(y1).floor() as i32;
-        let max_x = x0.max(x1).ceil() as i32;
-        let max_y = y0.max(y1).ceil() as i32;
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return Self::new(0, 0, 0, 0);
+        }
+        let clamp_i32 = |v: f64| -> i32 {
+            v.clamp(i32::MIN as f64, i32::MAX as f64) as i32
+        };
+        let min_x = clamp_i32(x0.min(x1).floor());
+        let min_y = clamp_i32(y0.min(y1).floor());
+        let max_x = clamp_i32(x0.max(x1).ceil());
+        let max_y = clamp_i32(y0.max(y1).ceil());
         Self {
             x: min_x,
             y: min_y,
-            w: (max_x - min_x).max(0),
-            h: (max_y - min_y).max(0),
+            w: max_x.saturating_sub(min_x).max(0),
+            h: max_y.saturating_sub(min_y).max(0),
         }
     }
 
@@ -159,10 +165,16 @@ pub fn freeform_mask_crop(buf: &RgbaBuffer, polygon: &[(f64, f64)]) -> Option<(R
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for &(px, py) in polygon {
+        if !px.is_finite() || !py.is_finite() {
+            continue;
+        }
         min_x = min_x.min(px);
         min_y = min_y.min(py);
         max_x = max_x.max(px);
         max_y = max_y.max(py);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return None;
     }
     let bbox = RectI::from_points(min_x, min_y, max_x, max_y).clamp_to(buf.width, buf.height);
     if bbox.w < 2 || bbox.h < 2 {
@@ -304,10 +316,11 @@ fn box_blur_vertical(src: &[u8], dst: &mut [u8], w: usize, h: usize, rad: usize)
 /// Applies mosaic pixelation censorship inside `rect`.
 pub fn pixelate_region(buf: &mut RgbaBuffer, rect: RectI, block_size: u32) {
     let r = rect.clamp_to(buf.width, buf.height);
-    let bs = block_size.max(2) as i32;
     if r.is_empty() {
         return;
     }
+    let max_dim = r.w.max(r.h).max(2) as u32;
+    let bs = block_size.clamp(2, max_dim) as i32;
     let mut by = r.y;
     while by < r.bottom() {
         let bh = (r.bottom() - by).min(bs);
@@ -315,7 +328,7 @@ pub fn pixelate_region(buf: &mut RgbaBuffer, rect: RectI, block_size: u32) {
         while bx < r.right() {
             let bw = (r.right() - bx).min(bs);
             let mut sum = [0u64; 4];
-            let count = (bw * bh) as u64;
+            let count = (bw as u64) * (bh as u64);
             for y in by..(by + bh) {
                 for x in bx..(bx + bw) {
                     let px = buf.pixel(x as u32, y as u32);
@@ -335,9 +348,9 @@ pub fn pixelate_region(buf: &mut RgbaBuffer, rect: RectI, block_size: u32) {
                     buf.set_pixel(x as u32, y as u32, avg);
                 }
             }
-            bx += bs;
+            bx = bx.saturating_add(bs);
         }
-        by += bs;
+        by = by.saturating_add(bs);
     }
 }
 
