@@ -34,6 +34,7 @@ fn main() -> glib::ExitCode {
         let is_dark = !args.iter().any(|a| a == "--light");
         let overlay_mode = args.iter().any(|a| a == "--overlay");
         let crop_mode = args.iter().any(|a| a == "--crop");
+        let text_actions_mode = args.iter().any(|a| a == "--text-actions");
         // `--menu pen|highlighter|shapes|hide|eraser|more` also opens that menu in the picture
         let menu = args
             .iter()
@@ -46,7 +47,15 @@ fn main() -> glib::ExitCode {
             .position(|a| a == "--tool")
             .and_then(|i| args.get(i + 1))
             .cloned();
-        return render_preview_png(&out_path, is_dark, overlay_mode, crop_mode, menu, tool);
+        return render_preview_png(
+            &out_path,
+            is_dark,
+            overlay_mode,
+            crop_mode,
+            text_actions_mode,
+            menu,
+            tool,
+        );
     }
 
     let background = args.iter().any(|a| a == "--background");
@@ -337,6 +346,7 @@ fn render_preview_png(
     is_dark: bool,
     overlay_mode: bool,
     crop_mode: bool,
+    text_actions_mode: bool,
     menu: Option<String>,
     tool: Option<String>,
 ) -> glib::ExitCode {
@@ -384,6 +394,9 @@ fn render_preview_png(
             if let Some(cr) = crop_rect {
                 ed.set_crop_rect(cr);
             }
+        }
+        if text_actions_mode {
+            ed.show_sample_text_actions();
         }
         match tool.as_deref() {
             Some("v") => {

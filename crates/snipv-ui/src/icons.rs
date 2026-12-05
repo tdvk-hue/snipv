@@ -48,6 +48,7 @@ pub enum Icon {
     NoFill,
     Share,
     Image,
+    TextScan,
 }
 
 /// A small icon widget whose glyph (and optional colour bar) can be swapped at runtime.
@@ -490,6 +491,16 @@ pub fn draw_icon(cr: &cairo::Context, kind: Icon) {
             dot(cr, 7.2, 7.8, 1.3);
             let _ = cr.fill();
             poly(cr, &[(4.2, 14.6), (8.6, 10.2), (11.6, 13.0), (13.4, 11.2), (16.0, 14.6)], false);
+            let _ = cr.stroke();
+        }
+        Icon::TextScan => {
+            poly(cr, &[(3.6, 6.8), (3.6, 3.6), (6.8, 3.6)], false);
+            poly(cr, &[(13.2, 3.6), (16.4, 3.6), (16.4, 6.8)], false);
+            poly(cr, &[(16.4, 13.2), (16.4, 16.4), (13.2, 16.4)], false);
+            poly(cr, &[(6.8, 16.4), (3.6, 16.4), (3.6, 13.2)], false);
+            poly(cr, &[(6.4, 7.6), (13.6, 7.6)], false);
+            poly(cr, &[(6.4, 10.2), (13.6, 10.2)], false);
+            poly(cr, &[(6.4, 12.8), (11.2, 12.8)], false);
             let _ = cr.stroke();
         }
     }

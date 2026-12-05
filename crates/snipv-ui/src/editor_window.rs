@@ -1,4 +1,4 @@
-use crate::canvas::{CanvasCallbacks, EditorCanvas};
+use crate::canvas::{CanvasCallbacks, EditorCanvas, OcrOverlayState};
 use crate::icons::{Icon, IconView, icon, icon_button, icon_label_button};
 use crate::render::{
     BorderStyle, export_document_png_bytes, generate_sample_desktop_rgba, load_rgba_from_file,
@@ -12,8 +12,8 @@ use chrono::Local;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use snipv_core::{
-    Annotation, Color, HIGHLIGHTER_PALETTE, PEN_PALETTE, RectF, RectI, RgbaBuffer, SnipDocument,
-    SnipSettings, ThemeMode, ToolKind,
+    Annotation, Color, HIGHLIGHTER_PALETTE, OcrDocument, PEN_PALETTE, RectF, RectI, RgbaBuffer,
+    SnipDocument, SnipSettings, ThemeMode, ToolKind, parse_tesseract_tsv, sample_ocr_document,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -77,6 +77,13 @@ pub struct EditorWindow {
     dyn_css: gtk::CssProvider,
     crop_bar: gtk::Box,
     crop_size_lbl: gtk::Label,
+    text_bar: gtk::Box,
+    text_status_lbl: gtk::Label,
+    text_copy_sel_btn: gtk::Button,
+    text_copy_all_btn: gtk::Button,
+    text_redact_btn: gtk::Button,
+    text_install_btn: gtk::Button,
+    text_scan_btn: gtk::Button,
     dim_lbl: gtk::Label,
     hint_lbl: gtk::Label,
     zoom_btn: gtk::Button,
@@ -161,6 +168,41 @@ impl EditorWindow {
         crop_bar.append(&crop_cancel_btn);
         crop_bar.append(&crop_apply_btn);
 
+        // Floating Text actions (OCR) bar
+        let text_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        text_bar.add_css_class("crop-confirm-bar");
+        text_bar.set_halign(gtk::Align::Center);
+        text_bar.set_valign(gtk::Align::End);
+        text_bar.set_visible(false);
+
+        let text_status_lbl = gtk::Label::new(Some("Reading text…"));
+        text_status_lbl.add_css_class("sv-status-label");
+        let text_copy_sel_btn = icon_label_button(Icon::Copy, "Copy selected");
+        text_copy_sel_btn.add_css_class("sv-primary");
+        text_copy_sel_btn.add_css_class("compact");
+        text_copy_sel_btn.set_visible(false);
+        let text_copy_all_btn = icon_label_button(Icon::Copy, "Copy all text");
+        text_copy_all_btn.add_css_class("sv-secondary");
+        text_copy_all_btn.add_css_class("compact");
+        let text_redact_btn = icon_label_button(Icon::Blur, "Quick redact");
+        text_redact_btn.add_css_class("sv-secondary");
+        text_redact_btn.add_css_class("compact");
+        text_redact_btn.set_tooltip_text(Some("Hide email addresses and phone numbers"));
+        let text_install_btn = icon_label_button(Icon::Copy, "Copy install command");
+        text_install_btn.add_css_class("sv-primary");
+        text_install_btn.add_css_class("compact");
+        text_install_btn.set_visible(false);
+        let text_done_btn = icon_button(Icon::Close, "Close text actions (Esc)");
+        text_done_btn.add_css_class("sv-btn");
+        text_done_btn.add_css_class("small");
+
+        text_bar.append(&text_status_lbl);
+        text_bar.append(&text_copy_sel_btn);
+        text_bar.append(&text_copy_all_btn);
+        text_bar.append(&text_redact_btn);
+        text_bar.append(&text_install_btn);
+        text_bar.append(&text_done_btn);
+
         // Toast
         let toast_rev = gtk::Revealer::builder()
             .transition_type(gtk::RevealerTransitionType::Crossfade)
@@ -233,6 +275,7 @@ impl EditorWindow {
             });
         }
         canvas.overlay.add_overlay(&crop_bar);
+        canvas.overlay.add_overlay(&text_bar);
         canvas.overlay.add_overlay(&toast_rev);
 
         let pen_icon = IconView::new(Icon::Pen);
@@ -307,6 +350,13 @@ impl EditorWindow {
             dyn_css,
             crop_bar: crop_bar.clone(),
             crop_size_lbl,
+            text_bar: text_bar.clone(),
+            text_status_lbl,
+            text_copy_sel_btn: text_copy_sel_btn.clone(),
+            text_copy_all_btn: text_copy_all_btn.clone(),
+            text_redact_btn: text_redact_btn.clone(),
+            text_install_btn: text_install_btn.clone(),
+            text_scan_btn: tb.text_scan_btn,
             dim_lbl,
             hint_lbl,
             zoom_btn: zoom_btn.clone(),
@@ -342,6 +392,31 @@ impl EditorWindow {
         {
             let ed_ref = Rc::clone(&ed);
             crop_cancel_btn.connect_clicked(move |_| ed_ref.cancel_crop());
+        }
+        {
+            let ed_ref = Rc::clone(&ed);
+            text_copy_sel_btn.connect_clicked(move |_| ed_ref.copy_selected_ocr_text());
+        }
+        {
+            let ed_ref = Rc::clone(&ed);
+            text_copy_all_btn.connect_clicked(move |_| ed_ref.copy_all_ocr_text());
+        }
+        {
+            let ed_ref = Rc::clone(&ed);
+            text_redact_btn.connect_clicked(move |_| ed_ref.quick_redact_ocr());
+        }
+        {
+            let ed_ref = Rc::clone(&ed);
+            text_install_btn.connect_clicked(move |_| {
+                ed_ref
+                    .shell
+                    .copy_text("sudo dnf install tesseract tesseract-langpack-nor");
+                ed_ref.show_toast("Command copied — paste it in Terminal");
+            });
+        }
+        {
+            let ed_ref = Rc::clone(&ed);
+            text_done_btn.connect_clicked(move |_| ed_ref.close_text_actions());
         }
         {
             let ed_ref = Rc::clone(&ed);
@@ -387,7 +462,11 @@ impl EditorWindow {
                 let lower = key.to_lower();
                 if ctrl {
                     match lower {
-                        gdk::Key::c => ed_ref.copy_to_clipboard(),
+                        gdk::Key::c => {
+                            if !ed_ref.copy_selected_ocr_text_if_any() {
+                                ed_ref.copy_to_clipboard();
+                            }
+                        }
                         gdk::Key::s => ed_ref.prompt_save_dialog(),
                         gdk::Key::n => (ed_ref.on_new_snip)(),
                         gdk::Key::o => ed_ref.open_picture_dialog(),
@@ -431,7 +510,9 @@ impl EditorWindow {
                     return glib::Propagation::Stop;
                 }
                 if key == gdk::Key::Escape {
-                    if in_crop {
+                    if ed_ref.text_bar.is_visible() {
+                        ed_ref.close_text_actions();
+                    } else if in_crop {
                         ed_ref.cancel_crop();
                     } else {
                         ed_ref.canvas.state.borrow_mut().session.doc.selected = None;
@@ -506,6 +587,7 @@ impl EditorWindow {
     }
 
     fn show_picture(&self, buf: RgbaBuffer) {
+        self.close_text_actions();
         let was_visible = self.win.is_visible();
         let (img_w, img_h) = (buf.width, buf.height);
         let tool = {
@@ -674,6 +756,7 @@ impl EditorWindow {
     }
 
     pub fn select_tool(&self, tool: ToolKind) {
+        self.close_text_actions();
         let prev = self.canvas.state.borrow().session.tool;
         if tool == ToolKind::Crop && prev != ToolKind::Crop {
             self.tool_before_crop.set(prev);
@@ -897,21 +980,187 @@ impl EditorWindow {
         });
     }
 
+    pub fn toggle_text_actions(self: &Rc<Self>) {
+        if self.text_bar.is_visible() {
+            self.close_text_actions();
+            return;
+        }
+        self.canvas.commit_pending_text();
+        if self.canvas.state.borrow().session.tool == ToolKind::Crop {
+            self.cancel_crop();
+        }
+
+        self.text_scan_btn.add_css_class("active");
+        self.text_bar.set_visible(true);
+        self.text_copy_sel_btn.set_visible(false);
+        self.text_copy_all_btn.set_visible(false);
+        self.text_redact_btn.set_visible(false);
+        self.text_install_btn.set_visible(false);
+
+        if !has_tesseract() {
+            self.text_status_lbl
+                .set_text("Text recognition needs one small package");
+            self.text_install_btn.set_visible(true);
+            return;
+        }
+
+        self.text_status_lbl.set_text("Reading text…");
+        let doc = self.canvas.state.borrow().session.doc.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<OcrDocument, String>>();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_tesseract_on_doc(&doc));
+        });
+        let ed_weak = Rc::downgrade(self);
+        glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
+            let Ok(result) = rx.try_recv() else {
+                return glib::ControlFlow::Continue;
+            };
+            if let Some(ed) = ed_weak.upgrade() {
+                if ed.text_bar.is_visible() {
+                    match result {
+                        Ok(ocr) if !ocr.is_empty() => {
+                            ed.canvas.state.borrow_mut().ocr = Some(OcrOverlayState::new(ocr));
+                            ed.canvas.queue_draw();
+                            ed.sync_status();
+                        }
+                        Ok(_) => {
+                            ed.text_status_lbl.set_text("No text found in this picture");
+                        }
+                        Err(e) => {
+                            ed.text_status_lbl.set_text(&e);
+                        }
+                    }
+                }
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    pub fn close_text_actions(&self) {
+        if !self.text_bar.is_visible() && self.canvas.state.borrow().ocr.is_none() {
+            return;
+        }
+        self.canvas.state.borrow_mut().ocr = None;
+        self.text_bar.set_visible(false);
+        self.text_scan_btn.remove_css_class("active");
+        self.canvas.queue_draw();
+    }
+
+    pub fn show_sample_text_actions(&self) {
+        let mut ocr = OcrOverlayState::new(sample_ocr_document());
+        // Pre-select line 2 ("Highlighted text stays crisp and easy to read.") for preview
+        ocr.selected = (4..12).collect();
+        self.canvas.state.borrow_mut().ocr = Some(ocr);
+        self.text_scan_btn.add_css_class("active");
+        self.text_bar.set_visible(true);
+        self.sync_status();
+        self.canvas.queue_draw();
+    }
+
+    fn copy_selected_ocr_text_if_any(&self) -> bool {
+        let txt = {
+            let s = self.canvas.state.borrow();
+            s.ocr
+                .as_ref()
+                .filter(|o| !o.selected.is_empty())
+                .map(|o| o.selected_text())
+        };
+        if let Some(t) = txt {
+            if !t.is_empty() {
+                self.shell.copy_text(&t);
+                self.show_toast("Copied selected text");
+                return true;
+            }
+        }
+        false
+    }
+
+    fn copy_selected_ocr_text(&self) {
+        if !self.copy_selected_ocr_text_if_any() {
+            self.show_toast("Drag across words to select text first");
+        }
+    }
+
+    fn copy_all_ocr_text(&self) {
+        let txt = {
+            let s = self.canvas.state.borrow();
+            s.ocr.as_ref().map(|o| o.doc.all_text())
+        };
+        if let Some(t) = txt {
+            if !t.is_empty() {
+                self.shell.copy_text(&t);
+                self.show_toast("Copied all text");
+            }
+        }
+    }
+
+    fn quick_redact_ocr(&self) {
+        let count = {
+            let mut s = self.canvas.state.borrow_mut();
+            let rects = s
+                .ocr
+                .as_ref()
+                .map(|o| o.doc.detect_sensitive_rects())
+                .unwrap_or_default();
+            let radius = s.session.blur_radius;
+            let anns: Vec<Annotation> = rects
+                .into_iter()
+                .map(|rect| Annotation::Blur { rect, radius })
+                .collect();
+            let n = anns.len();
+            if n > 0 {
+                s.session.doc.push_annotations_batch(anns);
+            }
+            n
+        };
+        if count > 0 {
+            self.canvas.queue_draw();
+            self.sync_status();
+            self.schedule_auto_copy();
+            self.show_toast(&format!(
+                "Hid {count} private item{} · Ctrl+Z brings it back",
+                if count == 1 { "" } else { "s" }
+            ));
+        } else {
+            self.show_toast("No email addresses or phone numbers found");
+        }
+    }
+
     pub fn sync_status(&self) {
         let pct = self.canvas.zoom_percent();
-        let (w, h, can_undo, can_redo) = {
+        let (w, h, can_undo, can_redo, ocr_counts) = {
             let s = self.canvas.state.borrow();
+            let ocr_c = s.ocr.as_ref().map(|o| {
+                (
+                    o.doc.words.len(),
+                    o.selected.len(),
+                    o.doc.detect_sensitive_rects().len(),
+                )
+            });
             (
                 s.session.doc.width(),
                 s.session.doc.height(),
                 s.session.doc.can_undo(),
                 s.session.doc.can_redo(),
+                ocr_c,
             )
         };
         self.dim_lbl.set_text(&format!("{w} × {h} px"));
         self.zoom_btn.set_label(&format!("{pct}%"));
         self.undo_btn.set_sensitive(can_undo);
         self.redo_btn.set_sensitive(can_redo);
+        if let Some((total, sel, sensitive)) = ocr_counts {
+            self.text_install_btn.set_visible(false);
+            self.text_copy_all_btn.set_visible(total > 0);
+            self.text_copy_sel_btn.set_visible(sel > 0);
+            self.text_redact_btn.set_visible(total > 0);
+            self.text_redact_btn.set_sensitive(sensitive > 0);
+            if sel > 0 {
+                self.text_status_lbl.set_text(&format!("{sel} selected"));
+            } else {
+                self.text_status_lbl.set_text(&format!("{total} words found"));
+            }
+        }
     }
 
     pub fn show_toast(&self, msg: &str) {
@@ -1036,6 +1285,7 @@ struct Toolbar {
     redact_menu: gtk::MenuButton,
     eraser_menu: gtk::MenuButton,
     settings_menu: gtk::MenuButton,
+    text_scan_btn: gtk::Button,
 }
 
 fn separator() -> gtk::Box {
@@ -1274,6 +1524,17 @@ fn build_toolbar(p: ToolbarParts) -> Toolbar {
     );
     mark(&[ToolKind::ColorPicker], picker_btn.upcast_ref());
     strip.append(&picker_btn);
+
+    let text_scan_btn = icon_button(
+        Icon::TextScan,
+        "Text actions — copy or hide text in the picture",
+    );
+    text_scan_btn.add_css_class("sv-btn");
+    {
+        let ew = Rc::clone(ew);
+        text_scan_btn.connect_clicked(move |_| with_editor(&ew, |ed| ed.toggle_text_actions()));
+    }
+    strip.append(&text_scan_btn);
     strip.append(&separator());
 
     strip.append(p.undo_btn);
@@ -1329,7 +1590,46 @@ fn build_toolbar(p: ToolbarParts) -> Toolbar {
         redact_menu,
         eraser_menu,
         settings_menu,
+        text_scan_btn,
     }
+}
+
+fn has_tesseract() -> bool {
+    std::process::Command::new("tesseract")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn run_tesseract_on_doc(doc: &SnipDocument) -> Result<OcrDocument, String> {
+    let png = export_document_png_bytes(doc, None)?;
+    let dir = runtime_dir().join("ocr");
+    let _ = std::fs::create_dir_all(&dir);
+    let tmp = dir.join(format!("ocr-{}.png", glib::monotonic_time()));
+    std::fs::write(&tmp, png).map_err(|e| format!("Could not write temporary image: {e}"))?;
+
+    let out = std::process::Command::new("tesseract")
+        .arg(&tmp)
+        .arg("stdout")
+        .args(["-l", "nor+eng", "--psm", "3", "tsv"])
+        .output();
+    let out = match out {
+        Ok(o) if o.status.success() => o,
+        _ => std::process::Command::new("tesseract")
+            .arg(&tmp)
+            .arg("stdout")
+            .args(["-l", "eng", "--psm", "3", "tsv"])
+            .output()
+            .map_err(|e| format!("Could not run text recognition: {e}"))?,
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if !out.status.success() {
+        return Err("Text recognition failed".to_string());
+    }
+    let tsv = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_tesseract_tsv(&tsv))
 }
 
 fn delay_text(secs: u32) -> String {

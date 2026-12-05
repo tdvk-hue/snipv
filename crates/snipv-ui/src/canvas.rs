@@ -6,8 +6,8 @@ use crate::render::{
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use snipv_core::{
-    Annotation, CropHandle, EditorSession, RectI, RgbaBuffer, SnipDocument, ToolKind,
-    ViewportTransform, box_blur_region, crop_rgba, format_hex, hit_test_crop_handle,
+    Annotation, CropHandle, EditorSession, OcrDocument, RectF, RectI, RgbaBuffer, SnipDocument,
+    ToolKind, ViewportTransform, box_blur_region, crop_rgba, format_hex, hit_test_crop_handle,
     pixelate_region, sample_pixel, tool_edits_shapes,
 };
 use std::cell::RefCell;
@@ -16,12 +16,36 @@ use std::rc::Rc;
 pub const CANVAS_PADDING: f64 = 28.0;
 const HANDLE_GRAB_PX: f64 = 11.0;
 
+#[derive(Debug, Clone)]
+pub struct OcrOverlayState {
+    pub doc: OcrDocument,
+    pub selected: Vec<usize>,
+    pub drag_origin: Option<(f64, f64)>,
+    pub drag_rect: Option<RectF>,
+}
+
+impl OcrOverlayState {
+    pub fn new(doc: OcrDocument) -> Self {
+        Self {
+            doc,
+            selected: Vec::new(),
+            drag_origin: None,
+            drag_rect: None,
+        }
+    }
+
+    pub fn selected_text(&self) -> String {
+        self.doc.text_for_indices(&self.selected)
+    }
+}
+
 pub struct CanvasState {
     pub session: EditorSession,
     pub zoom: f64,
     pub pan: (f64, f64),
     pub hover_img_pt: Option<(f64, f64)>,
     pub border: Option<BorderStyle>,
+    pub ocr: Option<OcrOverlayState>,
     /// Physical pixels per logical pixel (1.25 on a display scaled to 125 %).
     pub device_scale: f64,
     /// Screenshot with blur/pixelate applied, kept between redraws so drawing stays smooth
@@ -64,6 +88,7 @@ impl CanvasState {
             pan: (0.0, 0.0),
             hover_img_pt: None,
             border: None,
+            ocr: None,
             device_scale: 1.0,
             bake_cache: RefCell::new(None),
         }
@@ -389,44 +414,67 @@ impl EditorCanvas {
                     .contains(gdk::ModifierType::SHIFT_MASK);
                 let n_press = *cc.borrow();
 
-                let (res, is_select_tool, color_picker_override, box_pos) = {
+                let (res, is_select_tool, color_picker_override, box_pos, ocr_handled) = {
                     let mut s = st.borrow_mut();
                     let vp = viewport_for(&s, &da_ref);
                     let img_pt = vp.widget_to_image((x, y));
-                    let handle_tol = if s.session.tool == ToolKind::Crop {
-                        12.0 / vp.scale
+                    let clamped = s.session.clamp_pt(img_pt);
+
+                    if let Some(ocr) = s.ocr.as_mut() {
+                        ocr.drag_origin = Some(clamped);
+                        ocr.drag_rect = None;
+                        ocr.selected = ocr.doc.word_at(clamped).into_iter().collect();
+                        (
+                            snipv_core::PointerEventResult {
+                                needs_redraw: true,
+                                ..Default::default()
+                            },
+                            false,
+                            None,
+                            (x, y),
+                            true,
+                        )
                     } else {
-                        HANDLE_GRAB_PX / vp.scale
-                    };
-                    let hit_tol = 8.0 / vp.scale;
-                    let mut res = s
-                        .session
-                        .pointer_down(img_pt, shift, handle_tol, hit_tol, n_press);
-                    // For ColorPicker privacy, sample from the baked (blurred/pixelated) buffer
-                    let mut picked = None;
-                    if s.session.tool == ToolKind::ColorPicker
-                        && s.session.doc.width() > 0
-                        && s.session.doc.height() > 0
-                    {
-                        let clamped = s.session.clamp_pt(img_pt);
-                        let sx = (clamped.0.floor() as i32)
-                            .clamp(0, s.session.doc.width() as i32 - 1);
-                        let sy = (clamped.1.floor() as i32)
-                            .clamp(0, s.session.doc.height() as i32 - 1);
-                        if let Some((baked, _)) = s.baked() {
-                            if let Some((r, g, b, _)) = sample_pixel(&baked, sx, sy) {
-                                picked = Some(format_hex(r, g, b));
+                        let handle_tol = if s.session.tool == ToolKind::Crop {
+                            12.0 / vp.scale
+                        } else {
+                            HANDLE_GRAB_PX / vp.scale
+                        };
+                        let hit_tol = 8.0 / vp.scale;
+                        let mut res = s
+                            .session
+                            .pointer_down(img_pt, shift, handle_tol, hit_tol, n_press);
+                        // For ColorPicker privacy, sample from the baked (blurred/pixelated) buffer
+                        let mut picked = None;
+                        if s.session.tool == ToolKind::ColorPicker
+                            && s.session.doc.width() > 0
+                            && s.session.doc.height() > 0
+                        {
+                            let sx = (clamped.0.floor() as i32)
+                                .clamp(0, s.session.doc.width() as i32 - 1);
+                            let sy = (clamped.1.floor() as i32)
+                                .clamp(0, s.session.doc.height() as i32 - 1);
+                            if let Some((baked, _)) = s.baked() {
+                                if let Some((r, g, b, _)) = sample_pixel(&baked, sx, sy) {
+                                    picked = Some(format_hex(r, g, b));
+                                }
                             }
+                            res.picked_color = None;
                         }
-                        res.picked_color = None;
+                        let wx_pos = if let Some((_, pos, _)) = &res.edit_text_at {
+                            vp.image_to_widget(*pos)
+                        } else {
+                            (x, y)
+                        };
+                        (res, s.session.tool == ToolKind::Select, picked, wx_pos, false)
                     }
-                    let wx_pos = if let Some((_, pos, _)) = &res.edit_text_at {
-                        vp.image_to_widget(*pos)
-                    } else {
-                        (x, y)
-                    };
-                    (res, s.session.tool == ToolKind::Select, picked, wx_pos)
                 };
+
+                if ocr_handled {
+                    da_ref.queue_draw();
+                    (cb.on_state_changed)(false);
+                    return;
+                }
 
                 if let Some(hex) = color_picker_override {
                     (cb.on_color_picked)(hex);
@@ -478,14 +526,29 @@ impl EditorCanvas {
                     let s = *w_start.borrow();
                     (s.0 + dx, s.1 + dy)
                 };
-                let res = {
+                let (res, ocr_updated) = {
                     let mut s = st.borrow_mut();
                     let vp = viewport_for(&s, &da_ref);
                     let img_pt = vp.widget_to_image((wx, wy));
-                    s.hover_img_pt = Some(s.session.clamp_pt(img_pt));
-                    let hit_tol = 8.0 / vp.scale;
-                    s.session.pointer_move(img_pt, shift, hit_tol)
+                    let clamped = s.session.clamp_pt(img_pt);
+                    s.hover_img_pt = Some(clamped);
+                    if let Some(ocr) = s.ocr.as_mut() {
+                        if let Some(orig) = ocr.drag_origin {
+                            let r = RectF::from_points(orig.0, orig.1, clamped.0, clamped.1);
+                            ocr.drag_rect = Some(r);
+                            ocr.selected = ocr.doc.words_in_rect(r);
+                        }
+                        (snipv_core::PointerEventResult::default(), true)
+                    } else {
+                        let hit_tol = 8.0 / vp.scale;
+                        (s.session.pointer_move(img_pt, shift, hit_tol), false)
+                    }
                 };
+                if ocr_updated {
+                    da_ref.queue_draw();
+                    (cb.on_state_changed)(false);
+                    return;
+                }
                 if res.needs_redraw {
                     da_ref.queue_draw();
                 }
@@ -503,7 +566,21 @@ impl EditorCanvas {
             let cb = callbacks.clone();
 
             drag.connect_drag_end(move |_, _, _| {
-                let res = st.borrow_mut().session.pointer_up();
+                let (res, ocr_done) = {
+                    let mut s = st.borrow_mut();
+                    if let Some(ocr) = s.ocr.as_mut() {
+                        ocr.drag_origin = None;
+                        ocr.drag_rect = None;
+                        (snipv_core::PointerEventResult::default(), true)
+                    } else {
+                        (s.session.pointer_up(), false)
+                    }
+                };
+                if ocr_done {
+                    da_ref.queue_draw();
+                    (cb.on_state_changed)(false);
+                    return;
+                }
                 if res.needs_redraw {
                     da_ref.queue_draw();
                 }
@@ -735,6 +812,40 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
                 s.session.doc.height() as f64,
                 border,
             );
+        }
+        if let Some(ocr) = &s.ocr {
+            for (i, w) in ocr.doc.words.iter().enumerate() {
+                let is_sel = ocr.selected.contains(&i);
+                trace_rounded_rect(
+                    cr,
+                    w.rect.x - 2.0,
+                    w.rect.y - 2.0,
+                    w.rect.w + 4.0,
+                    w.rect.h + 4.0,
+                    4.0,
+                );
+                if is_sel {
+                    cr.set_source_rgba(0.24, 0.49, 0.94, 0.36);
+                    let _ = cr.fill_preserve();
+                    cr.set_line_width(1.5 / vp.scale.max(0.5));
+                    cr.set_source_rgba(0.24, 0.49, 0.94, 0.92);
+                    let _ = cr.stroke();
+                } else {
+                    cr.set_source_rgba(0.24, 0.49, 0.94, 0.14);
+                    let _ = cr.fill_preserve();
+                    cr.set_line_width(1.0 / vp.scale.max(0.5));
+                    cr.set_source_rgba(0.24, 0.49, 0.94, 0.42);
+                    let _ = cr.stroke();
+                }
+            }
+            if let Some(dr) = ocr.drag_rect {
+                cr.set_source_rgba(0.24, 0.49, 0.94, 0.14);
+                cr.rectangle(dr.x, dr.y, dr.w, dr.h);
+                let _ = cr.fill_preserve();
+                cr.set_line_width(1.5 / vp.scale.max(0.5));
+                cr.set_source_rgba(0.24, 0.49, 0.94, 0.85);
+                let _ = cr.stroke();
+            }
         }
         let _ = cr.restore();
     }
