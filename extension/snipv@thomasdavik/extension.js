@@ -54,10 +54,24 @@ export default class SnipVBridge extends Extension {
         this._overlay = new CaptureOverlay({
             settings: this._settings,
             runtimeDir: GLib.build_filenamev([GLib.get_user_runtime_dir(), 'snipv']),
-            sendToApp: args => this._startUi(args),
+            sendSnip: (png, poly) => {
+                const payload = poly ? `${png}\n${poly}` : png;
+                const args = poly ? ['--shell-snip', png, '--shell-polygon', poly] : ['--shell-snip', png];
+                this._activateOrStart('shell-snip', payload, args);
+            },
+            sendRecord: (area, sys, mic, stageW, stageH) => {
+                const nums = [...area, sys ? 1 : 0, mic ? 1 : 0, stageW, stageH];
+                this._activateOrStart(
+                    'shell-record',
+                    nums.join(','),
+                    ['--shell-record', ...nums.map(String)],
+                );
+            },
+            sendCancel: () => this._activateOrStart('shell-cancel', null, ['--shell-cancel']),
         });
         this._uiOwner = null;
         this._recArea = null;
+        this._recWin = null;
         this._glassWin = null;
         this._prewarmId = 0;
         this._seq = 0;
@@ -108,7 +122,12 @@ export default class SnipVBridge extends Extension {
             this._settings,
             Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
             Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
-            () => this._startUi(['--capture-video']),
+            () => {
+                if (this._recWin)
+                    this._activateOrStart('stop-recording', null, ['--capture-video']);
+                else
+                    this._overlay?.open('video', false);
+            },
         );
         this._clearFallbackCustomShortcut();
 
@@ -132,6 +151,7 @@ export default class SnipVBridge extends Extension {
         }
         global.display.disconnectObject(this);
         global.get_window_actors().forEach(a => a.meta_window.disconnectObject(this));
+        this._recWin = null;
         this._overlay?.destroy();
         this._overlay = null;
         this._glass?.destroy();
@@ -200,6 +220,12 @@ export default class SnipVBridge extends Extension {
     // window goes. Keep it on top, on every workspace, out of the recorded area when there
     // is room, and give keyboard focus back to the window the user was working in.
     _parkRecordingBar(win) {
+        this._recWin = win;
+        win.connectObject('unmanaged', () => {
+            if (this._recWin === win)
+                this._recWin = null;
+            win.disconnectObject(this);
+        }, this);
         const actor = win.get_compositor_private?.();
         if (!actor)
             return;
@@ -211,9 +237,18 @@ export default class SnipVBridge extends Extension {
                 win.make_above();
                 win.stick();
                 const frame = win.get_frame_rect();
-                const work = Main.layoutManager.getWorkAreaForMonitor(win.get_monitor());
-                const gap = 12;
+                let monIdx = win.get_monitor();
                 const area = this._recArea;
+                if (area) {
+                    const cx = area.x + area.width / 2;
+                    const cy = area.y + area.height / 2;
+                    const found = Main.layoutManager.monitors.findIndex(m =>
+                        cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height);
+                    if (found >= 0)
+                        monIdx = found;
+                }
+                const work = Main.layoutManager.getWorkAreaForMonitor(monIdx);
+                const gap = 12;
                 let x = work.x + Math.round((work.width - frame.width) / 2);
                 let y = work.y + work.height - frame.height - gap;
                 if (area) {
@@ -366,8 +401,7 @@ export default class SnipVBridge extends Extension {
                 ]);
             }
 
-            // The capture screen is a normal window and cannot appear over the Activities
-            // overview. The overview is already in the frozen picture, so close the real one.
+            // Retained for tools/headless screenshot verification; hide the overview if open.
             if (Main.overview.visible)
                 Main.overview.hide();
 
@@ -397,6 +431,32 @@ export default class SnipVBridge extends Extension {
         } catch (e) {
             console.warn(`Snippit: CopyImage failed: ${e.message}`);
         }
+    }
+
+    _activateOrStart(actionName, paramStr, fallbackArgs) {
+        if (!this._uiOwner) {
+            this._startUi(fallbackArgs);
+            return;
+        }
+        const params = paramStr !== null ? [new GLib.Variant('s', paramStr)] : [];
+        Gio.DBus.session.call(
+            UI_APP_ID,
+            UI_APP_PATH,
+            'org.gtk.Actions',
+            'Activate',
+            new GLib.Variant('(sava{sv})', [actionName, params, {}]),
+            null,
+            Gio.DBusCallFlags.NONE,
+            2000,
+            null,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch {
+                    this._startUi(fallbackArgs);
+                }
+            },
+        );
     }
 
     _startUi(args) {

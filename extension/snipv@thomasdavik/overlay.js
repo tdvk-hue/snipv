@@ -9,8 +9,8 @@
 // the key is pressed.
 //
 // This file only does what the compositor must do. What happens with the result (editor,
-// clipboard, recording) is the Rust app's job: the picked area is handed over on its
-// command line (`--shell-snip`, `--shell-record`, `--shell-cancel`).
+// clipboard, recording) is the Rust app's job: the picked area is handed over via D-Bus
+// actions (or `--shell-snip` / `--shell-record` / `--shell-cancel` if not yet running).
 
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
@@ -164,6 +164,8 @@ function makeButton(icon, label, tooltip) {
         can_focus: false,
         accessible_name: tooltip ?? label ?? icon,
     });
+    if (btn.set_cursor_type && Clutter.CursorType?.POINTER !== undefined)
+        btn.set_cursor_type(Clutter.CursorType.POINTER);
     // Repaint the icon when hover/checked changes its colour.
     btn.connect('style-changed', () => box.get_first_child().queue_repaint());
     return btn;
@@ -172,7 +174,8 @@ function makeButton(icon, label, tooltip) {
 export const CaptureOverlay = GObject.registerClass(
 class SnippitCaptureOverlay extends St.Widget {
     /**
-     * @param {object} host - the extension: `settings`, `sendToApp(args)`, `runtimeDir`
+     * @param {object} host - the extension: `settings`, `sendSnip(...)`, `sendRecord(...)`,
+     *   `sendCancel()`, `runtimeDir`
      */
     _init(host) {
         super._init({
@@ -183,7 +186,9 @@ class SnippitCaptureOverlay extends St.Widget {
         });
         this._host = host;
         this._settings = host.settings;
+        this._ifaceSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
         this._isOpen = false;
+        this._destroyed = false;
         this._grab = null;
         this._content = null;
         this._scale = 1;
@@ -235,11 +240,31 @@ class SnippitCaptureOverlay extends St.Widget {
         this.connect('motion-event', (_a, ev) => this._onMotion(ev));
         this.connect('button-release-event', (_a, ev) => this._onRelease(ev));
         this.connect('key-press-event', (_a, ev) => this._onKey(ev));
-        this.connect('destroy', () => this._release());
+        this.connect('key-release-event', () => Clutter.EVENT_STOP);
+        this.connect('scroll-event', () => Clutter.EVENT_STOP);
+        this.connect('destroy', () => {
+            this._destroyed = true;
+            Main.sessionMode.disconnectObject(this);
+            Main.layoutManager.disconnectObject(this);
+            this._release();
+        });
+
+        // Never keep the screen frozen or the grab held if the session locks, transitions,
+        // or the monitor layout changes while the capture layer is open.
+        Main.sessionMode.connectObject('updated', () => {
+            if (this._isOpen)
+                this.cancel();
+        }, this);
+        Main.layoutManager.connectObject('monitors-changed', () => {
+            if (this._isOpen)
+                this.cancel();
+        }, this);
     }
 
     _buildBar() {
         this._bar = new St.BoxLayout({style_class: 'snippit-bar', reactive: true});
+        if (this._bar.set_cursor_type && Clutter.CursorType?.DEFAULT !== undefined)
+            this._bar.set_cursor_type(Clutter.CursorType.DEFAULT);
         // Note: do NOT swallow press/release here to keep clicks from starting a selection.
         // Stopping the event on the bar cancels the buttons' own click handling (their
         // `clicked` never fires). `_onBar()` filters bar events in the layer's handlers.
@@ -284,6 +309,24 @@ class SnippitCaptureOverlay extends St.Widget {
 
         this._hint = new St.Label({style_class: 'snippit-hint'});
         this.add_child(this._hint);
+
+        // Icon-only buttons don't show their own tooltip in St; reflect their plain-English
+        // label in the hint pill on hover and restore the mode hint on leave.
+        for (const btn of [
+            this._kindBtns.photo,
+            this._kindBtns.video,
+            this._sysBtn,
+            this._micBtn,
+            closeBtn,
+        ]) {
+            btn.connect('notify::hover', () => {
+                if (!this._hint || !this._kind || !this._mode)
+                    return;
+                this._hint.text = btn.hover
+                    ? btn.accessible_name
+                    : (HINTS[this._kind]?.[this._mode] ?? '');
+            });
+        }
     }
 
     get isOpen() {
@@ -305,12 +348,12 @@ class SnippitCaptureOverlay extends St.Widget {
             console.warn(`Snippit: capture layer failed: ${e.message}\n${e.stack}`);
             this._release();
             if (viaApp)
-                this._host.sendToApp(['--shell-cancel']);
+                this._host.sendCancel();
         }
     }
 
     async _open(kind, viaApp) {
-        if (this._isOpen)
+        if (this._destroyed || this._isOpen)
             return;
         this._isOpen = true;
         this._viaApp = viaApp;
@@ -319,6 +362,10 @@ class SnippitCaptureOverlay extends St.Widget {
         try {
             const shooter = new Shell.Screenshot();
             const [content, scale] = await shooter.screenshot_stage_to_content();
+            if (this._destroyed || !this._isOpen) {
+                this._content = null;
+                return;
+            }
             this._content = content;
             this._scale = scale > 0.1 ? scale : 1;
             this._shot.set_content(content);
@@ -327,7 +374,7 @@ class SnippitCaptureOverlay extends St.Widget {
             this._isOpen = false;
             this._content = null;
             if (viaApp)
-                this._host.sendToApp(['--shell-cancel']);
+                this._host.sendCancel();
             return;
         }
 
@@ -349,7 +396,7 @@ class SnippitCaptureOverlay extends St.Widget {
             Main.popModal(grab);
             this._release();
             if (viaApp)
-                this._host.sendToApp(['--shell-cancel']);
+                this._host.sendCancel();
             return;
         }
         this._grab = grab;
@@ -372,14 +419,21 @@ class SnippitCaptureOverlay extends St.Widget {
         this._setSelection(null);
         this._bar.opacity = 255;
         this._hint.opacity = 255;
+        this._bar.show();
+        this._hint.show();
         this.show();
         this.grab_key_focus();
         this._placeBar();
+        if (this._mode === 'window')
+            this._seedWindowHover();
         // The bar's size is only final after its first layout.
         this._placeLater = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
             this._placeLater = 0;
-            if (this._isOpen)
+            if (this._isOpen) {
                 this._placeBar();
+                if (this._mode === 'window')
+                    this._seedWindowHover();
+            }
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -390,7 +444,7 @@ class SnippitCaptureOverlay extends St.Widget {
         const viaApp = this._viaApp;
         this._release();
         if (viaApp)
-            this._host.sendToApp(['--shell-cancel']);
+            this._host.sendCancel();
     }
 
     /** Hides the layer and gives input back. Safe to call more than once. */
@@ -403,11 +457,12 @@ class SnippitCaptureOverlay extends St.Widget {
             Main.popModal(this._grab);
             this._grab = null;
         }
-        this._setCursor('DEFAULT');
+        this._setCursor('INHERIT');
         this.hide();
         this._shot.set_content(null);
         this._content = null;
         this._drag = null;
+        this._hover = null;
         this._isOpen = false;
     }
 
@@ -418,7 +473,7 @@ class SnippitCaptureOverlay extends St.Widget {
             if (this.set_cursor_type && Clutter.CursorType?.[name] !== undefined)
                 this.set_cursor_type(Clutter.CursorType[name]);
             else if (global.display.set_cursor)
-                global.display.set_cursor(Meta.Cursor[name]);
+                global.display.set_cursor(Meta.Cursor[name === 'INHERIT' ? 'DEFAULT' : name]);
         } catch {}
     }
 
@@ -435,8 +490,7 @@ class SnippitCaptureOverlay extends St.Widget {
                     return false;
             }
         } catch {}
-        const iface = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
-        return iface.get_string('color-scheme') !== 'prefer-dark';
+        return this._ifaceSettings.get_string('color-scheme') !== 'prefer-dark';
     }
 
     _collectWindows() {
@@ -444,10 +498,14 @@ class SnippitCaptureOverlay extends St.Widget {
         const out = [];
         for (const actor of global.get_window_actors().slice().reverse()) {
             const win = actor.meta_window;
-            if (!win || !actor.visible || win.is_hidden() || !win.showing_on_its_workspace())
+            if (!win || !actor.visible || actor.opacity === 0 ||
+                win.is_hidden() || !win.showing_on_its_workspace())
                 continue;
             const type = win.get_window_type();
             if (type === Meta.WindowType.DESKTOP || type === Meta.WindowType.DOCK)
+                continue;
+            const appId = win.get_gtk_application_id?.() ?? '';
+            if (appId === 'local.snipv.ui' && (win.get_title?.() ?? '') === 'Snippit Recording')
                 continue;
             const r = win.get_frame_rect();
             if (r.width > 0 && r.height > 0)
@@ -463,19 +521,39 @@ class SnippitCaptureOverlay extends St.Widget {
     }
 
     _monitor() {
+        const monitors = Main.layoutManager.monitors;
+        if (!monitors || monitors.length === 0)
+            return {mon: {x: 0, y: 0, width: global.stage.width, height: global.stage.height, inFullscreen: false}, idx: 0};
         const idx = global.display.get_current_monitor();
-        return Main.layoutManager.monitors[idx] ?? Main.layoutManager.primaryMonitor;
+        const mon = monitors[idx] ?? Main.layoutManager.primaryMonitor ?? monitors[0];
+        const actualIdx = monitors.indexOf(mon);
+        return {mon, idx: actualIdx >= 0 ? actualIdx : 0};
     }
 
     _placeBar() {
-        const mon = this._monitor();
+        const {mon, idx} = this._monitor();
+        const wa = Main.layoutManager.getWorkAreaForMonitor(idx) ?? mon;
+        const topY = mon.inFullscreen ? mon.y + BAR_TOP : wa.y + BAR_TOP;
         const [, barW] = this._bar.get_preferred_width(-1);
         const [, barH] = this._bar.get_preferred_height(-1);
         this._bar.set_position(
-            Math.round(mon.x + (mon.width - barW) / 2), mon.y + BAR_TOP);
+            Math.round(mon.x + (mon.width - barW) / 2), Math.round(topY));
         const [, hintW] = this._hint.get_preferred_width(-1);
         this._hint.set_position(
-            Math.round(mon.x + (mon.width - hintW) / 2), mon.y + BAR_TOP + barH + 8);
+            Math.round(mon.x + (mon.width - hintW) / 2), Math.round(topY + barH + 8));
+    }
+
+    _seedWindowHover() {
+        const [px, py] = global.get_pointer();
+        const [bx, by] = this._bar.get_transformed_position();
+        const [bw, bh] = this._bar.get_size();
+        if (this._bar.visible && px >= bx && px <= bx + bw && py >= by && py <= by + bh)
+            return;
+        const w = this._windowAt(px, py);
+        if (w !== this._hover) {
+            this._hover = w;
+            this._setSelection(w ? this._clampRect(w.x, w.y, w.x + w.w, w.y + w.h) : null);
+        }
     }
 
     _setKind(kind) {
@@ -528,8 +606,24 @@ class SnippitCaptureOverlay extends St.Widget {
                 // The whole screen: every monitor, like the Print key.
                 const [W, H] = this._stageSize();
                 this._finish({x: 0, y: 0, w: W, h: H}, null, true);
+                return;
             }
+            if (mode === 'window')
+                this._seedWindowHover();
         }
+    }
+
+    /** Edge-rounded physical pixel box clamped to the frozen stage texture. */
+    _physRect(rect, content = this._content) {
+        const tex = content?.get_texture?.();
+        const s = this._scale || 1;
+        const texW = tex ? tex.get_width() : Math.max(1, Math.round(global.stage.width * s));
+        const texH = tex ? tex.get_height() : Math.max(1, Math.round(global.stage.height * s));
+        const x0 = Math.max(0, Math.min(texW - 1, Math.round(rect.x * s)));
+        const y0 = Math.max(0, Math.min(texH - 1, Math.round(rect.y * s)));
+        const x1 = Math.max(x0 + 1, Math.min(texW, Math.round((rect.x + rect.w) * s)));
+        const y1 = Math.max(y0 + 1, Math.min(texH, Math.round((rect.y + rect.h) * s)));
+        return {x0, y0, pw: x1 - x0, ph: y1 - y0, scale: s};
     }
 
     /** Lays the dim panels around `r` (or over everything), and the frame + size badge. */
@@ -558,8 +652,8 @@ class SnippitCaptureOverlay extends St.Widget {
         this._frame.set_size(r.w, r.h);
         this._frame.show();
 
-        const s = this._scale;
-        this._badge.text = `${Math.round(r.w * s)} × ${Math.round(r.h * s)}`;
+        const phys = this._physRect(r);
+        this._badge.text = `${phys.pw} × ${phys.ph}`;
         const [, bw] = this._badge.get_preferred_width(-1);
         const [, bh] = this._badge.get_preferred_height(-1);
         const by = r.y + r.h + 8 + bh <= H ? r.y + r.h + 8 : Math.max(8, r.y + r.h - bh - 8);
@@ -584,6 +678,8 @@ class SnippitCaptureOverlay extends St.Widget {
 
     /** Is this event on the capture bar (so it belongs to a button, not to a selection)? */
     _onBar(ev) {
+        if (!this._bar.visible)
+            return false;
         const src = global.stage.get_event_actor(ev);
         return !!src && (src === this._bar || this._bar.contains(src));
     }
@@ -596,14 +692,17 @@ class SnippitCaptureOverlay extends St.Widget {
         const [x, y] = ev.get_coords();
         if (this._mode === 'window') {
             const w = this._windowAt(x, y);
-            if (w)
-                this._finish(this._clampRect(w.x, w.y, w.x + w.w, w.y + w.h), null);
+            if (w) {
+                const rect = this._clampRect(w.x, w.y, w.x + w.w, w.y + w.h);
+                if (rect.w >= MIN_SIZE && rect.h >= MIN_SIZE)
+                    this._finish(rect, null);
+            }
             return Clutter.EVENT_STOP;
         }
         this._drag = {x0: x, y0: y, points: this._mode === 'freeform' ? [[x, y]] : null};
-        // The bar gets out of the way of whatever is being selected.
-        this._bar.opacity = 0;
-        this._hint.opacity = 0;
+        // Hide the bar completely during drags so it cannot catch hover or hits at top-center.
+        this._bar.hide();
+        this._hint.hide();
         return Clutter.EVENT_STOP;
     }
 
@@ -664,8 +763,8 @@ class SnippitCaptureOverlay extends St.Widget {
             // A slip, not a selection: bring the bar back and let the user try again.
             this._setSelection(null);
             this._path.queue_repaint();
-            this._bar.opacity = 255;
-            this._hint.opacity = 255;
+            this._bar.show();
+            this._hint.show();
             return Clutter.EVENT_STOP;
         }
         this._finish(rect, polygon);
@@ -705,20 +804,16 @@ class SnippitCaptureOverlay extends St.Widget {
     async _finish(rect, polygon, wholeScreen = false) {
         const kind = this._kind;
         const content = this._content;
-        const scale = this._scale;
+        const phys = this._physRect(rect, content);
         const [stageW, stageH] = this._stageSize();
         this._viaApp = false; // from here on the app gets a result, not a cancel
         this._release();
 
         if (kind === 'video') {
-            const audio = [
-                this._settings.get_boolean('record-system-audio') ? '1' : '0',
-                this._settings.get_boolean('record-mic') ? '1' : '0',
-            ];
+            const sys = this._settings.get_boolean('record-system-audio');
+            const mic = this._settings.get_boolean('record-mic');
             const area = wholeScreen ? [0, 0, 0, 0] : [rect.x, rect.y, rect.w, rect.h];
-            this._host.sendToApp([
-                '--shell-record', ...area.map(String), ...audio, String(stageW), String(stageH),
-            ]);
+            this._host.sendRecord(area, sys, mic, stageW, stageH);
             return;
         }
 
@@ -727,26 +822,30 @@ class SnippitCaptureOverlay extends St.Widget {
             GLib.mkdir_with_parents(dir, 0o700);
             const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
             const png = GLib.build_filenamev([dir, `snip-${stamp}.png`]);
-            const px = v => Math.round(v * scale);
             const stream = Gio.MemoryOutputStream.new_resizable();
+            const [cx, cy, cw, ch] = wholeScreen
+                ? [0, 0, -1, -1]
+                : [phys.x0, phys.y0, phys.pw, phys.ph];
             await Shell.Screenshot.composite_to_stream(
                 content.get_texture(),
-                px(rect.x), px(rect.y), px(rect.w), px(rect.h),
-                scale,
+                cx, cy, cw, ch,
+                phys.scale,
                 null, 0, 0, 1,
                 stream);
             stream.close(null);
             GLib.file_set_contents(png, stream.steal_as_bytes().get_data());
 
-            const args = ['--shell-snip', png];
+            let polyFile = null;
             if (polygon) {
                 // Outline in picture pixels, relative to the cut-out's top-left corner.
-                const pts = polygon.map(([x, y]) => [px(x - rect.x), px(y - rect.y)]);
-                const file = GLib.build_filenamev([dir, `snip-${stamp}.json`]);
-                GLib.file_set_contents(file, JSON.stringify(pts));
-                args.push('--shell-polygon', file);
+                const pts = polygon.map(([x, y]) => [
+                    Math.max(0, Math.min(phys.pw, Math.round(x * phys.scale) - phys.x0)),
+                    Math.max(0, Math.min(phys.ph, Math.round(y * phys.scale) - phys.y0)),
+                ]);
+                polyFile = GLib.build_filenamev([dir, `snip-${stamp}.json`]);
+                GLib.file_set_contents(polyFile, JSON.stringify(pts));
             }
-            this._host.sendToApp(args);
+            this._host.sendSnip(png, polyFile);
         } catch (e) {
             console.warn(`Snippit: could not save the snip: ${e.message}`);
         }

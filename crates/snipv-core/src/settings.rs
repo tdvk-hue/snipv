@@ -40,6 +40,8 @@ pub struct SnipSettings {
     pub snip_border: bool,
     pub snip_border_color_hex: String,
     pub snip_border_width: u32,
+    // Kept for backwards-compatible JSON deserialization; live capture mode and recording
+    // audio toggles live in the extension's GSettings schema (`org.gnome.shell.extensions.snipv`).
     pub record_system_audio: bool,
     pub record_mic_audio: bool,
     pub video_save_dir: PathBuf,

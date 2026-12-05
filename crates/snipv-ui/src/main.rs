@@ -34,7 +34,7 @@ fn main() -> glib::ExitCode {
 
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
         let Some(out_path) = args.get(pos + 1).cloned() else {
-            eprintln!("usage: --render-preview <png-path> [--dark|--light] [--overlay|--crop|--editor]");
+            eprintln!("usage: --render-preview <png-path> [--dark|--light] [--crop|--text-actions|--recording-bar]");
             return glib::ExitCode::FAILURE;
         };
         let is_dark = !args.iter().any(|a| a == "--light");
@@ -69,15 +69,11 @@ fn main() -> glib::ExitCode {
     }
 
     let background = args.iter().any(|a| a == "--background");
-    let capture_arg = args.iter().any(|a| a == "--capture");
-    let capture_video_arg = args.iter().any(|a| a == "--capture-video");
-
     // A plain start (no arguments, or just `--capture`) only needs to poke the running copy.
-    // Everything else (`--open`, `--capture-video`, the `--shell-…` results from the capture
-    // layer) carries information and is forwarded whole by GApplication below.
-    let _ = capture_video_arg;
+    // Everything else (`--open`, `--capture-video`, `--shell-…`) carries information and is
+    // forwarded whole by GApplication below.
     let plain_start = args.iter().all(|a| a == "--capture");
-    if !background && plain_start && activate_running(APP_ID, capture_arg, None) {
+    if !background && plain_start && activate_running(APP_ID) {
         return glib::ExitCode::SUCCESS;
     }
 
@@ -171,7 +167,7 @@ fn main() -> glib::ExitCode {
     app.run()
 }
 
-fn activate_running(app_id: &str, capture: bool, open_path: Option<&str>) -> bool {
+fn activate_running(app_id: &str) -> bool {
     let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
         return false;
     };
@@ -196,38 +192,20 @@ fn activate_running(app_id: &str, capture: bool, open_path: Option<&str>) -> boo
         return false;
     }
 
-    if let Some(path) = open_path {
-        let _ = bus.call_sync(
-            Some(app_id),
-            &obj_path,
-            "org.freedesktop.Application",
-            "Open",
-            Some(&(vec![path.to_string()], "").to_variant()),
-            None,
-            gio::DBusCallFlags::NONE,
-            600,
-            gio::Cancellable::NONE,
-        );
-        return true;
-    }
-
-    if capture || open_path.is_none() {
-        let empty: std::collections::HashMap<String, glib::Variant> =
-            std::collections::HashMap::new();
-        let _ = bus.call_sync(
-            Some(app_id),
-            &obj_path,
-            "org.freedesktop.Application",
-            "Activate",
-            Some(&(empty,).to_variant()),
-            None,
-            gio::DBusCallFlags::NONE,
-            600,
-            gio::Cancellable::NONE,
-        );
-        return true;
-    }
-    false
+    let empty: std::collections::HashMap<String, glib::Variant> =
+        std::collections::HashMap::new();
+    let _ = bus.call_sync(
+        Some(app_id),
+        &obj_path,
+        "org.freedesktop.Application",
+        "Activate",
+        Some(&(empty,).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        600,
+        gio::Cancellable::NONE,
+    );
+    true
 }
 
 struct SnipVApp {
@@ -238,6 +216,8 @@ struct SnipVApp {
     editor: RefCell<Option<Rc<EditorWindow>>>,
     /// The editor was hidden so it would not be in the picture; bring it back on cancel.
     editor_hidden_for_capture: std::cell::Cell<bool>,
+    /// Generation counter so a shortcut press cancels any pending delayed `New` capture.
+    capture_delay_gen: std::cell::Cell<u64>,
     /// Set while the screen is being recorded.
     recording: RefCell<Option<RecordingHandle>>,
 }
@@ -250,16 +230,82 @@ impl SnipVApp {
         let shell = ShellBridge::new(app);
         recorder::sweep_stale_recording_files();
         editor_window::sweep_stale_share_files();
+        sweep_stale_stage_files();
 
-        Rc::new(Self {
+        let me = Rc::new(Self {
             app: app.clone(),
             shell,
             settings,
             dyn_css,
             editor: RefCell::new(None),
             editor_hidden_for_capture: std::cell::Cell::new(false),
+            capture_delay_gen: std::cell::Cell::new(0),
             recording: RefCell::new(None),
-        })
+        });
+        me.register_actions();
+        me
+    }
+
+    /// Registers `org.gtk.Actions` handlers so the Shell can deliver capture results directly
+    /// over D-Bus without spawning a subprocess on every snip or cancel.
+    fn register_actions(self: &Rc<Self>) {
+        let snip = gio::SimpleAction::new("shell-snip", Some(glib::VariantTy::STRING));
+        {
+            let me = Rc::downgrade(self);
+            snip.connect_activate(move |_, param| {
+                let Some(ui) = me.upgrade() else { return };
+                let Some(payload) = param.and_then(|v| v.str()) else { return };
+                let (png, poly) = match payload.split_once('\n') {
+                    Some((p, j)) => (p, Some(j)),
+                    None => (payload, None),
+                };
+                ui.snip_from_shell(png, poly);
+            });
+        }
+        self.app.add_action(&snip);
+
+        let record = gio::SimpleAction::new("shell-record", Some(glib::VariantTy::STRING));
+        {
+            let me = Rc::downgrade(self);
+            record.connect_activate(move |_, param| {
+                let Some(ui) = me.upgrade() else { return };
+                let Some(payload) = param.and_then(|v| v.str()) else { return };
+                let nums: Vec<i32> = payload.split(',').filter_map(|s| s.parse().ok()).collect();
+                if let [x, y, w, h, sys, mic, sw, sh] = nums[..] {
+                    ui.record_from_shell((x, y, w, h), sys != 0, mic != 0, (sw, sh));
+                }
+            });
+        }
+        self.app.add_action(&record);
+
+        let cancel = gio::SimpleAction::new("shell-cancel", None);
+        {
+            let me = Rc::downgrade(self);
+            cancel.connect_activate(move |_, _| {
+                if let Some(ui) = me.upgrade() {
+                    ui.capture_cancelled();
+                }
+            });
+        }
+        self.app.add_action(&cancel);
+
+        let stop_rec = gio::SimpleAction::new("stop-recording", None);
+        {
+            let me = Rc::downgrade(self);
+            stop_rec.connect_activate(move |_, _| {
+                if let Some(ui) = me.upgrade() {
+                    ui.stop_recording();
+                }
+            });
+        }
+        self.app.add_action(&stop_rec);
+    }
+
+    fn stop_recording(&self) {
+        let running = self.recording.borrow().clone();
+        if let Some(handle) = running {
+            handle.stop_and_save();
+        }
     }
 
     fn ensure_editor(self: &Rc<Self>, initial_doc: SnipDocument) -> Rc<EditorWindow> {
@@ -332,11 +378,16 @@ impl SnipVApp {
             }
         }
 
+        let seq = self.capture_delay_gen.get().wrapping_add(1);
+        self.capture_delay_gen.set(seq);
+
         // Keep the editor out of the picture.
+        let mut hid_editor = false;
         let editor = self.editor.borrow().clone();
         if let Some(ed) = editor.filter(|ed| ed.win.is_visible()) {
             ed.win.set_visible(false);
             self.editor_hidden_for_capture.set(true);
+            hid_editor = true;
         }
 
         let me = Rc::clone(self);
@@ -346,6 +397,9 @@ impl SnipVApp {
             0
         };
         let run = move || {
+            if me.capture_delay_gen.get() != seq {
+                return;
+            }
             let kind_name = if kind == CaptureKind::Video { "video" } else { "photo" };
             if me.shell.begin_capture(kind_name) {
                 return;
@@ -365,14 +419,17 @@ impl SnipVApp {
 
         if delay > 0 {
             glib::timeout_add_local_once(Duration::from_secs(delay as u64), run);
-        } else {
+        } else if hid_editor {
             // A moment for the hidden editor to really be gone from the screen.
             glib::timeout_add_local_once(Duration::from_millis(60), run);
+        } else {
+            run();
         }
     }
 
     /// The capture layer was closed without choosing anything.
     fn capture_cancelled(&self) {
+        self.capture_delay_gen.set(self.capture_delay_gen.get().wrapping_add(1));
         if self.editor_hidden_for_capture.replace(false) {
             if let Some(ed) = self.editor.borrow().as_ref() {
                 ed.present();
@@ -383,6 +440,7 @@ impl SnipVApp {
     /// The Shell cut the chosen area out of the frozen screen and saved it as `png`
     /// (and, for a freeform snip, the outline as a list of points in `polygon_json`).
     fn snip_from_shell(self: &Rc<Self>, png: &str, polygon_json: Option<&str>) {
+        self.capture_delay_gen.set(self.capture_delay_gen.get().wrapping_add(1));
         self.editor_hidden_for_capture.set(false);
         let png_path = PathBuf::from(png);
         let loaded = load_rgba_from_file(&png_path);
@@ -414,6 +472,7 @@ impl SnipVApp {
         mic: bool,
         (stage_w, stage_h): (i32, i32),
     ) {
+        self.capture_delay_gen.set(self.capture_delay_gen.get().wrapping_add(1));
         let editor_was_visible = self.editor_hidden_for_capture.replace(false);
         if self.recording.borrow().is_some() {
             return;
@@ -641,4 +700,25 @@ fn render_preview_png(
         return glib::ExitCode::FAILURE;
     }
     glib::ExitCode::SUCCESS
+}
+
+/// Removes stale Shell capture files left behind if the app or session ended mid-handover.
+fn sweep_stale_stage_files() {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let Ok(entries) = std::fs::read_dir(base.join("snipv").join("stage")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(3600));
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
