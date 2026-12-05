@@ -83,6 +83,13 @@ export default class SnipVBridge extends Extension {
             Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
             () => this._launchCapture(),
         );
+        Main.wm.addKeybinding(
+            'snipv-video-shortcut',
+            this._settings,
+            Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+            () => this._startUi(['--capture-video']),
+        );
         this._clearFallbackCustomShortcut();
 
         if (!this._prewarmed) {
@@ -98,6 +105,7 @@ export default class SnipVBridge extends Extension {
 
     disable() {
         Main.wm.removeKeybinding('snipv-capture-shortcut');
+        Main.wm.removeKeybinding('snipv-video-shortcut');
         if (this._prewarmId) {
             GLib.source_remove(this._prewarmId);
             this._prewarmId = 0;

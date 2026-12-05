@@ -1,12 +1,14 @@
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use snipv_core::WindowRect;
+use snipv_core::{RecordArea, WindowRect};
 use std::cell::RefCell;
 use std::process::Command;
 use std::rc::Rc;
 
 const BUS: &str = "local.SnipV.Shell";
 const PATH: &str = "/local/SnipV/Shell";
+const SCREENCAST_BUS: &str = "org.gnome.Shell.Screencast";
+const SCREENCAST_PATH: &str = "/org/gnome/Shell/Screencast";
 
 #[derive(Debug, Clone)]
 pub struct StageCapture {
@@ -132,6 +134,82 @@ impl ShellBridge {
             display.clipboard().set_text(text);
         }
         copy_bytes_fallback("text/plain;charset=utf-8", text.as_bytes())
+    }
+
+    pub fn start_screencast(
+        &self,
+        area: Option<RecordArea>,
+        file_template: &str,
+    ) -> Result<String, String> {
+        let bus = self
+            .bus
+            .clone()
+            .or_else(|| gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok())
+            .ok_or_else(|| "No session D-Bus connection available".to_string())?;
+        let dict = glib::VariantDict::new(None);
+        dict.insert("draw-cursor", true);
+        dict.insert("framerate", 60i32);
+        let opts = dict.end();
+        let reply_ty = glib::VariantTy::new("(bs)").unwrap();
+        let reply = if let Some(r) = area {
+            bus.call_sync(
+                Some(SCREENCAST_BUS),
+                SCREENCAST_PATH,
+                SCREENCAST_BUS,
+                "ScreencastArea",
+                Some(&(r.x, r.y, r.w, r.h, file_template, opts).to_variant()),
+                Some(reply_ty),
+                gio::DBusCallFlags::NONE,
+                5000,
+                gio::Cancellable::NONE,
+            )
+        } else {
+            bus.call_sync(
+                Some(SCREENCAST_BUS),
+                SCREENCAST_PATH,
+                SCREENCAST_BUS,
+                "Screencast",
+                Some(&(file_template, opts).to_variant()),
+                Some(reply_ty),
+                gio::DBusCallFlags::NONE,
+                5000,
+                gio::Cancellable::NONE,
+            )
+        }
+        .map_err(|e| format!("Screencast D-Bus failed: {e}"))?;
+        let (ok, filename): (bool, String) = reply
+            .get()
+            .ok_or_else(|| "Unexpected Screencast reply".to_string())?;
+        if ok && !filename.is_empty() {
+            Ok(filename)
+        } else {
+            Err("GNOME Shell could not start screen recording".to_string())
+        }
+    }
+
+    pub fn stop_screencast(&self) -> bool {
+        let Some(bus) = self
+            .bus
+            .clone()
+            .or_else(|| gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok())
+        else {
+            return false;
+        };
+        bus.call_sync(
+            Some(SCREENCAST_BUS),
+            SCREENCAST_PATH,
+            SCREENCAST_BUS,
+            "StopScreencast",
+            None,
+            Some(glib::VariantTy::new("(b)").unwrap()),
+            gio::DBusCallFlags::NONE,
+            4000,
+            gio::Cancellable::NONE,
+        )
+        .ok()
+        .and_then(|v| v.get::<(bool,)>())
+        .map(|(ok,)| ok)
+        .unwrap_or(false)
     }
 }
 

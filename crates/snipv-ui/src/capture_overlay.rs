@@ -4,22 +4,34 @@ use crate::theme::apply_theme_classes;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use snipv_core::{
-    CaptureMode, RectI, RgbaBuffer, WindowRect, crop_rgba, freeform_mask_crop, hit_test_window,
+    CaptureKind, CaptureMode, RecordArea, RecordingAudio, RectI, RgbaBuffer, WindowRect,
+    crop_rgba, freeform_mask_crop, hit_test_window, stage_rect_to_logical,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Shows the fullscreen frozen-stage capture overlay (Windows 11 Win+Shift+S style)
-/// and invokes `on_captured(Some(cropped_rgba))` or `on_captured(None)` on Escape/Close.
+#[derive(Debug, Clone)]
+pub enum CaptureOutcome {
+    Photo(RgbaBuffer),
+    Video {
+        area: Option<RecordArea>,
+        audio: RecordingAudio,
+    },
+}
+
+/// Shows the fullscreen frozen-stage capture overlay (Windows 11 Win+Shift+S / Win+Shift+R style)
+/// and invokes `on_captured(Some(outcome), ...)` or `on_captured(None, ...)` on Escape/Close.
 pub fn show_capture_overlay(
     app: &gtk::Application,
     stage: RgbaBuffer,
     windows: Vec<WindowRect>,
     stage_scale: f64,
+    initial_kind: CaptureKind,
     initial_mode: CaptureMode,
     initial_delay_secs: u32,
+    initial_audio: RecordingAudio,
     is_dark: bool,
-    on_captured: Rc<dyn Fn(Option<RgbaBuffer>, CaptureMode, u32)>,
+    on_captured: Rc<dyn Fn(Option<CaptureOutcome>, CaptureMode, u32, RecordingAudio)>,
 ) {
     let win = gtk::ApplicationWindow::builder()
         .application(app)
@@ -30,18 +42,26 @@ pub fn show_capture_overlay(
     apply_theme_classes(&win, is_dark);
 
     let root = gtk::Overlay::new();
+    let effective_mode = if initial_kind == CaptureKind::Video && initial_mode == CaptureMode::Freeform
+    {
+        CaptureMode::Rectangle
+    } else {
+        initial_mode
+    };
     let stage_surf = match rgba_to_cairo_surface(&stage) {
         Ok(s) => Rc::new(s),
         Err(e) => {
             eprintln!("snipv capture surface failed: {e}");
-            on_captured(None, initial_mode, initial_delay_secs);
+            on_captured(None, effective_mode, initial_delay_secs, initial_audio);
             return;
         }
     };
 
     let state = Rc::new(RefCell::new(CaptureState {
-        mode: initial_mode,
+        kind: initial_kind,
+        mode: effective_mode,
         delay_secs: initial_delay_secs,
+        audio: initial_audio,
         stage,
         stage_scale,
         windows,
@@ -56,7 +76,7 @@ pub fn show_capture_overlay(
     let da = gtk::DrawingArea::new();
     da.set_hexpand(true);
     da.set_vexpand(true);
-    da.set_cursor_from_name(Some(match initial_mode {
+    da.set_cursor_from_name(Some(match effective_mode {
         CaptureMode::Window | CaptureMode::Fullscreen => "pointer",
         _ => "crosshair",
     }));
@@ -69,13 +89,92 @@ pub fn show_capture_overlay(
     });
     root.set_child(Some(&da));
 
-    // Top-center frosted-glass Windows 11 capture mode pill
-    let cp = build_capture_pill(initial_mode);
+    // Top-center frosted-glass Windows 11 capture bar
+    let cp = build_capture_pill(initial_kind, effective_mode, initial_audio);
     root.add_overlay(&cp.root);
     let mode_btns = cp.mode_btns.clone();
     let close_btn = cp.close_btn.clone();
     let hint = cp.hint.clone();
     let pill_root = cp.root.clone();
+
+    // Wire Photo / Video toggle
+    {
+        let st = Rc::clone(&state);
+        let p_btn = cp.photo_btn.clone();
+        let v_btn = cp.video_btn.clone();
+        let abox = cp.audio_box.clone();
+        let btns = mode_btns.clone();
+        let da_ref = da.clone();
+        let hint_ref = hint.clone();
+        let switch_kind = move |k: CaptureKind| {
+            let new_mode = {
+                let mut s = st.borrow_mut();
+                s.kind = k;
+                s.dragging = false;
+                s.freeform_pts.clear();
+                if k == CaptureKind::Video && s.mode == CaptureMode::Freeform {
+                    s.mode = CaptureMode::Rectangle;
+                }
+                s.mode
+            };
+            if k == CaptureKind::Photo {
+                p_btn.add_css_class("active");
+                v_btn.remove_css_class("active");
+                abox.set_visible(false);
+            } else {
+                v_btn.add_css_class("active");
+                p_btn.remove_css_class("active");
+                abox.set_visible(true);
+            }
+            for (bm, b) in btns.iter() {
+                if *bm == CaptureMode::Freeform {
+                    b.set_visible(k == CaptureKind::Photo);
+                }
+                if *bm == new_mode {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
+            }
+            hint_ref.set_text(pill_hint(k, new_mode));
+            da_ref.set_cursor_from_name(Some(match new_mode {
+                CaptureMode::Window | CaptureMode::Fullscreen => "pointer",
+                _ => "crosshair",
+            }));
+            da_ref.queue_draw();
+        };
+        let sk_p = switch_kind.clone();
+        cp.photo_btn.connect_clicked(move |_| sk_p(CaptureKind::Photo));
+        cp.video_btn.connect_clicked(move |_| switch_kind(CaptureKind::Video));
+    }
+
+    // Wire System Audio / Mic toggles
+    {
+        let st = Rc::clone(&state);
+        let btn = cp.sys_audio_btn.clone();
+        cp.sys_audio_btn.connect_clicked(move |_| {
+            let mut s = st.borrow_mut();
+            s.audio.system = !s.audio.system;
+            if s.audio.system {
+                btn.add_css_class("active");
+            } else {
+                btn.remove_css_class("active");
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let btn = cp.mic_audio_btn.clone();
+        cp.mic_audio_btn.connect_clicked(move |_| {
+            let mut s = st.borrow_mut();
+            s.audio.mic = !s.audio.mic;
+            if s.audio.mic {
+                btn.add_css_class("active");
+            } else {
+                btn.remove_css_class("active");
+            }
+        });
+    }
 
     // Wire mode buttons
     for (mode, btn) in mode_btns.iter() {
@@ -87,7 +186,14 @@ pub fn show_capture_overlay(
         let cb = Rc::clone(&on_captured);
         let hint_ref = hint.clone();
         btn.connect_clicked(move |_| {
-            hint_ref.set_text(mode_hint(m));
+            let kind = {
+                let mut s = st.borrow_mut();
+                s.mode = m;
+                s.dragging = false;
+                s.freeform_pts.clear();
+                s.kind
+            };
+            hint_ref.set_text(pill_hint(kind, m));
             for (bm, b) in btns.iter() {
                 if *bm == m {
                     b.add_css_class("active");
@@ -95,23 +201,24 @@ pub fn show_capture_overlay(
                     b.remove_css_class("active");
                 }
             }
-            {
-                let mut s = st.borrow_mut();
-                s.mode = m;
-                s.dragging = false;
-                s.freeform_pts.clear();
-            }
             if m == CaptureMode::Fullscreen {
-                let (full, delay) = {
+                let (outcome, delay, audio) = {
                     let mut s = st.borrow_mut();
                     if s.finished {
                         return;
                     }
                     s.finished = true;
-                    (s.stage.clone(), s.delay_secs)
+                    let out = match s.kind {
+                        CaptureKind::Photo => CaptureOutcome::Photo(s.stage.clone()),
+                        CaptureKind::Video => CaptureOutcome::Video {
+                            area: None,
+                            audio: s.audio,
+                        },
+                    };
+                    (out, s.delay_secs, s.audio)
                 };
                 win_ref.close();
-                cb(Some(full), CaptureMode::Fullscreen, delay);
+                cb(Some(outcome), CaptureMode::Fullscreen, delay, audio);
             } else {
                 da_ref.set_cursor_from_name(Some(match m {
                     CaptureMode::Window | CaptureMode::Fullscreen => "pointer",
@@ -128,16 +235,16 @@ pub fn show_capture_overlay(
         let win_ref = win.clone();
         let cb = Rc::clone(&on_captured);
         close_btn.connect_clicked(move |_| {
-            let (m, d) = {
+            let (m, d, a) = {
                 let mut s = st.borrow_mut();
                 if s.finished {
                     return;
                 }
                 s.finished = true;
-                (s.mode, s.delay_secs)
+                (s.mode, s.delay_secs, s.audio)
             };
             win_ref.close();
-            cb(None, m, d);
+            cb(None, m, d, a);
         });
     }
 
@@ -228,43 +335,93 @@ pub fn show_capture_overlay(
                     return;
                 }
                 s.dragging = false;
-                let res = match s.mode {
-                    CaptureMode::Rectangle => {
-                        let r = RectI::from_points(
-                            s.drag_start.0,
-                            s.drag_start.1,
-                            s.drag_curr.0,
-                            s.drag_curr.1,
-                        )
-                        .clamp_to(s.stage.width, s.stage.height);
-                        if r.w >= 6 && r.h >= 6 {
-                            Some(crop_rgba(&s.stage, r))
-                        } else {
-                            None
+                let res: Option<CaptureOutcome> = match s.kind {
+                    CaptureKind::Photo => match s.mode {
+                        CaptureMode::Rectangle => {
+                            let r = RectI::from_points(
+                                s.drag_start.0,
+                                s.drag_start.1,
+                                s.drag_curr.0,
+                                s.drag_curr.1,
+                            )
+                            .clamp_to(s.stage.width, s.stage.height);
+                            if r.w >= 6 && r.h >= 6 {
+                                Some(CaptureOutcome::Photo(crop_rgba(&s.stage, r)))
+                            } else {
+                                None
+                            }
                         }
-                    }
-                    CaptureMode::Freeform => {
-                        freeform_mask_crop(&s.stage, &s.freeform_pts).map(|(b, _)| b)
-                    }
-                    CaptureMode::Window => {
-                        let idx = hit_test_window(&s.windows, s.drag_curr.0, s.drag_curr.1)
-                            .or(s.hovered_win);
-                        idx.map(|i| {
-                            let wr = &s.windows[i];
-                            let r = wr.to_rect_i().clamp_to(s.stage.width, s.stage.height);
-                            crop_rgba(&s.stage, r)
-                        })
-                    }
-                    CaptureMode::Fullscreen => Some(s.stage.clone()),
+                        CaptureMode::Freeform => {
+                            freeform_mask_crop(&s.stage, &s.freeform_pts)
+                                .map(|(b, _)| CaptureOutcome::Photo(b))
+                        }
+                        CaptureMode::Window => {
+                            let idx = hit_test_window(&s.windows, s.drag_curr.0, s.drag_curr.1)
+                                .or(s.hovered_win);
+                            idx.map(|i| {
+                                let wr = &s.windows[i];
+                                let r = wr.to_rect_i().clamp_to(s.stage.width, s.stage.height);
+                                CaptureOutcome::Photo(crop_rgba(&s.stage, r))
+                            })
+                        }
+                        CaptureMode::Fullscreen => Some(CaptureOutcome::Photo(s.stage.clone())),
+                    },
+                    CaptureKind::Video => match s.mode {
+                        CaptureMode::Rectangle | CaptureMode::Freeform => {
+                            let r = RectI::from_points(
+                                s.drag_start.0,
+                                s.drag_start.1,
+                                s.drag_curr.0,
+                                s.drag_curr.1,
+                            )
+                            .clamp_to(s.stage.width, s.stage.height);
+                            if r.w >= 16 && r.h >= 16 {
+                                let area = stage_rect_to_logical(
+                                    r,
+                                    s.stage_scale,
+                                    s.stage.width,
+                                    s.stage.height,
+                                );
+                                Some(CaptureOutcome::Video {
+                                    area: Some(area),
+                                    audio: s.audio,
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        CaptureMode::Window => {
+                            let idx = hit_test_window(&s.windows, s.drag_curr.0, s.drag_curr.1)
+                                .or(s.hovered_win);
+                            idx.map(|i| {
+                                let wr = &s.windows[i];
+                                let r = wr.to_rect_i().clamp_to(s.stage.width, s.stage.height);
+                                let area = stage_rect_to_logical(
+                                    r,
+                                    s.stage_scale,
+                                    s.stage.width,
+                                    s.stage.height,
+                                );
+                                CaptureOutcome::Video {
+                                    area: Some(area),
+                                    audio: s.audio,
+                                }
+                            })
+                        }
+                        CaptureMode::Fullscreen => Some(CaptureOutcome::Video {
+                            area: None,
+                            audio: s.audio,
+                        }),
+                    },
                 };
                 if res.is_some() {
                     s.finished = true;
                 }
-                res.map(|b| (b, s.mode, s.delay_secs))
+                res.map(|out| (out, s.mode, s.delay_secs, s.audio))
             };
-            if let Some((buf, m, d)) = outcome {
+            if let Some((out, m, d, a)) = outcome {
                 win_ref.close();
-                cb(Some(buf), m, d);
+                cb(Some(out), m, d, a);
             } else {
                 // Too small / nothing hit: bring the bar back and let the user try again.
                 pill_end.set_opacity(1.0);
@@ -283,16 +440,16 @@ pub fn show_capture_overlay(
         let cb = Rc::clone(&on_captured);
         keys.connect_key_pressed(move |_, key, _, _| {
             if key == gdk::Key::Escape {
-                let (m, d) = {
+                let (m, d, a) = {
                     let mut s = st.borrow_mut();
                     if s.finished {
                         return glib::Propagation::Stop;
                     }
                     s.finished = true;
-                    (s.mode, s.delay_secs)
+                    (s.mode, s.delay_secs, s.audio)
                 };
                 win_ref.close();
-                cb(None, m, d);
+                cb(None, m, d, a);
                 return glib::Propagation::Stop;
             }
             if key == gdk::Key::Return || key == gdk::Key::KP_Enter {
@@ -302,10 +459,17 @@ pub fn show_capture_overlay(
                         return glib::Propagation::Proceed;
                     }
                     s.finished = true;
-                    (s.stage.clone(), s.mode, s.delay_secs)
+                    let out = match s.kind {
+                        CaptureKind::Photo => CaptureOutcome::Photo(s.stage.clone()),
+                        CaptureKind::Video => CaptureOutcome::Video {
+                            area: None,
+                            audio: s.audio,
+                        },
+                    };
+                    (out, s.mode, s.delay_secs, s.audio)
                 };
                 win_ref.close();
-                cb(Some(cap.0), cap.1, cap.2);
+                cb(Some(cap.0), cap.1, cap.2, cap.3);
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -324,11 +488,11 @@ pub fn show_capture_overlay(
                     None
                 } else {
                     s.finished = true;
-                    Some((s.mode, s.delay_secs))
+                    Some((s.mode, s.delay_secs, s.audio))
                 }
             };
-            if let Some((m, d)) = outcome {
-                cb(None, m, d);
+            if let Some((m, d, a)) = outcome {
+                cb(None, m, d, a);
             }
             glib::Propagation::Proceed
         });
@@ -345,11 +509,35 @@ pub fn build_overlay_preview_widget(
     selection: RectI,
     is_dark: bool,
 ) -> gtk::Overlay {
+    build_overlay_preview_with_kind(stage, selection, CaptureKind::Photo, is_dark)
+}
+
+/// Builds a headless preview widget of Video recording selection for `--render-preview --video-overlay`.
+pub fn build_video_overlay_preview_widget(
+    stage: RgbaBuffer,
+    selection: RectI,
+    is_dark: bool,
+) -> gtk::Overlay {
+    build_overlay_preview_with_kind(stage, selection, CaptureKind::Video, is_dark)
+}
+
+fn build_overlay_preview_with_kind(
+    stage: RgbaBuffer,
+    selection: RectI,
+    kind: CaptureKind,
+    is_dark: bool,
+) -> gtk::Overlay {
+    let audio = RecordingAudio {
+        system: true,
+        mic: false,
+    };
     let root = gtk::Overlay::new();
     let surf = Rc::new(rgba_to_cairo_surface(&stage).expect("overlay preview surface"));
     let state = CaptureState {
+        kind,
         mode: CaptureMode::Rectangle,
         delay_secs: 0,
+        audio,
         stage,
         stage_scale: 1.0,
         windows: Vec::new(),
@@ -369,17 +557,18 @@ pub fn build_overlay_preview_widget(
     });
     root.set_child(Some(&da));
 
-    let cp = build_capture_pill(CaptureMode::Rectangle);
+    let cp = build_capture_pill(kind, CaptureMode::Rectangle, audio);
     let _ = (is_dark, &cp.pill);
     root.add_overlay(&cp.root);
     root
 }
 
 struct CaptureState {
+    kind: CaptureKind,
     mode: CaptureMode,
     delay_secs: u32,
+    audio: RecordingAudio,
     stage: RgbaBuffer,
-    #[allow(dead_code)]
     stage_scale: f64,
     windows: Vec<WindowRect>,
     dragging: bool,
@@ -399,12 +588,25 @@ fn widget_to_stage_px(s: &CaptureState, wx: f64, wy: f64, w_w: f64, w_h: f64) ->
     )
 }
 
-fn mode_hint(mode: CaptureMode) -> &'static str {
-    match mode {
-        CaptureMode::Rectangle => "Drag to select an area · Esc to cancel",
-        CaptureMode::Window => "Click a window to capture it · Esc to cancel",
-        CaptureMode::Fullscreen => "Click anywhere or press Enter for full screen · Esc to cancel",
-        CaptureMode::Freeform => "Draw around what you want · Esc to cancel",
+fn pill_hint(kind: CaptureKind, mode: CaptureMode) -> &'static str {
+    match kind {
+        CaptureKind::Photo => match mode {
+            CaptureMode::Rectangle => "Drag to select an area · Esc to cancel",
+            CaptureMode::Window => "Click a window to capture it · Esc to cancel",
+            CaptureMode::Fullscreen => {
+                "Click anywhere or press Enter for full screen · Esc to cancel"
+            }
+            CaptureMode::Freeform => "Draw around what you want · Esc to cancel",
+        },
+        CaptureKind::Video => match mode {
+            CaptureMode::Rectangle | CaptureMode::Freeform => {
+                "Drag to record an area · Esc to cancel"
+            }
+            CaptureMode::Window => "Click a window to record it · Esc to cancel",
+            CaptureMode::Fullscreen => {
+                "Click anywhere or press Enter to record full screen · Esc to cancel"
+            }
+        },
     }
 }
 
@@ -413,12 +615,21 @@ struct CapturePill {
     root: gtk::Box,
     pill: gtk::Box,
     hint: gtk::Label,
+    photo_btn: gtk::Button,
+    video_btn: gtk::Button,
     mode_btns: Vec<(CaptureMode, gtk::Button)>,
+    audio_box: gtk::Box,
+    sys_audio_btn: gtk::Button,
+    mic_audio_btn: gtk::Button,
     close_btn: gtk::Button,
 }
 
-/// Same order and wording as the Windows capture bar: Rectangle · Window · Full screen · Freeform.
-fn build_capture_pill(active_mode: CaptureMode) -> CapturePill {
+/// Same layout as Windows 11 Snipping Tool capture bar: Photo/Video toggle · Modes · Audio · Close.
+fn build_capture_pill(
+    active_kind: CaptureKind,
+    active_mode: CaptureMode,
+    active_audio: RecordingAudio,
+) -> CapturePill {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.set_halign(gtk::Align::Center);
     root.set_valign(gtk::Align::Start);
@@ -428,6 +639,28 @@ fn build_capture_pill(active_mode: CaptureMode) -> CapturePill {
     pill.add_css_class("capture-pill");
     pill.add_css_class("glass");
     pill.set_halign(gtk::Align::Center);
+
+    let kind_seg = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    kind_seg.add_css_class("sv-seg-mini");
+    kind_seg.set_valign(gtk::Align::Center);
+    let photo_btn = icon_button(Icon::Camera, "Capture screenshot");
+    photo_btn.add_css_class("sv-btn");
+    photo_btn.add_css_class("icon-only");
+    let video_btn = icon_button(Icon::Video, "Record screen video (Win+Shift+R)");
+    video_btn.add_css_class("sv-btn");
+    video_btn.add_css_class("icon-only");
+    if active_kind == CaptureKind::Photo {
+        photo_btn.add_css_class("active");
+    } else {
+        video_btn.add_css_class("active");
+    }
+    kind_seg.append(&photo_btn);
+    kind_seg.append(&video_btn);
+    pill.append(&kind_seg);
+
+    let sep1 = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sep1.add_css_class("sv-sep");
+    pill.append(&sep1);
 
     let modes = [
         (CaptureMode::Rectangle, Icon::ModeRect, "Rectangle"),
@@ -443,9 +676,33 @@ fn build_capture_pill(active_mode: CaptureMode) -> CapturePill {
         if mode == active_mode {
             btn.add_css_class("active");
         }
+        if mode == CaptureMode::Freeform && active_kind == CaptureKind::Video {
+            btn.set_visible(false);
+        }
         pill.append(&btn);
         mode_btns.push((mode, btn));
     }
+
+    let audio_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    let sep_aud = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sep_aud.add_css_class("sv-sep");
+    audio_box.append(&sep_aud);
+    let sys_audio_btn = icon_button(Icon::Speaker, "Record system audio");
+    sys_audio_btn.add_css_class("sv-btn");
+    sys_audio_btn.add_css_class("icon-only");
+    if active_audio.system {
+        sys_audio_btn.add_css_class("active");
+    }
+    let mic_audio_btn = icon_button(Icon::Mic, "Record microphone");
+    mic_audio_btn.add_css_class("sv-btn");
+    mic_audio_btn.add_css_class("icon-only");
+    if active_audio.mic {
+        mic_audio_btn.add_css_class("active");
+    }
+    audio_box.append(&sys_audio_btn);
+    audio_box.append(&mic_audio_btn);
+    audio_box.set_visible(active_kind == CaptureKind::Video);
+    pill.append(&audio_box);
 
     let sep = gtk::Box::new(gtk::Orientation::Vertical, 0);
     sep.add_css_class("sv-sep");
@@ -456,7 +713,7 @@ fn build_capture_pill(active_mode: CaptureMode) -> CapturePill {
     close_btn.add_css_class("icon-only");
     pill.append(&close_btn);
 
-    let hint = gtk::Label::new(Some(mode_hint(active_mode)));
+    let hint = gtk::Label::new(Some(pill_hint(active_kind, active_mode)));
     hint.add_css_class("capture-hint");
     hint.set_halign(gtk::Align::Center);
     hint.set_can_target(false);
@@ -468,7 +725,12 @@ fn build_capture_pill(active_mode: CaptureMode) -> CapturePill {
         root,
         pill,
         hint,
+        photo_btn,
+        video_btn,
         mode_btns,
+        audio_box,
+        sys_audio_btn,
+        mic_audio_btn,
         close_btn,
     }
 }

@@ -49,6 +49,13 @@ pub enum Icon {
     Share,
     Image,
     TextScan,
+    Camera,
+    Video,
+    Speaker,
+    Mic,
+    Stop,
+    Scissors,
+    RecordDot,
 }
 
 /// A small icon widget whose glyph (and optional colour bar) can be swapped at runtime.
@@ -502,6 +509,80 @@ pub fn draw_icon(cr: &cairo::Context, kind: Icon) {
             poly(cr, &[(6.4, 10.2), (13.6, 10.2)], false);
             poly(cr, &[(6.4, 12.8), (11.2, 12.8)], false);
             let _ = cr.stroke();
+        }
+        Icon::Camera => {
+            // Classic camera body with top bump and lens
+            poly(
+                cr,
+                &[
+                    (3.2, 6.6),
+                    (6.6, 6.6),
+                    (7.8, 4.4),
+                    (12.2, 4.4),
+                    (13.4, 6.6),
+                    (16.8, 6.6),
+                    (16.8, 15.6),
+                    (3.2, 15.6),
+                ],
+                true,
+            );
+            let _ = cr.stroke();
+            dot(cr, 10.0, 11.0, 2.7);
+            let _ = cr.stroke();
+        }
+        Icon::Video => {
+            rounded(cr, 3.0, 5.8, 9.6, 8.4, 1.8);
+            poly(cr, &[(12.8, 8.4), (17.0, 6.0), (17.0, 14.0), (12.8, 11.6)], true);
+            let _ = cr.stroke();
+        }
+        Icon::Speaker => {
+            poly(
+                cr,
+                &[
+                    (3.6, 8.2),
+                    (6.6, 8.2),
+                    (10.2, 5.2),
+                    (10.2, 14.8),
+                    (6.6, 11.8),
+                    (3.6, 11.8),
+                ],
+                true,
+            );
+            let _ = cr.stroke();
+            cr.new_sub_path();
+            let _ = cr.arc(11.6, 10.0, 2.6, -0.8, 0.8);
+            cr.new_sub_path();
+            let _ = cr.arc(11.6, 10.0, 4.8, -0.85, 0.85);
+            let _ = cr.stroke();
+        }
+        Icon::Mic => {
+            rounded(cr, 7.6, 3.2, 4.8, 8.2, 2.4);
+            let _ = cr.stroke();
+            cr.new_sub_path();
+            let _ = cr.arc(10.0, 9.6, 4.6, 0.1, std::f64::consts::PI - 0.1);
+            let _ = cr.stroke();
+            poly(cr, &[(10.0, 14.2), (10.0, 17.0), (7.2, 17.0), (12.8, 17.0)], false);
+            let _ = cr.stroke();
+        }
+        Icon::Stop => {
+            rounded(cr, 5.0, 5.0, 10.0, 10.0, 2.0);
+            let _ = cr.fill();
+        }
+        Icon::Scissors => {
+            dot(cr, 6.2, 13.8, 2.2);
+            let _ = cr.stroke();
+            dot(cr, 13.8, 13.8, 2.2);
+            let _ = cr.stroke();
+            poly(cr, &[(7.5, 11.9), (14.4, 3.8)], false);
+            poly(cr, &[(12.5, 11.9), (5.6, 3.8)], false);
+            let _ = cr.stroke();
+        }
+        Icon::RecordDot => {
+            let _ = cr.save();
+            cr.set_source_rgba(0.94, 0.27, 0.27, 1.0);
+            dot(cr, 10.0, 10.0, 4.5);
+            let _ = cr.fill();
+            let _ = cr.restore();
         }
     }
 }

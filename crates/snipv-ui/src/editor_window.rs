@@ -1,5 +1,6 @@
 use crate::canvas::{CanvasCallbacks, EditorCanvas, OcrOverlayState};
 use crate::icons::{Icon, IconView, icon, icon_button, icon_label_button};
+use crate::recorder::{VideoReviewBox, copy_video_uri};
 use crate::render::{
     BorderStyle, export_document_png_bytes, generate_sample_desktop_rgba, load_rgba_from_file,
     render_document_surface_with_border, save_document_to_file,
@@ -72,6 +73,10 @@ pub struct EditorWindow {
     pub win: gtk::Window,
     pub frame: gtk::Box,
     pub canvas: Rc<EditorCanvas>,
+    body_stack: gtk::Stack,
+    video_review: Rc<VideoReviewBox>,
+    photo_strip: gtk::Widget,
+    photo_actions: Vec<gtk::Widget>,
     shell: ShellBridge,
     settings: Rc<RefCell<SnipSettings>>,
     dyn_css: gtk::CssProvider,
@@ -276,7 +281,15 @@ impl EditorWindow {
         }
         canvas.overlay.add_overlay(&crop_bar);
         canvas.overlay.add_overlay(&text_bar);
-        canvas.overlay.add_overlay(&toast_rev);
+
+        let body_stack = gtk::Stack::new();
+        body_stack.set_hexpand(true);
+        body_stack.set_vexpand(true);
+
+        let video_review = VideoReviewBox::new(&win, {
+            let ew = Rc::clone(&editor_weak);
+            move |msg| with_editor(&ew, |ed| ed.show_toast(msg))
+        });
 
         let pen_icon = IconView::new(Icon::Pen);
         pen_icon.set_accent(Some(canvas.state.borrow().session.pen_color));
@@ -334,9 +347,24 @@ impl EditorWindow {
         statusbar.set_center_widget(Some(&hint_lbl));
         statusbar.set_end_widget(Some(&zoom_box));
 
+        let photo_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        photo_pane.set_hexpand(true);
+        photo_pane.set_vexpand(true);
+        photo_pane.append(&canvas.overlay);
+        photo_pane.append(&statusbar);
+
+        body_stack.add_named(&photo_pane, Some("photo"));
+        body_stack.add_named(&video_review.root, Some("video"));
+        body_stack.set_visible_child_name("photo");
+
+        let body_overlay = gtk::Overlay::new();
+        body_overlay.set_hexpand(true);
+        body_overlay.set_vexpand(true);
+        body_overlay.set_child(Some(&body_stack));
+        body_overlay.add_overlay(&toast_rev);
+
         frame.append(&tb.bar);
-        frame.append(&canvas.overlay);
-        frame.append(&statusbar);
+        frame.append(&body_overlay);
         win.set_child(Some(&frame));
 
         let glass = Some(GlassTracker::new(shell.clone(), &win, &frame, 14.0));
@@ -345,6 +373,10 @@ impl EditorWindow {
             win: win.clone(),
             frame,
             canvas: Rc::clone(&canvas),
+            body_stack,
+            video_review,
+            photo_strip: tb.strip,
+            photo_actions: tb.photo_actions,
             shell,
             settings,
             dyn_css,
@@ -463,7 +495,12 @@ impl EditorWindow {
                 if ctrl {
                     match lower {
                         gdk::Key::c => {
-                            if !ed_ref.copy_selected_ocr_text_if_any() {
+                            if ed_ref.body_stack.visible_child_name().as_deref() == Some("video") {
+                                if let Some(p) = ed_ref.video_review.current_path() {
+                                    copy_video_uri(&p);
+                                    ed_ref.show_toast("Copied video file link");
+                                }
+                            } else if !ed_ref.copy_selected_ocr_text_if_any() {
                                 ed_ref.copy_to_clipboard();
                             }
                         }
@@ -586,8 +623,33 @@ impl EditorWindow {
         self.show_picture(buf);
     }
 
+    pub fn load_video(&self, path: &std::path::Path) {
+        self.close_text_actions();
+        self.crop_bar.set_visible(false);
+        self.photo_strip.set_visible(false);
+        for w in &self.photo_actions {
+            w.set_visible(false);
+        }
+        self.body_stack.set_visible_child_name("video");
+        self.video_review.load_file(path);
+        if !self.win.is_visible() && !self.win.is_maximized() {
+            self.win.set_default_size(EDITOR_W, EDITOR_H);
+        }
+        self.present();
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("recording");
+        self.show_toast(&format!("Saved {name}"));
+    }
+
     fn show_picture(&self, buf: RgbaBuffer) {
         self.close_text_actions();
+        self.photo_strip.set_visible(true);
+        for w in &self.photo_actions {
+            w.set_visible(true);
+        }
+        self.body_stack.set_visible_child_name("photo");
         let was_visible = self.win.is_visible();
         let (img_w, img_h) = (buf.width, buf.height);
         let tool = {
@@ -1279,6 +1341,8 @@ struct ToolbarParts<'a> {
 
 struct Toolbar {
     bar: gtk::WindowHandle,
+    strip: gtk::Widget,
+    photo_actions: Vec<gtk::Widget>,
     pen_menu: gtk::MenuButton,
     hl_menu: gtk::MenuButton,
     shapes_menu: gtk::MenuButton,
@@ -1584,6 +1648,8 @@ fn build_toolbar(p: ToolbarParts) -> Toolbar {
 
     Toolbar {
         bar: handle,
+        strip: strip.upcast(),
+        photo_actions: vec![copy_btn.upcast(), save_btn.upcast()],
         pen_menu,
         hl_menu,
         shapes_menu,

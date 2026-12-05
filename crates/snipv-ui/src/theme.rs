@@ -381,6 +381,83 @@ popover.sv-pop checkbutton check:checked {
   box-shadow: none;
   color: #ffffff;
 }
+
+/* ==================== RECORDING BAR & VIDEO REVIEW ==================== */
+.rec-bar {
+  border-radius: 13px;
+  padding: 5px 8px;
+  background-color: var(--sv-pop);
+  border: 1px solid var(--sv-pop-line);
+  box-shadow: 0 12px 32px var(--sv-shadow), 0 2px 6px rgba(0, 0, 0, 0.22);
+  color: var(--sv-fg);
+  margin: 10px;
+}
+.rec-timer {
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--sv-fg);
+  padding: 0 6px;
+}
+button.sv-btn.danger {
+  background-color: var(--sv-danger);
+  color: #ffffff;
+  font-weight: 600;
+  padding: 0 12px 0 9px;
+}
+button.sv-btn.danger:hover { opacity: 0.92; }
+
+.sv-seg-mini {
+  border-radius: 8px;
+  padding: 2px;
+  background-color: var(--sv-hover);
+}
+.sv-seg-mini button.sv-btn {
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.sv-seg-mini button.sv-btn.active {
+  background-color: var(--sv-pop);
+  color: var(--sv-fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22), inset 0 0 0 1px var(--sv-line);
+}
+
+.video-review-stage {
+  background-color: var(--sv-canvas);
+  padding: 16px;
+}
+.video-trim-bar {
+  border-radius: 12px;
+  padding: 8px 14px;
+  background-color: var(--sv-pop);
+  border: 1px solid var(--sv-pop-line);
+  box-shadow: 0 6px 20px var(--sv-shadow);
+  color: var(--sv-fg);
+}
+.video-trim-bar scale { padding: 4px 0; min-height: 16px; }
+.video-trim-bar scale trough {
+  min-width: 120px;
+  min-height: 4px;
+  border-radius: 999px;
+  background-color: var(--sv-press);
+}
+.video-trim-bar scale highlight {
+  min-width: 4px;
+  min-height: 4px;
+  border-radius: 999px;
+  background-color: var(--sv-accent);
+}
+.video-trim-bar scale slider {
+  min-width: 14px;
+  min-height: 14px;
+  margin: -5px;
+  border-radius: 999px;
+  background-color: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
 "#;
 
 pub fn dynamic_css(settings: &SnipSettings, is_dark: bool) -> String {

@@ -40,6 +40,9 @@ pub struct SnipSettings {
     pub snip_border: bool,
     pub snip_border_color_hex: String,
     pub snip_border_width: u32,
+    pub record_system_audio: bool,
+    pub record_mic_audio: bool,
+    pub video_save_dir: PathBuf,
 }
 
 impl Default for SnipSettings {
@@ -64,6 +67,9 @@ impl Default for SnipSettings {
             snip_border: false,
             snip_border_color_hex: "#3D7EF0".to_string(),
             snip_border_width: 2,
+            record_system_audio: true,
+            record_mic_audio: false,
+            video_save_dir: default_videos_dir(),
         }
     }
 }
@@ -130,4 +136,14 @@ fn default_pictures_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     home.join("Pictures").join("Screenshots")
+}
+
+fn default_videos_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_VIDEOS_DIR") {
+        return PathBuf::from(xdg).join("Screencasts");
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    home.join("Videos").join("Screencasts")
 }

@@ -2,17 +2,22 @@ mod canvas;
 mod capture_overlay;
 mod editor_window;
 mod icons;
+mod recorder;
 mod render;
 mod shell;
 mod theme;
 
-use capture_overlay::{build_overlay_preview_widget, show_capture_overlay};
+use capture_overlay::{
+    CaptureOutcome, build_overlay_preview_widget, build_video_overlay_preview_widget,
+    show_capture_overlay,
+};
 use editor_window::{EditorWindow, sample_annotated_document};
 use gtk::prelude::*;
 use gtk::{gio, glib, gsk};
+use recorder::{build_recording_bar_preview, default_video_dir, show_recording_bar, start_recording};
 use render::{generate_sample_desktop_rgba, generate_setup_notice_rgba, load_rgba_from_file};
 use shell::ShellBridge;
-use snipv_core::{RectI, SnipDocument, SnipSettings, ToolKind};
+use snipv_core::{CaptureKind, RecordingAudio, RectI, SnipDocument, SnipSettings, ToolKind};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -33,6 +38,8 @@ fn main() -> glib::ExitCode {
             .clone();
         let is_dark = !args.iter().any(|a| a == "--light");
         let overlay_mode = args.iter().any(|a| a == "--overlay");
+        let video_overlay_mode = args.iter().any(|a| a == "--video-overlay");
+        let recording_bar_mode = args.iter().any(|a| a == "--recording-bar");
         let crop_mode = args.iter().any(|a| a == "--crop");
         let text_actions_mode = args.iter().any(|a| a == "--text-actions");
         // `--menu pen|highlighter|shapes|hide|eraser|more` also opens that menu in the picture
@@ -51,6 +58,8 @@ fn main() -> glib::ExitCode {
             &out_path,
             is_dark,
             overlay_mode,
+            video_overlay_mode,
+            recording_bar_mode,
             crop_mode,
             text_actions_mode,
             menu,
@@ -65,9 +74,11 @@ fn main() -> glib::ExitCode {
         .and_then(|i| args.get(i + 1))
         .cloned();
     let capture_arg = args.iter().any(|a| a == "--capture");
+    let capture_video_arg = args.iter().any(|a| a == "--capture-video");
 
-    // `--open` is forwarded to the already-running copy by GApplication itself (below).
+    // `--open` and `--capture-video` forward to the primary instance via GApplication.
     if !background
+        && !capture_video_arg
         && open_path.is_none()
         && activate_running(APP_ID, capture_arg, None)
     {
@@ -96,7 +107,7 @@ fn main() -> glib::ExitCode {
         let st = Rc::clone(&state);
         app.connect_activate(move |_| {
             if let Some(ui) = st.borrow().as_ref() {
-                ui.start_capture(false);
+                ui.start_capture(false, CaptureKind::Photo);
             }
         });
     }
@@ -124,8 +135,10 @@ fn main() -> glib::ExitCode {
                         return glib::ExitCode::SUCCESS;
                     }
                 }
-                if !cmd_args.iter().any(|a| a == "--background") {
-                    ui.start_capture(false);
+                if cmd_args.iter().any(|a| a == "--capture-video") {
+                    ui.start_capture(false, CaptureKind::Video);
+                } else if !cmd_args.iter().any(|a| a == "--background") {
+                    ui.start_capture(false, CaptureKind::Photo);
                 }
             }
             glib::ExitCode::SUCCESS
@@ -233,7 +246,7 @@ impl SnipVApp {
             initial_doc,
             Rc::new(move || {
                 if let Some(me) = weak_self.upgrade() {
-                    me.start_capture(true);
+                    me.start_capture(true, CaptureKind::Photo);
                 }
             }),
         );
@@ -252,8 +265,8 @@ impl SnipVApp {
     }
 
     /// `use_delay`: true for the editor's New button (honours the chosen delay, so a menu can
-    /// be opened first); false for the Win+Shift+S hotkey, which is always instant.
-    fn start_capture(self: &Rc<Self>, use_delay: bool) {
+    /// be opened first); false for the Win+Shift+S / Win+Shift+R hotkey, which is always instant.
+    fn start_capture(self: &Rc<Self>, use_delay: bool, kind: CaptureKind) {
         if *self.capturing.borrow() {
             return;
         }
@@ -302,31 +315,88 @@ impl SnipVApp {
                 return;
             };
 
-            let is_dark = resolve_is_dark(me.settings.borrow().theme);
-            let mode = me.settings.borrow().last_capture_mode;
+            let (is_dark, mode, delay_secs, init_audio) = {
+                let s = me.settings.borrow();
+                (
+                    resolve_is_dark(s.theme),
+                    s.last_capture_mode,
+                    s.delay_secs,
+                    RecordingAudio {
+                        system: s.record_system_audio,
+                        mic: s.record_mic_audio,
+                    },
+                )
+            };
             let me_done = Rc::clone(&me);
             show_capture_overlay(
                 &me.app,
                 stage_buf,
                 cap.windows,
                 cap.scale,
+                kind,
                 mode,
-                me.settings.borrow().delay_secs,
+                delay_secs,
+                init_audio,
                 is_dark,
-                Rc::new(move |captured, chosen_mode, chosen_delay| {
+                Rc::new(move |outcome, chosen_mode, _chosen_delay, chosen_audio| {
                     *me_done.capturing.borrow_mut() = false;
                     {
                         let mut s = me_done.settings.borrow_mut();
                         s.last_capture_mode = chosen_mode;
-                        let _ = chosen_delay;
+                        s.record_system_audio = chosen_audio.system;
+                        s.record_mic_audio = chosen_audio.mic;
                         let _ = s.save();
                     }
-                    if let Some(buf) = captured {
-                        let ed = me_done.ensure_editor(SnipDocument::new(buf.clone()));
-                        ed.load_capture(buf);
-                    } else if editor_was_visible {
-                        if let Some(ed) = me_done.editor.borrow().as_ref() {
-                            ed.present();
+                    match outcome {
+                        Some(CaptureOutcome::Photo(buf)) => {
+                            let ed = me_done.ensure_editor(SnipDocument::new(buf.clone()));
+                            ed.load_capture(buf);
+                        }
+                        Some(CaptureOutcome::Video { area, audio }) => {
+                            let dest_dir =
+                                default_video_dir(&me_done.settings.borrow().video_save_dir);
+                            match start_recording(&me_done.shell, area, audio, dest_dir) {
+                                Ok(rec) => {
+                                    let me_rec = Rc::clone(&me_done);
+                                    show_recording_bar(&me_done.app, rec, is_dark, move |path, err| {
+                                        if let Some(p) = path {
+                                            let dummy = generate_sample_desktop_rgba(
+                                                640, 360, is_dark,
+                                            );
+                                            let ed = me_rec.ensure_editor(SnipDocument::new(dummy));
+                                            ed.load_video(&p);
+                                        } else if let Some(msg) = err {
+                                            if let Some(ed) = me_rec.editor.borrow().as_ref() {
+                                                ed.present();
+                                                ed.show_toast(&msg);
+                                            } else {
+                                                eprintln!("snipv recording failed: {msg}");
+                                            }
+                                        } else if editor_was_visible {
+                                            if let Some(ed) = me_rec.editor.borrow().as_ref() {
+                                                ed.present();
+                                            }
+                                        }
+                                    });
+                                }
+                                Err(msg) => {
+                                    if editor_was_visible {
+                                        if let Some(ed) = me_done.editor.borrow().as_ref() {
+                                            ed.present();
+                                            ed.show_toast(&msg);
+                                            return;
+                                        }
+                                    }
+                                    eprintln!("snipv start recording failed: {msg}");
+                                }
+                            }
+                        }
+                        None => {
+                            if editor_was_visible {
+                                if let Some(ed) = me_done.editor.borrow().as_ref() {
+                                    ed.present();
+                                }
+                            }
                         }
                     }
                 }),
@@ -345,6 +415,8 @@ fn render_preview_png(
     out_path: &str,
     is_dark: bool,
     overlay_mode: bool,
+    video_overlay_mode: bool,
+    recording_bar_mode: bool,
     crop_mode: bool,
     text_actions_mode: bool,
     menu: Option<String>,
@@ -357,10 +429,15 @@ fn render_preview_png(
     let settings = Rc::new(RefCell::new(SnipSettings::default()));
     let dyn_css = load_css(&dynamic_css(&settings.borrow(), is_dark));
 
+    let (win_w, win_h) = if recording_bar_mode {
+        (460, 120)
+    } else {
+        (EDITOR_W + 48, EDITOR_H + 48)
+    };
     let win = gtk::Window::builder()
         .decorated(false)
-        .default_width(EDITOR_W + 48)
-        .default_height(EDITOR_H + 48)
+        .default_width(win_w)
+        .default_height(win_h)
         .build();
     apply_theme_classes(&win, is_dark);
 
@@ -370,9 +447,22 @@ fn render_preview_png(
     backdrop.set_vexpand(true);
 
     let mut menu_button: Option<gtk::MenuButton> = None;
-    let content_widget: gtk::Widget = if overlay_mode {
+    let content_widget: gtk::Widget = if recording_bar_mode {
+        let bar = build_recording_bar_preview(is_dark);
+        bar.set_halign(gtk::Align::Center);
+        bar.set_valign(gtk::Align::Center);
+        bar.set_margin_top(20);
+        bar.set_margin_bottom(20);
+        bar.set_margin_start(20);
+        bar.set_margin_end(20);
+        bar.upcast()
+    } else if overlay_mode || video_overlay_mode {
         let stage = generate_sample_desktop_rgba(1280, 800, is_dark);
-        let ov = build_overlay_preview_widget(stage, RectI::new(160, 120, 740, 480), is_dark);
+        let ov = if video_overlay_mode {
+            build_video_overlay_preview_widget(stage, RectI::new(160, 120, 740, 480), is_dark)
+        } else {
+            build_overlay_preview_widget(stage, RectI::new(160, 120, 740, 480), is_dark)
+        };
         ov.set_size_request(EDITOR_W, EDITOR_H);
         ov.set_margin_top(24);
         ov.set_margin_bottom(24);
