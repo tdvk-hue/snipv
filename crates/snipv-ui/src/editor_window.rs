@@ -106,6 +106,8 @@ pub struct EditorWindow {
     /// window is no longer either of those, the user resized it by hand.
     auto_size_asked: Cell<Option<(i32, i32)>>,
     auto_size_got: Rc<Cell<Option<(i32, i32)>>>,
+    auto_size_gen: Rc<Cell<u64>>,
+    auto_size_settling: Rc<Cell<bool>>,
     /// (tools that light this control up, the control)
     tool_marks: Rc<RefCell<Vec<(Vec<ToolKind>, gtk::Widget)>>>,
     shape_icon: IconView,
@@ -187,7 +189,7 @@ impl EditorWindow {
 
         // Floating Text actions (OCR) bar
         let text_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        text_bar.add_css_class("crop-confirm-bar");
+        text_bar.add_css_class("text-actions-bar");
         text_bar.set_halign(gtk::Align::Center);
         text_bar.set_valign(gtk::Align::End);
         text_bar.set_visible(false);
@@ -418,6 +420,8 @@ impl EditorWindow {
             ocr_gen,
             auto_size_asked: Cell::new(None),
             auto_size_got: Rc::new(Cell::new(None)),
+            auto_size_gen: Rc::new(Cell::new(0)),
+            auto_size_settling: Rc::new(Cell::new(false)),
             tool_marks,
             shape_icon,
             redact_icon,
@@ -682,6 +686,7 @@ impl EditorWindow {
                 if let Some(b) = w.compute_bounds(&ed.win) {
                     items.push(serde_json::json!({
                         "name": name, "x": b.x(), "y": b.y(), "w": b.width(), "h": b.height(),
+                        "sensitive": w.is_sensitive(),
                     }));
                 }
             }
@@ -696,6 +701,7 @@ impl EditorWindow {
                 "window": { "w": ed.win.width(), "h": ed.win.height(),
                             "maximized": ed.win.is_maximized() },
                 "video": ed.is_video(),
+                "video_readout": ed.video_review.readout_text(),
                 "zoom": zoom,
                 "image": { "x": cx + image.0, "y": cy + image.1, "w": image.2, "h": image.3 },
                 "items": items,
@@ -941,11 +947,11 @@ impl EditorWindow {
 
     /// Did the user give the window a size of their own since we last sized it?
     fn user_resized_window(&self) -> bool {
-        if !self.win.is_visible() {
+        if !self.win.is_visible() || self.auto_size_settling.get() {
             return false;
         }
         let now = (self.win.width(), self.win.height());
-        let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2;
+        let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 4 && (a.1 - b.1).abs() <= 4;
         match (self.auto_size_asked.get(), self.auto_size_got.get()) {
             (None, _) => false,
             (Some(asked), None) => !near(now, asked) && now.0 > 0,
@@ -954,16 +960,50 @@ impl EditorWindow {
     }
 
     fn request_window_size(&self, w: i32, h: i32) {
-        self.win.set_default_size(w, h);
+        let my_gen = self.auto_size_gen.get().wrapping_add(1);
+        self.auto_size_gen.set(my_gen);
         self.auto_size_asked.set(Some((w, h)));
         self.auto_size_got.set(None);
+        self.auto_size_settling.set(true);
+        self.win.set_default_size(w, h);
         // Shortly after, note the size the window really got (the desktop may round or
         // limit it), so that is not mistaken for a resize by hand.
         let got = Rc::clone(&self.auto_size_got);
+        let gen_rc = Rc::clone(&self.auto_size_gen);
+        let settling = Rc::clone(&self.auto_size_settling);
         let win = self.win.clone();
         glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
-            if win.is_visible() && got.get().is_none() {
-                got.set(Some((win.width(), win.height())));
+            if gen_rc.get() != my_gen {
+                return;
+            }
+            if win.is_mapped() && win.width() > 0 {
+                if got.get().is_none() {
+                    got.set(Some((win.width(), win.height())));
+                }
+                settling.set(false);
+            } else if win.is_visible() {
+                let ticks = Rc::new(Cell::new(0u8));
+                glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                    if gen_rc.get() != my_gen {
+                        return glib::ControlFlow::Break;
+                    }
+                    let n = ticks.get().saturating_add(1);
+                    ticks.set(n);
+                    if win.is_mapped() && win.width() > 0 {
+                        if got.get().is_none() {
+                            got.set(Some((win.width(), win.height())));
+                        }
+                        settling.set(false);
+                        return glib::ControlFlow::Break;
+                    }
+                    if n >= 6 || !win.is_visible() {
+                        settling.set(false);
+                        return glib::ControlFlow::Break;
+                    }
+                    glib::ControlFlow::Continue
+                });
+            } else {
+                settling.set(false);
             }
         });
     }

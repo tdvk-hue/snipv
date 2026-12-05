@@ -79,3 +79,28 @@ fn exports_never_overwrite_an_earlier_file() {
         "clip-trimmed-3.mp4"
     );
 }
+
+#[test]
+fn very_short_video_trim_range_and_args_never_panic_or_invert() {
+    for secs in [0.06, 0.15, 0.2, 0.3] {
+        let mut tr = TrimRange::full(secs);
+        assert!(tr.duration_secs >= 0.2);
+        assert!(tr.end_secs >= tr.start_secs);
+        tr.set_start(-5.0);
+        tr.set_end(99.0);
+        tr.set_start(secs * 0.8);
+        tr.set_end(0.0);
+        assert!(tr.end_secs >= tr.start_secs);
+        assert!(tr.span() >= 0.2);
+
+        let trim = ffmpeg_trim_args("short.mp4", tr.start_secs, tr.end_secs, "short-trim.mp4");
+        let t_idx = trim.iter().position(|a| a == "-t").unwrap();
+        let dur: f64 = trim[t_idx + 1].parse().unwrap();
+        assert!(dur.is_finite() && dur >= 0.2);
+
+        let gif = ffmpeg_gif_args("short.mp4", tr.start_secs, tr.end_secs, "short.gif");
+        let g_idx = gif.iter().position(|a| a == "-t").unwrap();
+        let gdur: f64 = gif[g_idx + 1].parse().unwrap();
+        assert!(gdur.is_finite() && gdur >= 0.2);
+    }
+}

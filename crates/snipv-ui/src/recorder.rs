@@ -657,11 +657,15 @@ pub struct VideoReviewBox {
     track: gtk::DrawingArea,
     readout: gtk::Label,
     save_trim_btn: gtk::Button,
+    save_gif_btn: gtk::Button,
     path: RefCell<Option<PathBuf>>,
     trim: Cell<TrimRange>,
     load_gen: Cell<u64>,
     /// False until the video's real length is known; the trim bar is locked meanwhile.
     duration_known: Cell<bool>,
+    load_failed: Cell<bool>,
+    probe_failed: Cell<bool>,
+    probe_failed_ticks: Cell<u8>,
     exporting: Cell<bool>,
     /// Which end is being dragged: 0 = start, 1 = end, 2 = just scrubbing the playhead.
     grabbed: Cell<u8>,
@@ -708,6 +712,7 @@ impl VideoReviewBox {
 
         let readout = gtk::Label::new(Some(""));
         readout.add_css_class("sv-status-label");
+        readout.set_widget_name("video-readout");
         readout.set_width_chars(27);
         readout.set_xalign(1.0);
         trim_row.append(&readout);
@@ -745,10 +750,14 @@ impl VideoReviewBox {
             track,
             readout,
             save_trim_btn: btn_save_trim.clone(),
+            save_gif_btn: btn_gif.clone(),
             path: RefCell::new(None),
             trim: Cell::new(TrimRange::full(10.0)),
             load_gen: Cell::new(0),
             duration_known: Cell::new(false),
+            load_failed: Cell::new(false),
+            probe_failed: Cell::new(false),
+            probe_failed_ticks: Cell::new(0),
             exporting: Cell::new(false),
             grabbed: Cell::new(2),
             drag_origin_x: Cell::new(0.0),
@@ -811,22 +820,35 @@ impl VideoReviewBox {
                     if let Some(stream) = m.video.media_stream() {
                         // Fallback when the file's length could not be read up front: take it
                         // from the player once it has opened the video.
-                        if !m.duration_known.get() && stream.is_prepared() {
-                            let d = stream.duration() as f64 / 1_000_000.0;
-                            if d > 0.05 {
-                                m.set_duration(d);
-                            } else if stream.error().is_some() {
-                                m.readout.set_text("This video could not be opened");
+                        if !m.duration_known.get() && !m.load_failed.get() {
+                            if stream.error().is_some() {
+                                m.set_load_failed();
+                            } else if stream.is_prepared() {
+                                let d = stream.duration() as f64 / 1_000_000.0;
+                                if d > 0.05 {
+                                    m.set_duration(d);
+                                } else if m.probe_failed.get() {
+                                    m.set_load_failed();
+                                }
+                            } else if m.probe_failed.get() {
+                                let ticks = m.probe_failed_ticks.get().saturating_add(1);
+                                m.probe_failed_ticks.set(ticks);
+                                if ticks >= 25 {
+                                    // ~2 s after ffprobe already failed and the player still has no duration
+                                    m.set_load_failed();
+                                }
                             }
                         }
                         if stream.is_playing() {
-                            let tr = m.trim.get();
-                            let now = stream.timestamp() as f64 / 1_000_000.0;
-                            if now >= tr.end_secs - 0.02 {
-                                stream.pause();
-                                stream.seek((tr.start_secs * 1_000_000.0) as i64);
-                            } else if now < tr.start_secs - 0.05 {
-                                stream.seek((tr.start_secs * 1_000_000.0) as i64);
+                            if m.duration_known.get() {
+                                let tr = m.trim.get();
+                                let now = stream.timestamp() as f64 / 1_000_000.0;
+                                if now >= tr.end_secs - 0.02 {
+                                    stream.pause();
+                                    stream.seek((tr.start_secs * 1_000_000.0) as i64);
+                                } else if now < tr.start_secs - 0.05 {
+                                    stream.seek((tr.start_secs * 1_000_000.0) as i64);
+                                }
                             }
                             m.track.queue_draw();
                         }
@@ -876,6 +898,10 @@ impl VideoReviewBox {
         self.path.borrow().clone()
     }
 
+    pub fn readout_text(&self) -> String {
+        self.readout.text().to_string()
+    }
+
     pub fn copy_file(&self) {
         let path = self.path.borrow().clone();
         if let Some(p) = path {
@@ -914,6 +940,9 @@ impl VideoReviewBox {
         // Until the real length is known the trim bar is locked: a handle dragged against
         // a guessed length would jump (or be thrown away) when the real one arrives.
         self.duration_known.set(false);
+        self.load_failed.set(false);
+        self.probe_failed.set(false);
+        self.probe_failed_ticks.set(0);
         self.trim.set(TrimRange::full(1.0));
         self.sync();
 
@@ -931,6 +960,16 @@ impl VideoReviewBox {
                     if me.load_gen.get() == next_gen && !me.duration_known.get() {
                         if let Some(d) = dur {
                             me.set_duration(d);
+                        } else {
+                            me.probe_failed.set(true);
+                            let empty_or_missing = me
+                                .path
+                                .borrow()
+                                .as_ref()
+                                .is_none_or(|p| std::fs::metadata(p).map(|m| m.len() == 0).unwrap_or(true));
+                            if empty_or_missing {
+                                me.set_load_failed();
+                            }
                         }
                     }
                 }
@@ -942,8 +981,15 @@ impl VideoReviewBox {
     }
 
     fn set_duration(&self, secs: f64) {
+        self.load_failed.set(false);
         self.trim.set(TrimRange::full(secs));
         self.duration_known.set(true);
+        self.sync();
+    }
+
+    fn set_load_failed(&self) {
+        self.duration_known.set(false);
+        self.load_failed.set(true);
         self.sync();
     }
 
@@ -982,9 +1028,17 @@ impl VideoReviewBox {
     }
 
     fn sync(&self) {
+        if self.load_failed.get() {
+            self.readout.set_text("This video could not be opened");
+            self.save_trim_btn.set_sensitive(false);
+            self.save_gif_btn.set_sensitive(false);
+            self.track.queue_draw();
+            return;
+        }
         if !self.duration_known.get() {
             self.readout.set_text("Reading the video…");
             self.save_trim_btn.set_sensitive(false);
+            self.save_gif_btn.set_sensitive(false);
             self.track.queue_draw();
             return;
         }
@@ -1000,11 +1054,15 @@ impl VideoReviewBox {
         } else {
             format!("Whole video  ·  {:.1} s", tr.span())
         });
+        self.save_gif_btn.set_sensitive(true);
         self.save_trim_btn.set_sensitive(trimmed);
         self.track.queue_draw();
     }
 
     fn draw_track(&self, da: &gtk::DrawingArea, cr: &gtk::cairo::Context, w: f64, h: f64) {
+        if w <= TRACK_PAD * 2.0 + 1.0 {
+            return;
+        }
         use std::f64::consts::{FRAC_PI_2, PI};
         let pill = |cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64| {
             let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
@@ -1097,6 +1155,10 @@ impl VideoReviewBox {
         let Some(src) = self.path.borrow().clone() else {
             return;
         };
+        if self.load_failed.get() {
+            (self.notify)("This video could not be opened");
+            return;
+        }
         if !self.duration_known.get() {
             (self.notify)("The video is still loading");
             return;

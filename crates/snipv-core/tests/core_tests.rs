@@ -400,3 +400,32 @@ fn window_hugs_image_aspect_ratio_without_wasted_space() {
     let (tw, th) = fit_window_for_image(0, 0, f64::NAN, 1920, 1080, 780, 300, pad, chrome_h);
     assert!(tw >= 780 && th >= 300);
 }
+
+#[test]
+fn all_eight_crop_handles_and_move_work_and_clamp() {
+    use snipv_core::geometry::MIN_CROP_SIZE;
+
+    let crop = RectI::new(100, 100, 400, 300);
+    let tol = 10.0;
+    let cases = [
+        (CropHandle::Nw, (100.0, 100.0), (20, 30), RectI::new(120, 130, 380, 270)),
+        (CropHandle::N, (300.0, 100.0), (15, 25), RectI::new(100, 125, 400, 275)),
+        (CropHandle::Ne, (500.0, 100.0), (-30, 20), RectI::new(100, 120, 370, 280)),
+        (CropHandle::E, (500.0, 250.0), (-40, 10), RectI::new(100, 100, 360, 300)),
+        (CropHandle::Se, (500.0, 400.0), (-20, -30), RectI::new(100, 100, 380, 270)),
+        (CropHandle::S, (300.0, 400.0), (10, -50), RectI::new(100, 100, 400, 250)),
+        (CropHandle::Sw, (100.0, 400.0), (25, -40), RectI::new(125, 100, 375, 260)),
+        (CropHandle::W, (100.0, 250.0), (35, -15), RectI::new(135, 100, 365, 300)),
+        (CropHandle::Move, (300.0, 250.0), (-200, 500), RectI::new(0, 300, 400, 300)),
+    ];
+    for (expected_h, pt, (dx, dy), expected_rect) in cases {
+        let h = hit_test_crop_handle(crop, pt, tol);
+        assert_eq!(h, expected_h, "hit_test mismatch at {pt:?}");
+        let got = apply_crop_drag(crop, h, dx, dy, 800, 600);
+        assert_eq!(got, expected_rect, "apply_crop_drag mismatch for {h:?}");
+    }
+
+    // Bottom-middle handle pushed all the way past the top must clamp to MIN_CROP_SIZE.
+    let min_s = apply_crop_drag(crop, CropHandle::S, 0, -500, 800, 600);
+    assert_eq!(min_s, RectI::new(100, 100, 400, MIN_CROP_SIZE));
+}

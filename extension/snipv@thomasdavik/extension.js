@@ -229,6 +229,8 @@ export default class SnipVBridge extends Extension {
 
     // Frosted glass belongs to the editor window (the one window that reports glass panes).
     _attachGlass(win) {
+        if (this._glassWin && this._glassWin !== win)
+            this._detachGlass(this._glassWin);
         this._glassWin = win;
         this._glass?.setWindow(win);
         this._watchOnScreen(win);
@@ -240,10 +242,17 @@ export default class SnipVBridge extends Extension {
     // A window the user deliberately parked half off-screen is left where it is.
     _watchOnScreen(win) {
         const inside = () => {
-            const f = win.get_frame_rect();
-            const a = Main.layoutManager.getWorkAreaForMonitor(win.get_monitor());
-            return f.x >= a.x && f.y >= a.y &&
-                f.x + f.width <= a.x + a.width && f.y + f.height <= a.y + a.height;
+            try {
+                const mon = win.get_monitor();
+                if (mon < 0)
+                    return false;
+                const f = win.get_frame_rect();
+                const a = Main.layoutManager.getWorkAreaForMonitor(mon);
+                return f.x >= a.x && f.y >= a.y &&
+                    f.x + f.width <= a.x + a.width && f.y + f.height <= a.y + a.height;
+            } catch {
+                return false;
+            }
         };
         let wasInside = inside();
         win.connectObject(
@@ -252,11 +261,15 @@ export default class SnipVBridge extends Extension {
             },
             'size-changed', () => {
                 try {
-                    if (win.fullscreen || win.maximized_horizontally || win.maximized_vertically)
+                    if (win.is_fullscreen?.() || win.fullscreen ||
+                        win.is_maximized?.() || win.maximized_horizontally || win.maximized_vertically)
+                        return;
+                    const mon = win.get_monitor();
+                    if (mon < 0)
                         return;
                     if (wasInside && !inside()) {
                         const f = win.get_frame_rect();
-                        const a = Main.layoutManager.getWorkAreaForMonitor(win.get_monitor());
+                        const a = Main.layoutManager.getWorkAreaForMonitor(mon);
                         const x = Math.max(a.x, Math.min(f.x, a.x + a.width - f.width));
                         const y = Math.max(a.y, Math.min(f.y, a.y + a.height - f.height));
                         if (x !== f.x || y !== f.y)
@@ -276,6 +289,7 @@ export default class SnipVBridge extends Extension {
             return;
         this._glassWin = null;
         this._glass?.setWindow(null);
+        win.disconnectObject(this);
     }
 
     SetGlass(panes) {

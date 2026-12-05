@@ -20,7 +20,9 @@ use recorder::{
 };
 use render::{generate_sample_desktop_rgba, generate_setup_notice_rgba, load_rgba_from_file};
 use shell::ShellBridge;
-use snipv_core::{CaptureKind, RecordingAudio, RectI, SnipDocument, SnipSettings, ToolKind};
+use snipv_core::{
+    CaptureKind, RecordingAudio, RectI, RgbaBuffer, SnipDocument, SnipSettings, ToolKind,
+};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -276,7 +278,18 @@ impl SnipVApp {
     }
 
     fn open_file(self: &Rc<Self>, path: &str) {
-        match load_rgba_from_file(std::path::Path::new(path)) {
+        let p = std::path::Path::new(path);
+        let is_video = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "webm" | "mkv" | "mov"));
+        if is_video {
+            let placeholder = RgbaBuffer::new_empty(64, 64);
+            let ed = self.ensure_editor(SnipDocument::new(placeholder));
+            ed.load_video(p);
+            return;
+        }
+        match load_rgba_from_file(p) {
             Ok(buf) => {
                 let ed = self.ensure_editor(SnipDocument::new(buf.clone()));
                 ed.load_picture(buf);

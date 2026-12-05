@@ -229,7 +229,7 @@ button.sv-primary.inline, button.sv-secondary.inline {
   margin: 6px 12px 16px;
 }
 
-.capture-pill, .inline-text-box {
+.capture-pill, .text-actions-bar, .inline-text-box {
   border-radius: 13px;
   padding: 5px;
   background-color: var(--sv-pop);
@@ -243,6 +243,7 @@ button.sv-primary.inline, button.sv-secondary.inline {
 }
 .capture-pill button.sv-btn { padding: 0 12px 0 9px; font-weight: 600; }
 .capture-pill button.sv-btn.icon-only { padding: 0; }
+.text-actions-bar .sv-status-label { margin: 0 8px 0 10px; }
 
 .capture-hint {
   padding: 5px 13px;
