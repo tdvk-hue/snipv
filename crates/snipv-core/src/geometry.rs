@@ -115,6 +115,27 @@ pub fn hit_test_crop_handle(
 
 pub const MIN_CROP_SIZE: i32 = 16;
 
+/// `clamp` that can never panic: the release build aborts on a panic, and `i32::clamp` /
+/// `f64::clamp` panic when `lo > hi` (which happens with tiny pictures or short strokes).
+/// When the range is empty, `lo` wins.
+#[inline]
+pub fn clamp_safe<T: PartialOrd + Copy>(v: T, lo: T, hi: T) -> T {
+    let hi = if hi < lo { lo } else { hi };
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Length of an arrow's head for a shaft of `width` drawn over `len` pixels: normally
+/// `3.8 × width` (at least 14), but never more than 55 % of a short arrow.
+pub fn arrow_head_len(width: f64, len: f64) -> f64 {
+    (width * 3.8).max(14.0).min((len * 0.55).max(0.0))
+}
+
 /// Applies a drag delta `(dx, dy)` to `start_crop` for `handle`, clamping strictly inside
 /// `[0..img_w, 0..img_h]` with at least `MIN_CROP_SIZE × MIN_CROP_SIZE`.
 pub fn apply_crop_drag(
@@ -147,32 +168,32 @@ pub fn apply_crop_drag(
 
     match handle {
         CropHandle::Nw => {
-            left = (left + dx).clamp(0, right - min_w);
-            top = (top + dy).clamp(0, bottom - min_h);
+            left = clamp_safe(left + dx, 0, right - min_w);
+            top = clamp_safe(top + dy, 0, bottom - min_h);
         }
         CropHandle::N => {
-            top = (top + dy).clamp(0, bottom - min_h);
+            top = clamp_safe(top + dy, 0, bottom - min_h);
         }
         CropHandle::Ne => {
-            right = (right + dx).clamp(left + min_w, img_w as i32);
-            top = (top + dy).clamp(0, bottom - min_h);
+            right = clamp_safe(right + dx, left + min_w, img_w as i32);
+            top = clamp_safe(top + dy, 0, bottom - min_h);
         }
         CropHandle::E => {
-            right = (right + dx).clamp(left + min_w, img_w as i32);
+            right = clamp_safe(right + dx, left + min_w, img_w as i32);
         }
         CropHandle::Se => {
-            right = (right + dx).clamp(left + min_w, img_w as i32);
-            bottom = (bottom + dy).clamp(top + min_h, img_h as i32);
+            right = clamp_safe(right + dx, left + min_w, img_w as i32);
+            bottom = clamp_safe(bottom + dy, top + min_h, img_h as i32);
         }
         CropHandle::S => {
-            bottom = (bottom + dy).clamp(top + min_h, img_h as i32);
+            bottom = clamp_safe(bottom + dy, top + min_h, img_h as i32);
         }
         CropHandle::Sw => {
-            left = (left + dx).clamp(0, right - min_w);
-            bottom = (bottom + dy).clamp(top + min_h, img_h as i32);
+            left = clamp_safe(left + dx, 0, right - min_w);
+            bottom = clamp_safe(bottom + dy, top + min_h, img_h as i32);
         }
         CropHandle::W => {
-            left = (left + dx).clamp(0, right - min_w);
+            left = clamp_safe(left + dx, 0, right - min_w);
         }
         CropHandle::Move | CropHandle::None => {}
     }

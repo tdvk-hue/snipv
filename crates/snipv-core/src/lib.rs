@@ -12,7 +12,8 @@ pub use annotations::{
 };
 pub use document::{DocSnapshot, SnipDocument};
 pub use geometry::{
-    CaptureMode, CropHandle, ViewportTransform, WindowRect, apply_crop_drag,
+    CaptureMode, CropHandle, ViewportTransform, WindowRect, apply_crop_drag, arrow_head_len,
+    clamp_safe,
     constrain_shift_line, constrain_shift_rect, hit_test_crop_handle, hit_test_window,
 };
 pub use interaction::{DragState, EditorSession, PointerEventResult, tool_edits_shapes};

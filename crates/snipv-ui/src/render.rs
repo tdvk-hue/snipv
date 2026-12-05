@@ -258,7 +258,7 @@ pub fn paint_annotation(
             if len > 1.0 {
                 let ux = dx / len;
                 let uy = dy / len;
-                let head_len = (width * 3.8).clamp(14.0, len * 0.55);
+                let head_len = snipv_core::arrow_head_len(*width, len);
                 let head_half_w = head_len * 0.52;
                 let shaft_end = (end.0 - ux * (head_len * 0.65), end.1 - uy * (head_len * 0.65));
                 cr.move_to(start.0, start.1);

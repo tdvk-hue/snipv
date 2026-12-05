@@ -343,3 +343,36 @@ fn reshaping_an_arrow_or_box_is_one_undo_step_and_keeps_the_anchor() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[test]
+fn short_arrows_and_tiny_crops_never_panic() {
+    use snipv_core::{arrow_head_len, clamp_safe};
+    // Regression: a 1–25 px arrow used to abort the app (`clamp` with min > max).
+    for len in [0.0, 0.5, 1.5, 5.0, 23.0, 25.4, 26.0, 400.0] {
+        for width in [1.0, 4.0, 20.0] {
+            let head = arrow_head_len(width, len);
+            assert!(head >= 0.0 && head <= (len * 0.55).max(0.0) + 1e-9, "{width} {len} {head}");
+        }
+    }
+    assert_eq!(arrow_head_len(4.0, 400.0), 15.2);
+    assert_eq!(clamp_safe(5, 10, 3), 10);
+    assert_eq!(clamp_safe(5.0, 0.0, 3.0), 3.0);
+
+    // Crop frame on a picture smaller than the minimum crop size, and on a frame that is
+    // already narrower than the minimum, dragged hard in every direction.
+    for (img_w, img_h, start) in [
+        (6u32, 6u32, RectI::new(0, 0, 6, 6)),
+        (40, 40, RectI::new(10, 10, 4, 4)),
+        (1, 1, RectI::new(0, 0, 1, 1)),
+    ] {
+        for h in [
+            CropHandle::Nw, CropHandle::N, CropHandle::Ne, CropHandle::E, CropHandle::Se,
+            CropHandle::S, CropHandle::Sw, CropHandle::W, CropHandle::Move,
+        ] {
+            for (dx, dy) in [(-500, -500), (500, 500), (-3, 7), (0, 0)] {
+                let r = apply_crop_drag(start, h, dx, dy, img_w, img_h);
+                assert!(r.w >= 0 && r.h >= 0);
+            }
+        }
+    }
+}
