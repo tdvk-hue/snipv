@@ -449,27 +449,10 @@ button.sv-btn.rec-discard.armed {
   box-shadow: 0 6px 20px var(--sv-shadow);
   color: var(--sv-fg);
 }
-.video-trim-bar scale { padding: 4px 0; min-height: 16px; }
-.video-trim-bar scale trough {
-  min-width: 120px;
-  min-height: 4px;
-  border-radius: 999px;
-  background-color: var(--sv-press);
-}
-.video-trim-bar scale highlight {
-  min-width: 4px;
-  min-height: 4px;
-  border-radius: 999px;
-  background-color: var(--sv-accent);
-}
-.video-trim-bar scale slider {
-  min-width: 14px;
-  min-height: 14px;
-  margin: -5px;
-  border-radius: 999px;
-  background-color: #ffffff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
-}
+.trim-track { color: var(--sv-accent); min-height: 30px; }
+.video-frame { border-radius: 10px; background-color: #000000; }
+button.sv-btn.labelled { padding: 0 11px 0 8px; font-weight: 500; }
+button.sv-secondary:disabled { opacity: 0.38; }
 "#;
 
 pub fn dynamic_css(settings: &SnipSettings, is_dark: bool) -> String {

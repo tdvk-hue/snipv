@@ -1,6 +1,6 @@
 use crate::canvas::{CanvasCallbacks, EditorCanvas, OcrOverlayState};
 use crate::icons::{Icon, IconView, icon, icon_button, icon_label_button};
-use crate::recorder::{VideoReviewBox, copy_video_uri};
+use crate::recorder::VideoReviewBox;
 use crate::render::{
     BorderStyle, export_document_png_bytes, generate_sample_desktop_rgba, load_rgba_from_file,
     render_document_surface_with_border, save_document_to_file,
@@ -492,15 +492,27 @@ impl EditorWindow {
                     return glib::Propagation::Proceed;
                 }
                 let lower = key.to_lower();
+                // While a video is showing, the picture underneath is hidden: its tools,
+                // undo, save and print must not react. Only what makes sense for a video does.
+                if ed_ref.is_video() {
+                    match (ctrl, lower) {
+                        (true, gdk::Key::c) => ed_ref.video_review.copy_file(),
+                        (true, gdk::Key::n) => (ed_ref.on_new_snip)(),
+                        (true, gdk::Key::o) => ed_ref.open_picture_dialog(),
+                        (true, gdk::Key::s) => {
+                            ed_ref.show_toast("Already saved · find it with Show in folder")
+                        }
+                        (false, gdk::Key::space) | (false, gdk::Key::k) => {
+                            ed_ref.video_review.toggle_play()
+                        }
+                        _ => return glib::Propagation::Proceed,
+                    }
+                    return glib::Propagation::Stop;
+                }
                 if ctrl {
                     match lower {
                         gdk::Key::c => {
-                            if ed_ref.body_stack.visible_child_name().as_deref() == Some("video") {
-                                if let Some(p) = ed_ref.video_review.current_path() {
-                                    copy_video_uri(&p);
-                                    ed_ref.show_toast("Copied video file link");
-                                }
-                            } else if !ed_ref.copy_selected_ocr_text_if_any() {
+                            if !ed_ref.copy_selected_ocr_text_if_any() {
                                 ed_ref.copy_to_clipboard();
                             }
                         }
@@ -588,6 +600,9 @@ impl EditorWindow {
         {
             let ed_ref = Rc::clone(&ed);
             win.connect_close_request(move |_| {
+                // The window is only hidden when closed; a playing video must not keep
+                // sounding from an invisible window.
+                ed_ref.video_review.pause();
                 if let Some(g) = &ed_ref.glass {
                     g.stop();
                 }
@@ -623,6 +638,10 @@ impl EditorWindow {
         self.show_picture(buf);
     }
 
+    pub fn is_video(&self) -> bool {
+        self.body_stack.visible_child_name().as_deref() == Some("video")
+    }
+
     pub fn load_video(&self, path: &std::path::Path) {
         self.close_text_actions();
         self.crop_bar.set_visible(false);
@@ -644,6 +663,7 @@ impl EditorWindow {
     }
 
     fn show_picture(&self, buf: RgbaBuffer) {
+        self.video_review.pause();
         self.close_text_actions();
         self.photo_strip.set_visible(true);
         for w in &self.photo_actions {
@@ -731,6 +751,15 @@ impl EditorWindow {
 
     /// Shares the current picture using GNOME's app chooser ("Open With / Share").
     pub fn share_picture(&self) {
+        if self.is_video() {
+            // Share what is on screen: the video, not the hidden picture.
+            if let Some(p) = self.video_review.current_path() {
+                let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&p)));
+                launcher.set_always_ask(true);
+                launcher.launch(Some(&self.win), gio::Cancellable::NONE, |_| {});
+            }
+            return;
+        }
         self.canvas.commit_pending_text();
         let doc = self.canvas.state.borrow().session.doc.clone();
         let border = self.border_style();
@@ -753,6 +782,10 @@ impl EditorWindow {
 
     /// Prints the picture with everything drawn on it, scaled to fit one page.
     pub fn print(&self) {
+        if self.is_video() {
+            self.show_toast("Printing is for pictures");
+            return;
+        }
         self.canvas.commit_pending_text();
         let doc = self.canvas.state.borrow().session.doc.clone();
         let Ok(surface) = render_document_surface_with_border(&doc, None, self.border_style()) else {
@@ -794,7 +827,8 @@ impl EditorWindow {
                 (g.width(), g.height(), m.scale())
             })
             .unwrap_or((1920, 1080, 1.0));
-        let chrome_h = 52 + 36;
+        // Toolbar (57) + status bar (35) + frame border, so a snip that fits opens at 100 %.
+        let chrome_h = 57 + 35 + 4;
         let pad = (crate::canvas::CANVAS_PADDING * 2.0) as i32 + 2;
         let want_w = (img_w as f64 / scale).ceil() as i32 + pad;
         let want_h = (img_h as f64 / scale).ceil() as i32 + pad + chrome_h;

@@ -648,20 +648,23 @@ pub fn copy_video_uri(path: &Path) -> bool {
     false
 }
 
-#[derive(Clone)]
+/// The screen shown after a recording: the video, one trim track with two handles, and the
+/// things you can do with the clip.
 pub struct VideoReviewBox {
     pub root: gtk::Box,
     video: gtk::Video,
-    path: Rc<RefCell<Option<PathBuf>>>,
-    trim: Rc<RefCell<TrimRange>>,
-    start_scale: gtk::Scale,
-    end_scale: gtk::Scale,
-    start_lbl: gtk::Label,
-    end_lbl: gtk::Label,
-    len_lbl: gtk::Label,
-    syncing: Rc<Cell<bool>>,
+    track: gtk::DrawingArea,
+    readout: gtk::Label,
+    save_trim_btn: gtk::Button,
+    path: RefCell<Option<PathBuf>>,
+    trim: Cell<TrimRange>,
+    /// Which end is being dragged: 0 = start, 1 = end, 2 = just scrubbing the playhead.
+    grabbed: Cell<u8>,
+    drag_origin_x: Cell<f64>,
     notify: Rc<dyn Fn(&str)>,
 }
+
+const TRACK_PAD: f64 = 12.0;
 
 impl VideoReviewBox {
     pub fn new(host_win: &gtk::Window, on_notify: impl Fn(&str) + 'static) -> Rc<Self> {
@@ -676,87 +679,129 @@ impl VideoReviewBox {
         video.set_loop(false);
         video.set_hexpand(true);
         video.set_vexpand(true);
+        video.add_css_class("video-frame");
+        video.set_overflow(gtk::Overflow::Hidden);
         root.append(&video);
 
-        let trim_bar = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        trim_bar.add_css_class("video-trim-bar");
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        card.add_css_class("video-trim-bar");
 
-        let sliders_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let trim_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let cut_ic = IconView::new(Icon::Scissors);
-        sliders_row.append(&cut_ic.widget);
+        cut_ic.widget.set_tooltip_text(Some("Trim: drag the two ends to cut the start or the end"));
+        cut_ic.widget.set_can_target(true);
+        trim_row.append(&cut_ic.widget);
 
-        let start_lbl = gtk::Label::new(Some("Start 00:00.0"));
-        start_lbl.add_css_class("sv-status-label");
-        let start_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 10.0, 0.1);
-        start_scale.set_draw_value(false);
-        start_scale.set_hexpand(true);
+        let track = gtk::DrawingArea::new();
+        track.set_content_height(30);
+        track.set_hexpand(true);
+        track.add_css_class("trim-track");
+        track.set_cursor_from_name(Some("pointer"));
+        trim_row.append(&track);
 
-        let end_lbl = gtk::Label::new(Some("End 00:10.0"));
-        end_lbl.add_css_class("sv-status-label");
-        let end_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 10.0, 0.1);
-        end_scale.set_draw_value(false);
-        end_scale.set_hexpand(true);
+        let readout = gtk::Label::new(Some(""));
+        readout.add_css_class("sv-status-label");
+        readout.set_width_chars(27);
+        readout.set_xalign(1.0);
+        trim_row.append(&readout);
+        card.append(&trim_row);
 
-        let len_lbl = gtk::Label::new(Some("10.0s"));
-        len_lbl.add_css_class("rec-timer");
-
-        sliders_row.append(&start_lbl);
-        sliders_row.append(&start_scale);
-        sliders_row.append(&end_lbl);
-        sliders_row.append(&end_scale);
-        sliders_row.append(&len_lbl);
-        trim_bar.append(&sliders_row);
-
-        let actions_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let actions_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         actions_row.set_halign(gtk::Align::End);
-
-        let btn_save_trim = make_action_btn(Icon::Save, "Save trimmed MP4");
-        let btn_gif = make_action_btn(Icon::Image, "Export GIF");
-        let btn_copy = make_action_btn(Icon::Copy, "Copy video");
-        let btn_folder = make_action_btn(Icon::Folder, "Show in folder");
-        let btn_share = make_action_btn(Icon::Share, "Share");
-
-        actions_row.append(&btn_save_trim);
+        let btn_save_trim = make_action_btn(
+            Icon::Save,
+            "Save trimmed copy",
+            "Saves only the part between the two handles as a new video",
+        );
+        btn_save_trim.add_css_class("sv-secondary");
+        btn_save_trim.add_css_class("compact");
+        btn_save_trim.remove_css_class("sv-btn");
+        let btn_gif = make_action_btn(
+            Icon::Image,
+            "Save as GIF",
+            "Saves the selected part as an animated picture (no sound)",
+        );
+        let btn_copy = make_action_btn(Icon::Copy, "Copy", "Copy the video file (Ctrl+C)");
+        let btn_folder = make_action_btn(Icon::Folder, "Show in folder", "Open the folder it was saved in");
+        let btn_share = make_action_btn(Icon::Share, "Share", "Send the video with another app");
         actions_row.append(&btn_gif);
         actions_row.append(&btn_copy);
         actions_row.append(&btn_folder);
         actions_row.append(&btn_share);
-        trim_bar.append(&actions_row);
-
-        root.append(&trim_bar);
+        actions_row.append(&btn_save_trim);
+        card.append(&actions_row);
+        root.append(&card);
 
         let me = Rc::new(Self {
             root,
             video,
-            path: Rc::new(RefCell::new(None)),
-            trim: Rc::new(RefCell::new(TrimRange::full(10.0))),
-            start_scale,
-            end_scale,
-            start_lbl,
-            end_lbl,
-            len_lbl,
-            syncing: Rc::new(Cell::new(false)),
+            track,
+            readout,
+            save_trim_btn: btn_save_trim.clone(),
+            path: RefCell::new(None),
+            trim: Cell::new(TrimRange::full(10.0)),
+            grabbed: Cell::new(2),
+            drag_origin_x: Cell::new(0.0),
             notify,
         });
 
         {
-            let m = me.clone();
-            me.start_scale.connect_value_changed(move |s| {
-                if m.syncing.get() {
-                    return;
+            let weak = Rc::downgrade(&me);
+            me.track.set_draw_func(move |da, cr, w, h| {
+                if let Some(m) = weak.upgrade() {
+                    m.draw_track(da, cr, w as f64, h as f64);
                 }
-                m.trim.borrow_mut().set_start(s.value());
-                m.sync_labels();
             });
         }
         {
+            let drag = gtk::GestureDrag::new();
             let m = me.clone();
-            me.end_scale.connect_value_changed(move |s| {
-                if m.syncing.get() {
-                    return;
+            drag.connect_drag_begin(move |_, x, _| {
+                let tr = m.trim.get();
+                let w = m.track.width() as f64;
+                let (sx, ex) = (m.time_to_x(tr.start_secs, w), m.time_to_x(tr.end_secs, w));
+                let (ds, de) = ((x - sx).abs(), (x - ex).abs());
+                let near = 16.0;
+                // Where the two handles sit on top of each other, the side you press on wins.
+                let which = if ds <= near && (ds < de || (ds == de && x < sx)) {
+                    0
+                } else if de <= near {
+                    1
+                } else {
+                    2
+                };
+                m.grabbed.set(which);
+                m.drag_origin_x.set(x);
+                m.pause();
+                m.drag_to(x);
+            });
+            let m = me.clone();
+            drag.connect_drag_update(move |_, dx, _| m.drag_to(m.drag_origin_x.get() + dx));
+            me.track.add_controller(drag);
+        }
+        {
+            // Keeps the playhead moving and makes Play preview exactly the part that is kept.
+            let weak = Rc::downgrade(&me);
+            glib::timeout_add_local(Duration::from_millis(80), move || {
+                let Some(m) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if m.root.is_mapped() {
+                    if let Some(stream) = m.video.media_stream() {
+                        if stream.is_playing() {
+                            let tr = m.trim.get();
+                            let now = stream.timestamp() as f64 / 1_000_000.0;
+                            if now >= tr.end_secs - 0.02 {
+                                stream.pause();
+                                stream.seek((tr.start_secs * 1_000_000.0) as i64);
+                            } else if now < tr.start_secs - 0.05 {
+                                stream.seek((tr.start_secs * 1_000_000.0) as i64);
+                            }
+                            m.track.queue_draw();
+                        }
+                    }
                 }
-                m.trim.borrow_mut().set_end(s.value());
-                m.sync_labels();
+                glib::ControlFlow::Continue
             });
         }
         {
@@ -769,12 +814,7 @@ impl VideoReviewBox {
         }
         {
             let m = me.clone();
-            btn_copy.connect_clicked(move |_| {
-                if let Some(p) = m.path.borrow().as_ref() {
-                    copy_video_uri(p);
-                    (m.notify)("Copied video file link");
-                }
-            });
+            btn_copy.connect_clicked(move |_| m.copy_file());
         }
         {
             let m = me.clone();
@@ -793,12 +833,7 @@ impl VideoReviewBox {
                 if let Some(p) = m.path.borrow().as_ref() {
                     let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(p)));
                     launcher.set_always_ask(true);
-                    let n = m.notify.clone();
-                    launcher.launch(Some(&win), gio::Cancellable::NONE, move |res| {
-                        if res.is_err() {
-                            n("Share cancelled");
-                        }
-                    });
+                    launcher.launch(Some(&win), gio::Cancellable::NONE, |_| {});
                 }
             });
         }
@@ -810,46 +845,188 @@ impl VideoReviewBox {
         self.path.borrow().clone()
     }
 
-    pub fn load_file(&self, path: &Path) {
-        *self.path.borrow_mut() = Some(path.to_path_buf());
-        let file = gio::File::for_path(path);
-        self.video.set_file(Some(&file));
-        let dur = probe_duration_secs(path);
-        *self.trim.borrow_mut() = TrimRange::full(dur);
-        self.syncing.set(true);
-        self.start_scale.set_range(0.0, dur);
-        self.end_scale.set_range(0.0, dur);
-        self.syncing.set(false);
-        self.sync_labels();
+    pub fn copy_file(&self) {
+        let path = self.path.borrow().clone();
+        if let Some(p) = path {
+            if copy_video_uri(&p) {
+                (self.notify)("Copied the video file");
+            } else {
+                (self.notify)("Could not copy the video");
+            }
+        }
     }
 
-    fn sync_labels(&self) {
-        let tr = *self.trim.borrow();
-        self.syncing.set(true);
-        self.start_scale.set_value(tr.start_secs);
-        self.end_scale.set_value(tr.end_secs);
-        self.syncing.set(false);
-        self.start_lbl
-            .set_text(&format!("Start {}", format_mmss_tenths(tr.start_secs)));
-        self.end_lbl
-            .set_text(&format!("End {}", format_mmss_tenths(tr.end_secs)));
-        self.len_lbl.set_text(&format!("{:.1}s", tr.span()));
+    pub fn toggle_play(&self) {
+        if let Some(stream) = self.video.media_stream() {
+            if stream.is_playing() {
+                stream.pause();
+            } else {
+                stream.play();
+            }
+        }
+    }
+
+    /// Stops playback (used when the window is closed or another capture starts).
+    pub fn pause(&self) {
+        if let Some(stream) = self.video.media_stream() {
+            if stream.is_playing() {
+                stream.pause();
+            }
+        }
+    }
+
+    pub fn load_file(&self, path: &Path) {
+        *self.path.borrow_mut() = Some(path.to_path_buf());
+        self.video.set_file(Some(&gio::File::for_path(path)));
+        self.trim.set(TrimRange::full(probe_duration_secs(path)));
+        self.sync();
+    }
+
+    fn time_to_x(&self, secs: f64, width: f64) -> f64 {
+        let dur = self.trim.get().duration_secs.max(0.2);
+        TRACK_PAD + (secs / dur).clamp(0.0, 1.0) * (width - TRACK_PAD * 2.0).max(1.0)
+    }
+
+    fn x_to_time(&self, x: f64, width: f64) -> f64 {
+        let dur = self.trim.get().duration_secs.max(0.2);
+        ((x - TRACK_PAD) / (width - TRACK_PAD * 2.0).max(1.0)).clamp(0.0, 1.0) * dur
+    }
+
+    fn drag_to(&self, x: f64) {
+        let t = self.x_to_time(x, self.track.width() as f64);
+        let mut tr = self.trim.get();
+        let shown = match self.grabbed.get() {
+            0 => {
+                tr.set_start(t);
+                tr.start_secs
+            }
+            1 => {
+                tr.set_end(t);
+                tr.end_secs
+            }
+            _ => t,
+        };
+        self.trim.set(tr);
+        // Show the exact frame under the handle while dragging.
+        if let Some(stream) = self.video.media_stream() {
+            if stream.is_prepared() {
+                stream.seek((shown * 1_000_000.0) as i64);
+            }
+        }
+        self.sync();
+    }
+
+    fn sync(&self) {
+        let tr = self.trim.get();
+        let trimmed = tr.start_secs > 0.05 || tr.end_secs < tr.duration_secs - 0.05;
+        self.readout.set_text(&if trimmed {
+            format!(
+                "{} – {}  ·  keeps {:.1} s",
+                format_mmss_tenths(tr.start_secs),
+                format_mmss_tenths(tr.end_secs),
+                tr.span()
+            )
+        } else {
+            format!("Whole video  ·  {:.1} s", tr.span())
+        });
+        self.save_trim_btn.set_sensitive(trimmed);
+        self.track.queue_draw();
+    }
+
+    fn draw_track(&self, da: &gtk::DrawingArea, cr: &gtk::cairo::Context, w: f64, h: f64) {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let pill = |cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64| {
+            let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+            cr.new_sub_path();
+            cr.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
+            cr.arc(x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
+            cr.arc(x + r, y + h - r, r, FRAC_PI_2, PI);
+            cr.arc(x + r, y + r, r, PI, PI + FRAC_PI_2);
+            cr.close_path();
+        };
+        // Accent colour comes from the theme (`.trim-track { color: var(--sv-accent) }`),
+        // the neutral track from the readout label's text colour.
+        let accent = da.color();
+        let neutral = self.readout.color();
+        let tr = self.trim.get();
+        let (sx, ex) = (self.time_to_x(tr.start_secs, w), self.time_to_x(tr.end_secs, w));
+        let mid = h * 0.5;
+
+        pill(cr, TRACK_PAD, mid - 3.0, w - TRACK_PAD * 2.0, 6.0, 3.0);
+        cr.set_source_rgba(
+            neutral.red() as f64,
+            neutral.green() as f64,
+            neutral.blue() as f64,
+            0.30,
+        );
+        let _ = cr.fill();
+
+        pill(cr, sx, mid - 3.0, (ex - sx).max(1.0), 6.0, 3.0);
+        cr.set_source_rgba(
+            accent.red() as f64,
+            accent.green() as f64,
+            accent.blue() as f64,
+            1.0,
+        );
+        let _ = cr.fill();
+
+        // Playhead
+        if let Some(stream) = self.video.media_stream() {
+            let now = stream.timestamp() as f64 / 1_000_000.0;
+            if now > 0.0 {
+                let px = self.time_to_x(now, w);
+                cr.set_line_width(2.0);
+                cr.set_source_rgba(
+                    neutral.red() as f64,
+                    neutral.green() as f64,
+                    neutral.blue() as f64,
+                    0.95,
+                );
+                cr.move_to(px, mid - 9.0);
+                cr.line_to(px, mid + 9.0);
+                let _ = cr.stroke();
+            }
+        }
+
+        for hx in [sx, ex] {
+            pill(cr, hx - 6.5, mid - 11.5 + 1.0, 13.0, 23.0, 5.0);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.22);
+            let _ = cr.fill();
+            pill(cr, hx - 6.0, mid - 11.0, 12.0, 22.0, 4.5);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+            let _ = cr.fill_preserve();
+            cr.set_line_width(1.5);
+            cr.set_source_rgba(
+                accent.red() as f64,
+                accent.green() as f64,
+                accent.blue() as f64,
+                1.0,
+            );
+            let _ = cr.stroke();
+            // Grip line
+            cr.set_line_width(1.5);
+            cr.move_to(hx, mid - 4.5);
+            cr.line_to(hx, mid + 4.5);
+            let _ = cr.stroke();
+        }
     }
 
     fn run_export(self: &Rc<Self>, as_gif: bool) {
         let Some(src) = self.path.borrow().clone() else {
             return;
         };
-        let tr = *self.trim.borrow();
-        let parent = src.parent().unwrap_or_else(|| Path::new("."));
+        let tr = self.trim.get();
+        let parent = src.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let stem = src
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("Snippit-clip");
+            .unwrap_or("Snippit-clip")
+            .to_string();
+        // Never overwrite something saved earlier.
         let out = if as_gif {
-            parent.join(format!("{stem}.gif"))
+            unique_path(&parent, &stem, "gif")
         } else {
-            parent.join(format!("{stem}-trimmed.mp4"))
+            unique_path(&parent, &format!("{stem}-trimmed"), "mp4")
         };
         let src_s = src.to_string_lossy().into_owned();
         let out_s = out.to_string_lossy().into_owned();
@@ -859,36 +1036,32 @@ impl VideoReviewBox {
             ffmpeg_trim_args(&src_s, tr.start_secs, tr.end_secs, &out_s)
         };
         (self.notify)(if as_gif {
-            "Exporting GIF…"
+            "Making the GIF…"
         } else {
-            "Saving trimmed clip…"
+            "Saving the trimmed copy…"
         });
 
         let (tx, rx) = mpsc::channel::<bool>();
+        let out_thread = out.clone();
         std::thread::spawn(move || {
-            let ok = Command::new("ffmpeg")
-                .args(&args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+            let ok = run_ffmpeg(&args) && out_thread.exists();
+            if !ok {
+                let _ = std::fs::remove_file(&out_thread);
+            }
             let _ = tx.send(ok);
         });
 
         let weak = Rc::downgrade(self);
-        let out_clone = out.clone();
         glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
             Ok(ok) => {
                 if let Some(me) = weak.upgrade() {
                     if ok {
-                        let name = out_clone
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("clip");
+                        let name = out.file_name().and_then(|s| s.to_str()).unwrap_or("clip");
                         (me.notify)(&format!("Saved {name}"));
+                    } else if as_gif {
+                        (me.notify)("The GIF could not be made");
                     } else {
-                        (me.notify)("Export failed — check ffmpeg");
+                        (me.notify)("The trimmed copy could not be saved");
                     }
                 }
                 glib::ControlFlow::Break
@@ -899,10 +1072,12 @@ impl VideoReviewBox {
     }
 }
 
-fn make_action_btn(icon: Icon, text: &str) -> gtk::Button {
+fn make_action_btn(icon: Icon, text: &str, tooltip: &str) -> gtk::Button {
     let btn = gtk::Button::new();
     btn.add_css_class("sv-btn");
+    btn.add_css_class("labelled");
     btn.set_focusable(false);
+    btn.set_tooltip_text(Some(tooltip));
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.set_halign(gtk::Align::Center);
     row.append(&IconView::new(icon).widget);

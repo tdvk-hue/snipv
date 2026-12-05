@@ -145,6 +145,9 @@ impl CanvasState {
     pub fn reset_view(&mut self) {
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
+        // The picture just changed size or place; the remembered pointer spot no longer
+        // matches, so the pen tip must not be drawn there until the pointer moves again.
+        self.hover_img_pt = None;
     }
 
     pub fn is_drawing(&self) -> bool {
