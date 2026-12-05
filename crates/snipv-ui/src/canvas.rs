@@ -14,6 +14,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub const CANVAS_PADDING: f64 = 28.0;
+/// How far a small picture may be enlarged to fill the window.
+pub const FILL_MAX_UPSCALE: f64 = 4.0;
 const HANDLE_GRAB_PX: f64 = 11.0;
 
 #[derive(Debug, Clone)]
@@ -129,12 +131,43 @@ impl CanvasState {
             CANVAS_PADDING,
             self.zoom,
             self.pan,
-            1.0 / ds,
+            // The picture fills the window like in Windows Snipping Tool: a small snip or
+            // crop is enlarged (up to FILL_MAX_UPSCALE), a large one is shrunk to fit.
+            FILL_MAX_UPSCALE / ds,
         );
+        // Nearly true size anyway (within 8 %)? Then show exactly 100 %: perfectly sharp
+        // beats a hair bigger.
+        let filling = (self.zoom - 1.0).abs() < 1e-6;
+        if filling && vp.scale * ds > 1.0 && vp.scale * ds < 1.08 {
+            vp = ViewportTransform::compute_with_max_fit(
+                self.session.doc.width(),
+                self.session.doc.height(),
+                widget_w.max(1.0),
+                widget_h.max(1.0),
+                CANVAS_PADDING,
+                self.zoom,
+                self.pan,
+                1.0 / ds,
+            );
+        }
         // Snap to the physical pixel grid so a 100 % view is not softened.
         vp.offset_x = (vp.offset_x * ds).round() / ds;
         vp.offset_y = (vp.offset_y * ds).round() / ds;
         vp
+    }
+
+    /// Switches between "fill the window" and true size (one picture pixel per screen pixel).
+    pub fn toggle_fill_or_actual_size(&mut self, widget_w: f64, widget_h: f64) {
+        let filling = (self.zoom - 1.0).abs() < 1e-6;
+        self.reset_view();
+        if filling {
+            let fill_scale = self.viewport(widget_w, widget_h).scale;
+            let actual = 1.0 / self.device_scale.max(0.25);
+            // Already at true size when filling (picture is as big as the window allows).
+            if (fill_scale - actual).abs() > 1e-3 {
+                self.zoom = (actual / fill_scale).clamp(MIN_ZOOM, MAX_ZOOM);
+            }
+        }
     }
 
     /// True zoom in percent, where 100 means one screenshot pixel per screen pixel.
@@ -782,7 +815,8 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
         cr.translate(ix, iy);
         cr.scale(vp.scale, vp.scale);
         let _ = cr.set_source_surface(surf, 0.0, 0.0);
-        if vp.scale > 1.6 {
+        if vp.scale * s.device_scale > 4.0 {
+            // Zoomed far in: show honest, sharp pixels instead of a smeared picture.
             cr.source().set_filter(cairo::Filter::Nearest);
         }
         let _ = cr.paint();

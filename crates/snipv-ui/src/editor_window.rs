@@ -335,7 +335,7 @@ impl EditorWindow {
         zoom_btn.add_css_class("sv-btn");
         zoom_btn.add_css_class("small");
         zoom_btn.add_css_class("text");
-        zoom_btn.set_tooltip_text(Some("Fit the whole picture (Ctrl+0)"));
+        zoom_btn.set_tooltip_text(Some("Switch between filling the window and true size (Ctrl+0)"));
         let zoom_in = icon_button(Icon::Plus, "Zoom in (Ctrl+scroll)");
         zoom_in.add_css_class("sv-btn");
         zoom_in.add_css_class("small");
@@ -921,8 +921,13 @@ impl EditorWindow {
         self.canvas.queue_draw();
     }
 
+    /// Zoom button / Ctrl+0: fill the window, or — if it already fills — true size.
     pub fn fit_view(&self) {
-        self.canvas.state.borrow_mut().reset_view();
+        let (w, h) = (self.canvas.da.width() as f64, self.canvas.da.height() as f64);
+        self.canvas
+            .state
+            .borrow_mut()
+            .toggle_fill_or_actual_size(w, h);
         self.canvas.queue_draw();
         self.sync_status();
     }

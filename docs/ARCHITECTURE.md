@@ -69,8 +69,14 @@ reasonably possible.
 - `clamp(min, max)` panics when `min > max`. With sizes that depend on the picture or a drag, use `snipv_core::clamp_safe` or `.max().min()`. (A 1–25 px arrow used to kill the app this way.)
 - Drop every `RefCell` borrow of the canvas state before calling a callback or a GTK method that can re-enter.
 
+**The picture fills the window** (`CanvasState::viewport`)
+- Every picture is shown as large as the window allows: big ones shrink to fit, small ones are enlarged (up to 4×). A crop is treated exactly like a fresh snip of that size, so right after cropping the UI looks as if the crop had been the original screenshot.
+- Undoing a crop (Ctrl+Z) shows the full picture filling the window again; redo (Ctrl+Y) shows the crop filling again. Back and forth as often as wanted; the view is re-fitted every time the picture changes.
+- If filling would land within 8 % of true size, it is shown at exactly 100 % (sharp beats a hair bigger).
+- The zoom number (or Ctrl+0) switches between "fill" and true size. Copy and save always use the true-size picture.
+
 **Sharpness and speed**
-- 100 % zoom means one screenshot pixel = one physical pixel, also at 125 % display scaling (`CanvasState::viewport`).
+- 100 % zoom means one screenshot pixel = one physical pixel, also at 125 % display scaling.
 - The screenshot with blur/pixelate applied is cached (`CanvasState::baked`); only the area being dragged is recomputed live. Never re-process the whole picture per mouse move.
 
 ## Design rules
@@ -100,6 +106,7 @@ recording with sound, trim and the bridge's window handling are all exercised fo
 Nothing shows on the TV and the real session's settings are untouched.
 ```
 tools/headless/run.sh python3 tools/headless/scenario_draw_crop_undo.py
+tools/headless/run.sh python3 tools/headless/scenario_crop_fills.py
 tools/headless/run.sh python3 tools/headless/scenario_menus_text.py
 tools/headless/run.sh python3 tools/headless/scenario_record_trim.py        # THEME=light|dark
 tools/headless/run.sh python3 tools/headless/scenario_fullscreen_record.py
