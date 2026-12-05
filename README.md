@@ -24,6 +24,9 @@ Windows 11 Snipping Tool for GNOME on Wayland — same workflow, only better. Ru
 | ![Shapes menu with colour, thickness and fill, light mode](docs/screenshots/shapes-menu-light.png) | ![Trimming a screen recording](docs/screenshots/video-trim.png) |
 | Shapes, colour, thickness and fill | Trim a recording by dragging the two ends |
 
+![Floating recording bar with timer, audio status, Stop and Discard](docs/screenshots/recording-bar.png)
+*Floating recording bar kept outside the recorded area (Win + Shift + R starts and stops).*
+
 Install: `./install.sh` (then log out and in once). Remove: `./uninstall.sh`.
 
 How it is built, the rules for changing it, how it is tested without touching the real screen,

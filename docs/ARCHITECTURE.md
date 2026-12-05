@@ -22,7 +22,7 @@ reasonably possible.
 | README pictures | `docs/screenshots` | The only PNGs in Git (`.gitignore` exception). Taken by the test tool; refresh them from `_work/headless/` after a visible change. |
 
 ### `snipv-ui` files
-- `main.rs` — start-up, single-instance handling, `start_capture(use_delay, kind)`, `--capture-video`, and the headless `--render-preview` screenshot mode.
+- `main.rs` — start-up, single-instance handling, `start_capture(use_delay, kind)`, `--open` (pictures and videos), `--capture-video`, and the headless `--render-preview` screenshot mode.
 - `capture_overlay.rs` — the frozen full-screen capture screen with Photo/Video switch, mode bar (Rectangle · Window · Full screen · Freeform), and System Audio / Microphone toggles.
 - `recorder.rs` — screen recording controller (`org.gnome.Shell.Screencast` D-Bus + `pw-record` PipeWire audio + `ffmpeg` muxing), the floating recording bar, and `VideoReviewBox` (`gtk::Video`, one trim track with two handles, Save trimmed copy, Save as GIF, Copy, Show in folder, Share).
 - `editor_window.rs` — the editor: toolbar, photo/video `gtk::Stack`, menus, shortcuts, undo/redo policy (`step_history`), copy/save/open/share/print, Text actions OCR overlay, toasts, status bar.
@@ -65,7 +65,7 @@ reasonably possible.
 - Exports (trimmed copy, GIF) never overwrite an earlier file (`unique_file_name`).
 - While a video is showing, picture-only shortcuts and actions do nothing to the hidden picture (`EditorWindow::is_video`). Space plays/pauses, Ctrl+C copies the video file. Play previews exactly the trimmed part.
 - A failure is always shown to the user (toast, or a desktop notification when no window is up), never only printed.
-- The trim bar is locked ("Reading the video…", no handles, no export) until the video's real length is known. The length is read in the background (`ffprobe`), with the player's own value as fallback; never trim against a guessed length, or a handle the user is dragging jumps when the real one arrives.
+- The trim bar is locked ("Reading the video…", no handles, no export) until the video's real length is known. The length is read in the background (`ffprobe`), with the player's own value as fallback; if the file is empty or unreadable, it shows `"This video could not be opened"` and keeps export locked instead of hanging or trimming against a guessed length.
 
 **Quick redact** (`ocr.rs`)
 - When unsure, hide it: wrongly hiding something is harmless, missing a phone number is not. Dates (`05.12.2026`, `2026-12-05`) and real IP addresses are left alone, but four dotted pairs (`22.33.44.55`) are a phone number. `ocr_tests.rs` lists the formats that must be caught and those that must not.
@@ -128,7 +128,8 @@ A run that only says "alive" proves little: add a `check(...)` for what should h
 
 **Aim by name, never by screen coordinates.** The window resizes and moves, so fixed pixel
 positions silently click the wrong thing. In test runs the app publishes where its controls
-and the picture are (`SNIPV_TEST_LAYOUT`, written by `publish_layout_for_tests`), and a
+and the picture are (`SNIPV_TEST_LAYOUT`, written by `publish_layout_for_tests`, plus `.capture.json`
+for the capture overlay pill), and a
 test-only Shell helper (`tools/headless/snippit-test@local`, never installed for real use)
 reports where windows are and can maximize, move or resize one. `drv.py` builds on both:
 `click_on('Crop')` (start of a tooltip or label), `drag_img(0.1, 0.1, 0.5, 0.5)` (fractions

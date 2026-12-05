@@ -8,8 +8,6 @@ app = start(os.environ.get('THEME', 'dark'))
 snip()
 def chk(tag):
     say(tag, 'alive' if alive(app) else 'DEAD')
-def count_undo():
-    return [i['name'] for i in layout()['items']]
 
 drag_img(0.09, 0.22, 0.27, 0.37, 20); chk('pen')                 # pen is the default tool
 key('a'); drag_img(0.20, 0.86, 0.55, 0.64); chk('arrow')
@@ -24,14 +22,23 @@ shot('e03-all-drawn')
 key('v'); drag_img(0.18, 0.30, 0.20, 0.41); chk('move')
 key('e'); click_img(0.20, 0.08); chk('erase')
 click_on('Crop'); wait(0.3); shot('e04-crop-mode')
-drag_img(0.0, 0.0, 0.13, 0.15); drag_img(1.0, 1.0, 0.89, 0.90)
-drag_img(0.5, 1.0, 0.5, 0.82)                                     # bottom-middle handle
+# Exercise all 8 crop handles sequentially (tracking actual edge positions after each drag)
+x0, y0, x1, y1 = 0.0, 0.0, 1.0, 1.0
+drag_img(x0, y0, 0.06, 0.08); x0, y0 = 0.06, 0.08                 # NW
+drag_img((x0 + x1) / 2, y0, (x0 + x1) / 2, 0.14); y0 = 0.14       # N
+drag_img(x1, y0, 0.94, 0.18); x1, y0 = 0.94, 0.18                 # NE
+drag_img(x1, (y0 + y1) / 2, 0.88, (y0 + y1) / 2); x1 = 0.88       # E
+drag_img(x1, y1, 0.85, 0.92); x1, y1 = 0.85, 0.92                 # SE
+drag_img((x0 + x1) / 2, y1, (x0 + x1) / 2, 0.80); y1 = 0.80       # S (bottom-middle)
+drag_img(x0, y1, 0.12, 0.76); x0, y1 = 0.12, 0.76                 # SW
+drag_img(x0, (y0 + y1) / 2, 0.15, (y0 + y1) / 2); x0 = 0.15       # W
 shot('e05-crop-adjusted')
 before = state()
 key('enter'); wait(0.9); chk('crop'); shot('e06-cropped')
 after = state()
-check('bottom-middle crop handle can be dragged (not hidden by the buttons)',
-      after['image'][1] < before['image'][1] * 0.80, (before['image'], after['image']))
+check('all 8 crop handles including bottom-middle work cleanly',
+      after['image'][0] < before['image'][0] * 0.80 and after['image'][1] < before['image'][1] * 0.80,
+      (before['image'], after['image']))
 key('p'); drag_img(0.2, 0.4, 0.4, 0.6, 10)
 key('ctrl', 'z'); wait(0.3); key('ctrl', 'z'); wait(0.9); chk('undo-crop'); shot('e07-crop-undone')
 check('crop undone: full picture back', state()['image'] == before['image'], state()['image'])

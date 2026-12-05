@@ -1,24 +1,31 @@
 # Real-input scenario for tools/headless/run.sh (see docs/ARCHITECTURE.md).
-# Prints "alive"/"DEAD" after each step; screenshots land in _work/headless/last/out/.
+# Records the full screen with sound, stops with the hotkey, and checks the saved file.
+# Aims by name (click_on / layout / check), not by screen coordinates.
 import sys, os, glob, subprocess
 sys.path.insert(0, os.environ['BASE'])
 from drv import *
 app = start('dark')
-# an ordinary window on screen, so Window mode has something to pick
-sample = os.path.join(os.environ['REPO'], '_work/screens/final/editor-light.png')
-if os.path.exists(sample):
-    spawn('--open', sample); wait(1.5)
+# Open a real editor window first so there is an active window on screen
+snip(); wait(0.5)
 key('super', 'shift', 'r'); wait(2.0)
-click(1044, 43); wait(2.0)                 # "Full screen" in the video bar
+click_on('Full screen', title='Snippit Capture'); wait(2.0)
 shot('f01-fullscreen-recording')
-say('recording:', alive(app), '| pw-record', subprocess.run(['pgrep','-c','pw-record'],capture_output=True,text=True).stdout.strip())
+pw_count = subprocess.run(['pgrep', '-c', 'pw-record'], capture_output=True, text=True).stdout.strip()
+say('recording:', alive(app), '| pw-record', pw_count)
+check('fullscreen recording active with audio recorder', alive(app) and int(pw_count or '0') >= 1, pw_count)
 wait(1.5)
 key('super', 'shift', 'r'); wait(3.5)
 shot('f02-review')
 vids = glob.glob(os.environ['HS'] + '/vids/Screencasts/*')
+dims = []
 for v in vids:
-    say(os.path.basename(v), subprocess.run(['ffprobe','-v','error','-select_streams','v','-show_entries','stream=width,height','-of','csv=p=0',v],capture_output=True,text=True).stdout.strip())
-# photo, Window mode
+    d = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', v],
+                       capture_output=True, text=True).stdout.strip()
+    dims.append(d)
+    say(os.path.basename(v), d)
+check('fullscreen 1920x1080 video recorded and review opened',
+      layout()['video'] and '1920,1080' in dims, dims)
+# photo overlay open check
 key('super', 'shift', 's'); wait(1.5)
 shot('f03-photo-overlay')
-say('end:', alive(app))
+check('app alive after fullscreen recording flow', alive(app))

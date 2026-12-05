@@ -501,6 +501,92 @@ pub fn show_capture_overlay(
     win.set_child(Some(&root));
     win.fullscreen();
     win.present();
+    publish_capture_layout_for_tests(&win, pill_root.upcast_ref());
+}
+
+/// Test runs only (`SNIPV_TEST_LAYOUT=<file>`): publishes the mapped controls on the capture
+/// overlay pill so scenarios can click `Full screen`, `Window`, `Freeform`, etc. by name.
+fn publish_capture_layout_for_tests(win: &gtk::ApplicationWindow, pill_root: &gtk::Widget) {
+    let Some(base_path) = std::env::var_os("SNIPV_TEST_LAYOUT") else {
+        return;
+    };
+    let mut cap_path = std::path::PathBuf::from(&base_path);
+    cap_path.set_extension("capture.json");
+    let win_weak = win.downgrade();
+    let pill_weak = pill_root.downgrade();
+    glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
+        let (Some(w), Some(pill)) = (win_weak.upgrade(), pill_weak.upgrade()) else {
+            return glib::ControlFlow::Break;
+        };
+        if !w.is_visible() {
+            return glib::ControlFlow::Break;
+        }
+        if !w.is_mapped() {
+            return glib::ControlFlow::Continue;
+        }
+        let mut items = Vec::new();
+        let mut stack: Vec<gtk::Widget> = vec![pill];
+        while let Some(node) = stack.pop() {
+            if !node.is_mapped() {
+                continue;
+            }
+            let mut child = node.first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                stack.push(c);
+            }
+            let name = node
+                .tooltip_text()
+                .map(|t| t.to_string())
+                .or_else(|| {
+                    node.downcast_ref::<gtk::Button>().and_then(|b| {
+                        b.label()
+                            .map(|l| l.to_string())
+                            .or_else(|| first_label_text(b.upcast_ref()))
+                    })
+                })
+                .or_else(|| {
+                    let n = node.widget_name().to_string();
+                    (!n.starts_with("Gtk") && !n.is_empty()).then_some(n)
+                });
+            let Some(name) = name.filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            if let Some(b) = node.compute_bounds(&w) {
+                items.push(serde_json::json!({
+                    "name": name, "x": b.x(), "y": b.y(), "w": b.width(), "h": b.height(),
+                    "sensitive": node.is_sensitive(),
+                }));
+            }
+        }
+        let doc = serde_json::json!({
+            "window": { "w": w.width(), "h": w.height(), "maximized": w.is_maximized() },
+            "items": items,
+        });
+        let tmp = cap_path.with_extension("capture.tmp");
+        if std::fs::write(&tmp, doc.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &cap_path);
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+fn first_label_text(root: &gtk::Widget) -> Option<String> {
+    let mut stack = vec![root.clone()];
+    while let Some(node) = stack.pop() {
+        if let Some(lbl) = node.downcast_ref::<gtk::Label>() {
+            let txt = lbl.text().to_string();
+            if !txt.is_empty() {
+                return Some(txt);
+            }
+        }
+        let mut child = node.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            stack.push(c);
+        }
+    }
+    None
 }
 
 /// Builds a headless preview widget of the Capture Overlay for `--render-preview --overlay`.

@@ -65,10 +65,12 @@ export default class SnippitTestHelper extends Extension {
         const w = this._find(title);
         if (!w)
             return;
-        if (on)
-            w.maximize ? w.maximize(Meta.MaximizeFlags?.BOTH ?? 3) : null;
-        else
-            w.unmaximize ? w.unmaximize(Meta.MaximizeFlags?.BOTH ?? 3) : null;
+        if (on) {
+            if (w.maximize)
+                w.maximize.length === 0 ? w.maximize() : w.maximize(Meta.MaximizeFlags?.BOTH ?? 3);
+        } else if (w.unmaximize) {
+            w.unmaximize.length === 0 ? w.unmaximize() : w.unmaximize(Meta.MaximizeFlags?.BOTH ?? 3);
+        }
     }
 
     Move(title, x, y) {

@@ -63,6 +63,17 @@ move_win(980, 640); wait(0.4)   # small window is fully on screen here; the full
 key('ctrl', 'z'); wait(1.0); e = state(); say('grown near edge', e); shot('w11-grown-near-edge')
 check('window still fully on screen after growing', onscreen(e), e)
 
+# Window parked intentionally half off-screen: undo must leave it where the user parked it
+snip(); crop([(0.0, 0.0, 0.5, 0.5)], 'w11b-small-for-parked')
+move_win(1450, 640); wait(0.4)
+key('ctrl', 'z'); wait(1.0); pk = state(); say('parked off-screen after undo', pk)
+check('window parked half off-screen is left where user put it', pk['pos'][0] >= 1400, pk)
+
+# Fast undo right after cropping (while window size is still settling): must restore base size
+snip(); click_on('Crop'); wait(0.3); drag_img(0.0, 0.0, 0.35, 0.35); wait(0.1)
+key('enter'); wait(0.12); key('ctrl', 'z'); wait(0.9); fu = state()
+check('fast Ctrl+Z right after crop still restores window size', fu['win'] == base['win'], fu)
+
 # Small picture, then a recording: the review must not be squeezed into the small window
 snip(700, 400, 900, 480); s = state(); say('tiny snip', s)
 key('super', 'shift', 'r'); wait(2.0); drag(420, 200, 1300, 700); wait(2.0)

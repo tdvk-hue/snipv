@@ -41,3 +41,31 @@ full = max(durs.values())
 trimmed = [d for n, d in durs.items() if 'trimmed' in n]
 check('two trimmed copies, neither overwritten', len(trimmed) == 2, list(durs))
 check('trimmed copies are shorter than the original', all(0.3 < d < full * 0.7 for d in trimmed), durs)
+
+# Edge case 1: very short video (0.15 s) opens cleanly with trim + GIF available
+tiny_path = os.path.join(os.environ['HS'], 'vids', 'tiny.mp4')
+subprocess.run(['ffmpeg', '-y', '-f', 'lavfi', '-i', 'color=c=blue:s=320x240:d=0.15',
+                '-pix_fmt', 'yuv420p', tiny_path], capture_output=True, check=True)
+spawn('--open', tiny_path); wait(1.8)
+lay = layout()
+gif_btn = [i for i in lay['items'] if i['name'].startswith('Saves the selected part')]
+check('short 0.15s video opens without locking or failing',
+      lay['video'] and lay.get('video_readout') not in ('Reading the video…', 'This video could not be opened')
+      and bool(gif_btn) and gif_btn[0]['sensitive'], lay.get('video_readout'))
+tx, ty, tw = track()
+drag(tx + 12, ty, tx + tw * 0.4, ty, 6); wait(0.2)
+check('dragging trim handle on very short video does not crash', alive(app))
+
+# Edge case 2: broken/unreadable video shows clear error and stays locked safely
+broken_path = os.path.join(os.environ['HS'], 'vids', 'broken.mp4')
+with open(broken_path, 'wb') as bf:
+    bf.write(b'not a valid video file')
+spawn('--open', broken_path); wait(3.5)
+lay = layout()
+trim_btn = [i for i in lay['items'] if i['name'].startswith('Saves only the part')]
+gif_btn = [i for i in lay['items'] if i['name'].startswith('Saves the selected part')]
+check('broken video reports failure and keeps export locked',
+      lay['video'] and lay.get('video_readout') == 'This video could not be opened'
+      and trim_btn and not trim_btn[0]['sensitive']
+      and gif_btn and not gif_btn[0]['sensitive'], lay.get('video_readout'))
+say('end:', alive(app))

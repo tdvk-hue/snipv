@@ -61,9 +61,6 @@ def shot(name):
     shutil.move(path, dst)
     return dst
 
-def windows():
-    return call('local.SnipV.Shell', '/local/SnipV/Shell', 'local.SnipV.Shell', 'CaptureStage').unpack()[2]
-
 def spawn(*args, log='app.log'):
     f = open(os.path.join(OUT, log), 'ab')
     return subprocess.Popen([BIN, *args], stdout=f, stderr=f)
@@ -107,14 +104,17 @@ def win(title='Snippit'):
 def has_win(title):
     return any(w[0] == title for w in windows())
 
-def layout():
+def layout(title='Snippit'):
     time.sleep(0.4)          # the app refreshes the file every 150 ms
-    with open(os.environ['SNIPV_TEST_LAYOUT']) as f:
+    p = os.environ['SNIPV_TEST_LAYOUT']
+    if title == 'Snippit Capture':
+        p = os.path.splitext(p)[0] + '.capture.json'
+    with open(p) as f:
         return json.load(f)
 
 def at(name, title='Snippit'):
     """Screen position of the middle of the control whose tooltip/label starts with `name`."""
-    lay = layout()
+    lay = layout(title)
     hits = [i for i in lay['items'] if i['name'].startswith(name)]
     if not hits:
         raise RuntimeError(f'no control named {name!r}: {sorted(i["name"] for i in lay["items"])}')
@@ -129,7 +129,7 @@ def img(fx, fy, title='Snippit'):
     r = lay['image']
     return (wx + r['x'] + r['w'] * fx, wy + r['y'] + r['h'] * fy)
 
-def click_on(name): click(*at(name))
+def click_on(name, title='Snippit'): click(*at(name, title))
 def click_img(fx, fy): click(*img(fx, fy))
 def drag_img(fx0, fy0, fx1, fy1, steps=14):
     a = img(fx0, fy0); b = img(fx1, fy1)
