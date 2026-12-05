@@ -13,19 +13,20 @@ reasonably possible.
 
 | Piece | Where | What it does |
 |---|---|---|
-| `snipv-core` | `crates/snipv-core` | Pure Rust, no UI. Pixels (crop, blur, pixelate, freeform mask), drawing items (`Annotation`), the document with undo/redo (`SnipDocument`), geometry (crop handles, Shift snapping, viewport), settings. Fully unit-tested; put logic here whenever it does not need GTK. |
-| `snipv-ui` | `crates/snipv-ui` | Rust + GTK4 app (`snipv`). Capture screen, editor, rendering, D-Bus calls. |
-| Shell bridge | `extension/snipv@thomasdavik` | The only JavaScript, because GNOME Shell extensions must be JS. Hotkey, silent screen grab, window list, glass blur, clipboard. Keep it thin; never move app logic here. |
+| `snipv-core` | `crates/snipv-core` | Pure Rust, no UI. Pixels (crop, blur, pixelate, freeform mask), drawing items (`Annotation`), document + undo/redo (`SnipDocument`), pure-Rust pointer/crop/undo state machine (`interaction.rs` / `EditorSession`), OCR TSV + sensitive-data detection (`ocr.rs`), recording geometry/trim/ffmpeg builders (`recording.rs`), geometry (crop handles, Shift snapping, viewport), settings. Fully unit-tested; put logic here whenever it does not need GTK. |
+| `snipv-ui` | `crates/snipv-ui` | Rust + GTK4 app (`snipv`). Capture screen, editor, video review, rendering, D-Bus calls. |
+| Shell bridge | `extension/snipv@thomasdavik` | The only JavaScript, because GNOME Shell extensions must be JS. Hotkeys (`Win+Shift+S` and `Win+Shift+R`), silent screen grab, window list, glass blur, clipboard. Keep it thin; never move app logic here. |
 
 ### `snipv-ui` files
-- `main.rs` — start-up, single-instance handling, `start_capture(use_delay)`, and the headless `--render-preview` screenshot mode.
-- `capture_overlay.rs` — the frozen full-screen capture screen with the mode bar (Rectangle · Window · Full screen · Freeform).
-- `editor_window.rs` — the editor: toolbar, menus, shortcuts, undo/redo policy (`step_history`), copy/save/open/print, toasts, status bar.
-- `canvas.rs` — the drawing area: pointer handling for every tool, shape handles, zoom/pan, crop frame, and `draw_canvas`.
-- `render.rs` — turns a document into pixels (screen, clipboard, file, print) and loads pictures.
+- `main.rs` — start-up, single-instance handling, `start_capture(use_delay, kind)`, `--capture-video`, and the headless `--render-preview` screenshot mode.
+- `capture_overlay.rs` — the frozen full-screen capture screen with Photo/Video switch, mode bar (Rectangle · Window · Full screen · Freeform), and System Audio / Microphone toggles.
+- `recorder.rs` — 4K screen recording controller (`org.gnome.Shell.Screencast` D-Bus + `pw-record` PipeWire audio + `ffmpeg` muxing), frosted-glass floating Recording Bar, and `VideoReviewBox` (`gtk::Video`, trim sliders, Save trimmed MP4, Export GIF, Copy video link, Show in folder, Share).
+- `editor_window.rs` — the editor: toolbar, photo/video `gtk::Stack`, menus, shortcuts, undo/redo policy (`step_history`), copy/save/open/share/print, Text actions OCR overlay, toasts, status bar.
+- `canvas.rs` — the drawing area: delegates pointer/drag/crop/undo to `EditorSession`, renders annotations/selection handles/crop frame/live OCR word highlights cleanly without holding `RefCell` borrows across GTK calls.
+- `render.rs` — turns a document into pixels (screen, clipboard, file, print, optional snip border) and loads pictures.
 - `icons.rs` — SnipV's own icon set, drawn with Cairo.
 - `theme.rs` — all CSS and the dark/light colour tokens.
-- `shell.rs` — D-Bus client for the Shell bridge, clipboard fallback (`wl-copy`), glass tracker.
+- `shell.rs` — D-Bus client for the Shell bridge and `org.gnome.Shell.Screencast`, clipboard fallback (`wl-copy`), glass tracker.
 
 ## Behaviour rules (do not regress these)
 
@@ -68,15 +69,17 @@ cargo build --release --offline
 GTK_A11Y=none dbus-run-session -- bash -c '
   mutter --headless --virtual-monitor 1920x1080 --wayland-display snipv-test &
   sleep 2.5; export WAYLAND_DISPLAY=snipv-test
-  target/release/snipv --render-preview /tmp/out.png --dark            # editor
-  target/release/snipv --render-preview /tmp/out.png --light --crop    # crop mode
-  target/release/snipv --render-preview /tmp/out.png --dark --overlay  # capture screen
+  target/release/snipv --render-preview /tmp/out.png --dark                  # editor
+  target/release/snipv --render-preview /tmp/out.png --light --crop          # crop mode
+  target/release/snipv --render-preview /tmp/out.png --dark --overlay        # photo capture screen
+  target/release/snipv --render-preview /tmp/out.png --dark --video-overlay  # video capture screen
+  target/release/snipv --render-preview /tmp/out.png --dark --recording-bar  # floating rec bar
+  target/release/snipv --render-preview /tmp/out.png --dark --text-actions   # OCR overlay + bar
   target/release/snipv --render-preview /tmp/out.png --dark --tool a --menu shapes
 '
 ```
 `--menu` takes `pen | highlighter | shapes | hide | eraser | more`; `--tool` takes `v | a | h | b | t`.
-Look at the PNG after every visual change. Pointer interaction cannot be driven headlessly yet,
-so behaviour belongs in `snipv-core` tests wherever possible.
+Look at the PNG after every visual change. All pointer, drag, handle, crop, and undo state transitions belong in `snipv-core::EditorSession` with unit tests (`tests/pointer_tests.rs`) since real mouse events cannot be driven headlessly without compositor input injection.
 
 ## Windows 11 Snipping Tool parity
 
@@ -87,25 +90,24 @@ so behaviour belongs in `snipv-core` tests wherever possible.
 | Delay 3 / 5 / 10 s | Done | Next to New |
 | Auto-copy, auto-save to Screenshots | Done | |
 | Pen, highlighter, eraser, erase all | Done | |
-| Shapes: line, arrow, rectangle, oval | Done | Adjustable with handles. **Missing: fill colour** |
-| Crop, undo / redo, zoom | Done | |
-| Copy, Save as, Open file, Print | Done | |
+| Shapes: line, arrow, rectangle, oval | Done | Adjustable stroke, thickness, fill colour (none or palette), and drag handles |
+| Crop, undo / redo, zoom | Done | Single-step eraser drags, edge-grab crop frame, view re-fits cleanly on undo |
+| Copy, Save as, Open file, Print | Done | Off-thread PNG encoding when live-copy updates on edits |
+| Share | Done | Under ⋯ via portal app chooser (`FileLauncher`) and in Video review |
 | Dark / light / system theme | Done | |
-| Text actions (copy text from picture, quick redact) | **Not done** | Planned with `tesseract` (not installed: `sudo dnf install tesseract tesseract-langpack-nor`) |
-| Screen recording, GIF export | **Not done** | Planned: PipeWire + GStreamer |
-| Share | **Not done** | |
+| Text actions (copy text from picture, quick redact) | Done | Drag/click word selection, Copy selected/all, Quick redact (email/phone) via `tesseract`; shows friendly 1-line install bar if `tesseract` is missing (`sudo dnf install tesseract tesseract-langpack-nor`) |
+| Screen recording, trim, GIF export | Done | `Win+Shift+R` or Video toggle; `org.gnome.Shell.Screencast` + `pw-record` (system/mic) + `ffmpeg` mux/trim/GIF (awaiting live test after log-out/log-in) |
 | Ruler / protractor | Covered differently | Shift gives straight strokes |
 | Notification after a snip | Covered differently | The editor opens directly |
-| Border on every snip (setting) | **Not done** | |
+| Border on every snip (setting) | Done | Under ⋯ -> "Add a border to every snip" (live canvas + copy/save export) |
 | Emoji / stickers, "draw and hold" shape snapping | **Not done** | |
 
-**Beyond Windows already:** blur and pixelate, numbered steps, text labels, colour picker,
+**Beyond Windows already:** blur and pixelate, numbered steps, editable text labels (click-away commit & double-click re-edit), colour picker,
 Shift-straight ink, single-letter tool keys, select/move/reshape anything afterwards,
 pen-tip pointer in true size and colour.
 
 ## Known gaps / ideas
-- Pointer behaviour has no automated test; a headless input driver would close that.
-- Clipboard copy of a 4K picture encodes PNG on the main thread (waits for a pause in drawing; could move to a worker).
+- Real mouse/keyboard interaction on the live GNOME Wayland compositor and live 4K Screencast + PipeWire audio sync have not been exercised on screen yet (waiting on one log-out/log-in on Stue-PC).
 - Moving or resizing a blur area re-processes the whole picture each step (fine at 1080p, heavier at 4K).
-- Text labels are single-line and cannot be re-edited after placing.
+- Text labels remain single-line (multi-line text boxes are not supported yet).
 - Multi-monitor capture is untested (Stue-PC has one screen).

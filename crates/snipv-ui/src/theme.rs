@@ -25,6 +25,7 @@ pub const BASE_CSS: &str = r#"
   --sv-shadow: rgba(0, 0, 0, 0.55);
   --sv-danger: #FF8A84;
   --sv-danger-bg: rgba(239, 68, 68, 0.16);
+  --sv-danger-solid: #DC2626;
   --sv-toast-bg: #F2F3F5;
   --sv-toast-fg: #17181C;
 }
@@ -46,6 +47,7 @@ pub const BASE_CSS: &str = r#"
   --sv-shadow: rgba(15, 23, 42, 0.22);
   --sv-danger: #C02626;
   --sv-danger-bg: rgba(220, 38, 38, 0.09);
+  --sv-danger-solid: #DC2626;
   --sv-toast-bg: #22242A;
   --sv-toast-fg: #F4F5F7;
 }
@@ -400,12 +402,12 @@ popover.sv-pop checkbutton check:checked {
   padding: 0 6px;
 }
 button.sv-btn.danger {
-  background-color: var(--sv-danger);
+  background-color: var(--sv-danger-solid);
   color: #ffffff;
   font-weight: 600;
   padding: 0 12px 0 9px;
 }
-button.sv-btn.danger:hover { opacity: 0.92; }
+button.sv-btn.danger:hover { opacity: 0.90; }
 
 .sv-seg-mini {
   border-radius: 8px;

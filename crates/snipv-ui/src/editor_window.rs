@@ -2265,6 +2265,7 @@ fn build_settings_popover(
     grid.set_column_spacing(18);
     for (i, (what, key)) in [
         ("New snip", "Win+Shift+S"),
+        ("Record screen", "Win+Shift+R"),
         ("Pick a tool", "P  H  E  A  T  B  C"),
         ("Undo / redo", "Ctrl+Z / Ctrl+Y"),
         ("Copy / save", "Ctrl+C / Ctrl+S"),
