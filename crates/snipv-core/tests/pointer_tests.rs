@@ -1,0 +1,223 @@
+use snipv_core::{
+    Annotation, Color, CropHandle, EditorSession, RectI, RgbaBuffer, SnipDocument, ToolKind,
+    hit_test_crop_handle,
+};
+
+fn blank_doc(w: u32, h: u32) -> SnipDocument {
+    let mut buf = RgbaBuffer::new_empty(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            buf.set_pixel(x, y, [30, 60, 120, 255]);
+        }
+    }
+    SnipDocument::new(buf)
+}
+
+#[test]
+fn freehand_pen_and_shift_ruler_never_wipes_freehand_mid_stroke() {
+    let mut sess = EditorSession::new(blank_doc(400, 300));
+    sess.set_tool(ToolKind::Pen);
+
+    // Freehand stroke started WITHOUT Shift
+    sess.pointer_down((20.0, 20.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((40.0, 50.0), false, 8.0);
+    sess.pointer_move((65.0, 30.0), false, 8.0);
+    // Pressing Shift mid-freehand must NOT erase the curved points already drawn
+    sess.pointer_move((90.0, 60.0), true, 8.0);
+    let up = sess.pointer_up();
+    assert!(up.modified);
+    assert_eq!(sess.doc.annotations.len(), 1);
+    match &sess.doc.annotations[0] {
+        Annotation::Pen { points, .. } => assert_eq!(points.len(), 4),
+        other => panic!("expected Pen, got {other:?}"),
+    }
+
+    // Straight Shift stroke started WITH Shift held at pointer_down
+    sess.pointer_down((50.0, 100.0), true, 11.0, 8.0, 1);
+    sess.pointer_move((150.0, 104.0), true, 8.0);
+    sess.pointer_up();
+    assert_eq!(sess.doc.annotations.len(), 2);
+    match &sess.doc.annotations[1] {
+        Annotation::Pen { points, .. } => {
+            assert_eq!(points.len(), 2);
+            assert!((points[1].1 - 100.0).abs() < 1e-6);
+        }
+        other => panic!("expected straight Pen, got {other:?}"),
+    }
+}
+
+#[test]
+fn arrow_draw_reshape_handle_and_single_undo_step() {
+    let mut sess = EditorSession::new(blank_doc(500, 400));
+    sess.set_tool(ToolKind::Arrow);
+
+    // Draw arrow from (40, 40) to (180, 100)
+    sess.pointer_down((40.0, 40.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((180.0, 100.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.doc.annotations.len(), 1);
+
+    // Clicking on the end handle (180, 100) in Arrow tool reshapes instead of drawing a new arrow
+    sess.pointer_down((181.0, 99.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((240.0, 120.0), false, 8.0);
+    sess.pointer_move((280.0, 140.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.doc.annotations.len(), 1);
+    match &sess.doc.annotations[0] {
+        Annotation::Arrow { start, end, .. } => {
+            assert_eq!(*start, (40.0, 40.0));
+            assert_eq!(*end, (280.0, 140.0));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // One single Ctrl+Z reverts the entire reshape back to (180, 100)
+    assert!(sess.step_history(false).0);
+    match &sess.doc.annotations[0] {
+        Annotation::Arrow { end, .. } => assert_eq!(*end, (180.0, 100.0)),
+        other => panic!("unexpected: {other:?}"),
+    }
+    // Redo puts it back to (280, 140)
+    assert!(sess.step_history(true).0);
+    match &sess.doc.annotations[0] {
+        Annotation::Arrow { end, .. } => assert_eq!(*end, (280.0, 140.0)),
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn multi_stroke_eraser_drag_is_one_single_undo_step() {
+    let mut sess = EditorSession::new(blank_doc(400, 300));
+    sess.set_tool(ToolKind::Pen);
+    for y in [40.0, 80.0, 120.0] {
+        sess.pointer_down((20.0, y), false, 11.0, 8.0, 1);
+        sess.pointer_move((200.0, y), false, 8.0);
+        sess.pointer_up();
+    }
+    assert_eq!(sess.doc.annotations.len(), 3);
+
+    // One continuous eraser drag down across all 3 strokes
+    sess.set_tool(ToolKind::Eraser);
+    sess.pointer_down((100.0, 30.0), false, 11.0, 10.0, 1);
+    sess.pointer_move((100.0, 40.0), false, 10.0);
+    sess.pointer_move((100.0, 80.0), false, 10.0);
+    sess.pointer_move((100.0, 120.0), false, 10.0);
+    sess.pointer_up();
+    assert_eq!(sess.doc.annotations.len(), 0);
+
+    // ONE Ctrl+Z must restore ALL 3 strokes!
+    assert!(sess.step_history(false).0);
+    assert_eq!(sess.doc.annotations.len(), 3);
+}
+
+#[test]
+fn undo_ignored_mid_drag_and_delete_ignores_hidden_selection() {
+    let mut sess = EditorSession::new(blank_doc(400, 300));
+    sess.set_tool(ToolKind::Pen);
+    sess.pointer_down((20.0, 20.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((100.0, 40.0), false, 8.0);
+    // Mid-stroke Ctrl+Z must do nothing
+    assert_eq!(sess.step_history(false), (false, false, false));
+    sess.pointer_up();
+    assert_eq!(sess.doc.annotations.len(), 1);
+
+    // Switching from Pen to Arrow hides selection on Pen (Pen has no handles) -> Delete must NOT remove it!
+    sess.set_tool(ToolKind::Arrow);
+    assert!(!sess.has_visible_selection());
+    assert!(!sess.delete_visible_selection());
+    assert_eq!(sess.doc.annotations.len(), 1);
+
+    // Selecting it in Select mode makes selection visible -> Delete removes it
+    sess.set_tool(ToolKind::Select);
+    sess.pointer_down((60.0, 30.0), false, 11.0, 12.0, 1);
+    sess.pointer_up();
+    assert!(sess.has_visible_selection());
+    assert!(sess.delete_visible_selection());
+    assert_eq!(sess.doc.annotations.len(), 0);
+}
+
+#[test]
+fn crop_edge_grab_and_undo_vs_redo_behavior() {
+    let mut sess = EditorSession::new(blank_doc(400, 300));
+    sess.set_tool(ToolKind::Line);
+    sess.pointer_down((50.0, 50.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((150.0, 150.0), false, 8.0);
+    sess.pointer_up();
+
+    // Enter Crop mode
+    sess.set_tool(ToolKind::Crop);
+    let full = sess.crop_rect.unwrap();
+    // Can grab along the top border edge away from center (e.g. x=80, y=0)
+    assert_eq!(
+        hit_test_crop_handle(full, (80.0, 1.0), 10.0),
+        CropHandle::N
+    );
+
+    // Drag top edge down by 40 px
+    sess.pointer_down((80.0, 1.0), false, 12.0, 8.0, 1);
+    let mv = sess.pointer_move((80.0, 41.0), false, 8.0);
+    assert_eq!(mv.crop_changed, Some(RectI::new(0, 40, 400, 260)));
+    sess.pointer_up();
+
+    // Ctrl+Y (redo) while crop frame is adjusted must NOT reset the crop frame
+    assert_eq!(sess.step_history(true), (false, false, false));
+    assert!(sess.crop_is_adjusted());
+
+    // First Ctrl+Z resets the adjusted crop frame without leaving Crop mode
+    assert_eq!(sess.step_history(false), (true, false, true));
+    assert!(!sess.crop_is_adjusted());
+    assert_eq!(sess.tool, ToolKind::Crop);
+
+    // Re-adjust and apply crop
+    sess.pointer_down((80.0, 1.0), false, 12.0, 8.0, 1);
+    sess.pointer_move((80.0, 41.0), false, 8.0);
+    sess.pointer_up();
+    assert!(sess.apply_active_crop());
+    assert_eq!(sess.doc.width(), 400);
+    assert_eq!(sess.doc.height(), 260);
+    match &sess.doc.annotations[0] {
+        Annotation::Line { start, .. } => assert_eq!(*start, (50.0, 10.0)),
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Undo crop restores 400x300 and original (50, 50)
+    let (changed, base_changed, _) = sess.step_history(false);
+    assert!(changed && base_changed);
+    assert_eq!(sess.doc.height(), 300);
+}
+
+#[test]
+fn style_update_and_color_picker_clamp_and_shift_clamp() {
+    let mut sess = EditorSession::new(blank_doc(200, 150));
+    sess.set_tool(ToolKind::Rectangle);
+    sess.pointer_down((20.0, 20.0), false, 11.0, 8.0, 1);
+    // Shift-constrained drag way outside image bounds stays clamped inside 200x150
+    sess.pointer_move((500.0, 240.0), true, 8.0);
+    sess.pointer_up();
+    match &sess.doc.annotations[0] {
+        Annotation::Rectangle { rect, .. } => {
+            assert!(rect.right() <= 200.0 && rect.bottom() <= 150.0);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Updating selected shape style adds 1 undo step
+    assert!(sess.doc.update_selected_style(
+        Some(Color::rgb(0.0, 1.0, 0.0)),
+        Some(8.0),
+        Some(Some(Color::rgb(1.0, 1.0, 0.0))),
+    ));
+    match &sess.doc.annotations[0] {
+        Annotation::Rectangle { color, width, fill, .. } => {
+            assert_eq!(*color, Color::rgb(0.0, 1.0, 0.0));
+            assert_eq!(*width, 8.0);
+            assert_eq!(*fill, Some(Color::rgb(1.0, 1.0, 0.0)));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // ColorPicker at exact bottom-right edge (200.0, 150.0) clamps to (199, 149) and picks color
+    sess.set_tool(ToolKind::ColorPicker);
+    let pick = sess.pointer_down((200.0, 150.0), false, 11.0, 8.0, 1);
+    assert_eq!(pick.picked_color.as_deref(), Some("#1E3C78"));
+}

@@ -1,4 +1,4 @@
-use crate::annotations::{Annotation, RectF};
+use crate::annotations::{Annotation, Color, RectF};
 use crate::pixel_ops::{RectI, RgbaBuffer, crop_rgba};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +32,8 @@ pub struct SnipDocument {
     base_rev: u64,
     /// A selected item was grabbed but has not actually moved yet.
     move_pending: bool,
+    /// An eraser drag has started, so multiple erased strokes share one undo step.
+    erase_pending: bool,
     undo_stack: Vec<DocSnapshot>,
     redo_stack: Vec<DocSnapshot>,
 }
@@ -47,6 +49,7 @@ impl SnipDocument {
             next_step: 1,
             base_rev: next_base_rev(),
             move_pending: false,
+            erase_pending: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -93,6 +96,7 @@ impl SnipDocument {
         self.base = snap.base;
         self.base_rev = snap.base_rev;
         self.move_pending = false;
+        self.erase_pending = false;
         self.annotations = snap.annotations;
         self.next_step = snap.next_step;
         self.selected = None;
@@ -105,6 +109,21 @@ impl SnipDocument {
         }
         self.annotations.push(ann);
         self.selected = Some(self.annotations.len() - 1);
+    }
+
+    pub fn push_annotations_batch(&mut self, items: Vec<Annotation>) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        for ann in items {
+            if let Annotation::StepNumber { number, .. } = &ann {
+                self.next_step = (*number + 1).max(self.next_step);
+            }
+            self.annotations.push(ann);
+        }
+        self.selected = None;
+        true
     }
 
     /// Windows Ink stroke eraser: removes the topmost annotation intersecting `pt`.
@@ -120,6 +139,32 @@ impl SnipDocument {
         self.annotations.remove(idx);
         self.selected = None;
         true
+    }
+
+    pub fn begin_erase_drag(&mut self) {
+        self.erase_pending = true;
+    }
+
+    /// Erases during a continuous drag, grouping all removed items into ONE undo step.
+    pub fn erase_at_in_drag(&mut self, pt: (f64, f64), tolerance: f64) -> bool {
+        let Some(idx) = self
+            .annotations
+            .iter()
+            .rposition(|a| a.hit_test(pt, tolerance))
+        else {
+            return false;
+        };
+        if self.erase_pending {
+            self.erase_pending = false;
+            self.push_undo();
+        }
+        self.annotations.remove(idx);
+        self.selected = None;
+        true
+    }
+
+    pub fn end_erase_drag(&mut self) {
+        self.erase_pending = false;
     }
 
     pub fn erase_all_ink(&mut self) -> bool {
@@ -192,6 +237,89 @@ impl SnipDocument {
             self.push_undo();
         }
         self.annotations[idx] = next;
+        true
+    }
+
+    /// Updates colour, thickness, and/or fill on the currently selected annotation as one undo step.
+    pub fn update_selected_style(
+        &mut self,
+        new_color: Option<Color>,
+        new_width: Option<f64>,
+        new_fill: Option<Option<Color>>,
+    ) -> bool {
+        let Some(idx) = self.selected.filter(|i| *i < self.annotations.len()) else {
+            return false;
+        };
+        let mut next = self.annotations[idx].clone();
+        match &mut next {
+            Annotation::Pen { color, width, .. }
+            | Annotation::Line { color, width, .. }
+            | Annotation::Arrow { color, width, .. } => {
+                if let Some(c) = new_color {
+                    *color = c;
+                }
+                if let Some(w) = new_width {
+                    *width = w;
+                }
+            }
+            Annotation::Highlighter { color, width, .. } => {
+                if let Some(c) = new_color {
+                    *color = c;
+                }
+                if let Some(w) = new_width {
+                    *width = w;
+                }
+            }
+            Annotation::Rectangle {
+                color, width, fill, ..
+            }
+            | Annotation::Ellipse {
+                color, width, fill, ..
+            } => {
+                if let Some(c) = new_color {
+                    *color = c;
+                }
+                if let Some(w) = new_width {
+                    *width = w;
+                }
+                if let Some(f) = new_fill {
+                    *fill = f;
+                }
+            }
+            Annotation::Text { color, .. } | Annotation::StepNumber { color, .. } => {
+                if let Some(c) = new_color {
+                    *color = c;
+                }
+            }
+            Annotation::Blur { .. } | Annotation::Pixelate { .. } => {}
+        }
+        if next == self.annotations[idx] {
+            return false;
+        }
+        self.push_undo();
+        self.annotations[idx] = next;
+        true
+    }
+
+    /// Updates an existing text label's content in one undo step (deletes if empty).
+    pub fn update_text(&mut self, idx: usize, new_text: String) -> bool {
+        let Some(Annotation::Text { text, .. }) = self.annotations.get(idx) else {
+            return false;
+        };
+        if new_text.trim().is_empty() {
+            self.push_undo();
+            self.annotations.remove(idx);
+            self.selected = None;
+            return true;
+        }
+        if *text == new_text {
+            return false;
+        }
+        self.push_undo();
+        if let Some(Annotation::Text { text, .. }) = self.annotations.get_mut(idx) {
+            *text = new_text;
+        }
+        self.selected = Some(idx);
         true
     }
 

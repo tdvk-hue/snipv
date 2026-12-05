@@ -228,6 +228,9 @@ button.sv-primary.compact, button.sv-secondary.compact {
   color: var(--sv-fg);
   margin: 6px 12px 18px;
 }
+.capture-pill {
+  margin-bottom: 8px;
+}
 .capture-pill button.sv-btn { padding: 0 12px 0 9px; font-weight: 600; }
 .capture-pill button.sv-btn.icon-only { padding: 0; }
 .crop-confirm-bar .sv-status-label { margin: 0 8px 0 10px; }

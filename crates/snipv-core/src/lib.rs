@@ -1,6 +1,7 @@
 pub mod annotations;
 pub mod document;
 pub mod geometry;
+pub mod interaction;
 pub mod pixel_ops;
 pub mod settings;
 
@@ -12,6 +13,7 @@ pub use geometry::{
     CaptureMode, CropHandle, ViewportTransform, WindowRect, apply_crop_drag,
     constrain_shift_line, constrain_shift_rect, hit_test_crop_handle, hit_test_window,
 };
+pub use interaction::{DragState, EditorSession, PointerEventResult, tool_edits_shapes};
 pub use pixel_ops::{
     RectI, RgbaBuffer, box_blur_region, crop_rgba, format_hex, freeform_mask_crop,
     pixelate_region, sample_pixel,

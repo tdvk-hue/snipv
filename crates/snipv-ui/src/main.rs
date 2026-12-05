@@ -251,8 +251,15 @@ impl SnipVApp {
         *self.capturing.borrow_mut() = true;
 
         // Hide existing editor temporarily so it doesn't appear inside the stage capture
-        if let Some(ed) = self.editor.borrow().as_ref() {
-            ed.win.set_visible(false);
+        let editor_was_visible = self
+            .editor
+            .borrow()
+            .as_ref()
+            .is_some_and(|ed| ed.win.is_visible());
+        if editor_was_visible {
+            if let Some(ed) = self.editor.borrow().as_ref() {
+                ed.win.set_visible(false);
+            }
         }
 
         let me = Rc::clone(self);
@@ -308,6 +315,10 @@ impl SnipVApp {
                     if let Some(buf) = captured {
                         let ed = me_done.ensure_editor(SnipDocument::new(buf.clone()));
                         ed.load_capture(buf);
+                    } else if editor_was_visible {
+                        if let Some(ed) = me_done.editor.borrow().as_ref() {
+                            ed.present();
+                        }
                     }
                 }),
             );
@@ -379,7 +390,8 @@ fn render_preview_png(
                 ed.select_tool(ToolKind::Select);
                 // Show the arrow selected, with its grab-handles
                 let mut s = ed.canvas.state.borrow_mut();
-                s.doc.selected = s
+                s.session.doc.selected = s
+                    .session
                     .doc
                     .annotations
                     .iter()

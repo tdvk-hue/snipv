@@ -3,10 +3,9 @@ use crate::render::{bake_redactions, paint_annotation, rgba_to_cairo_surface, tr
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use snipv_core::{
-    Annotation, Color, CropHandle, RectF, RectI, RgbaBuffer, SnipDocument, ToolKind,
-    ViewportTransform, apply_crop_drag, box_blur_region, constrain_shift_line,
-    constrain_shift_rect, crop_rgba, format_hex, hit_test_crop_handle, pixelate_region,
-    sample_pixel,
+    Annotation, CropHandle, EditorSession, RectI, RgbaBuffer, SnipDocument, ToolKind,
+    ViewportTransform, box_blur_region, crop_rgba, format_hex, hit_test_crop_handle,
+    pixelate_region, sample_pixel, tool_edits_shapes,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -15,23 +14,10 @@ pub const CANVAS_PADDING: f64 = 28.0;
 const HANDLE_GRAB_PX: f64 = 11.0;
 
 pub struct CanvasState {
-    pub doc: SnipDocument,
-    pub tool: ToolKind,
-    pub pen_color: Color,
-    pub pen_width: f64,
-    pub highlighter_color: Color,
-    pub highlighter_width: f64,
-    pub blur_radius: u32,
-    pub pixelate_block_size: u32,
-    pub font_size: f64,
+    pub session: EditorSession,
     pub zoom: f64,
     pub pan: (f64, f64),
-    pub crop_rect: Option<RectI>,
-    pub active_crop_handle: CropHandle,
-    pub crop_drag_start_rect: Option<RectI>,
-    pub preview: Option<Annotation>,
     pub hover_img_pt: Option<(f64, f64)>,
-    pub shift_held: bool,
     /// Physical pixels per logical pixel (1.25 on a display scaled to 125 %).
     pub device_scale: f64,
     /// Screenshot with blur/pixelate applied, kept between redraws so drawing stays smooth
@@ -69,23 +55,10 @@ fn redaction_keys(annotations: &[Annotation]) -> Vec<RedactionKey> {
 impl CanvasState {
     pub fn new(doc: SnipDocument) -> Self {
         Self {
-            doc,
-            tool: ToolKind::Pen,
-            pen_color: Color::rgb(0.937, 0.267, 0.267),
-            pen_width: 4.0,
-            highlighter_color: Color::rgba(1.0, 0.92, 0.23, 0.48),
-            highlighter_width: 24.0,
-            blur_radius: 14,
-            pixelate_block_size: 16,
-            font_size: 20.0,
+            session: EditorSession::new(doc),
             zoom: 1.0,
             pan: (0.0, 0.0),
-            crop_rect: None,
-            active_crop_handle: CropHandle::None,
-            crop_drag_start_rect: None,
-            preview: None,
             hover_img_pt: None,
-            shift_held: false,
             device_scale: 1.0,
             bake_cache: RefCell::new(None),
         }
@@ -93,18 +66,22 @@ impl CanvasState {
 
     /// Returns the screenshot with all committed blur/pixelate areas applied, reusing the
     /// previous result unless the picture or those areas actually changed.
-    fn baked(&self) -> Option<(Rc<RgbaBuffer>, cairo::ImageSurface)> {
-        let keys = redaction_keys(&self.doc.annotations);
+    pub fn baked(&self) -> Option<(Rc<RgbaBuffer>, cairo::ImageSurface)> {
+        let keys = redaction_keys(&self.session.doc.annotations);
         let mut cache = self.bake_cache.borrow_mut();
         if let Some(c) = cache.as_ref() {
-            if c.base_rev == self.doc.base_rev() && c.redactions == keys {
+            if c.base_rev == self.session.doc.base_rev() && c.redactions == keys {
                 return Some((Rc::clone(&c.baked), c.surface.clone()));
             }
         }
-        let baked = Rc::new(bake_redactions(&self.doc.base, &self.doc.annotations, None));
+        let baked = Rc::new(bake_redactions(
+            &self.session.doc.base,
+            &self.session.doc.annotations,
+            None,
+        ));
         let surface = rgba_to_cairo_surface(&baked).ok()?;
         *cache = Some(BakeCache {
-            base_rev: self.doc.base_rev(),
+            base_rev: self.session.doc.base_rev(),
             redactions: keys,
             baked: Rc::clone(&baked),
             surface: surface.clone(),
@@ -115,8 +92,8 @@ impl CanvasState {
     pub fn viewport(&self, widget_w: f64, widget_h: f64) -> ViewportTransform {
         let ds = self.device_scale.max(0.25);
         let mut vp = ViewportTransform::compute_with_max_fit(
-            self.doc.width(),
-            self.doc.height(),
+            self.session.doc.width(),
+            self.session.doc.height(),
             widget_w.max(1.0),
             widget_h.max(1.0),
             CANVAS_PADDING,
@@ -140,44 +117,15 @@ impl CanvasState {
         self.pan = (0.0, 0.0);
     }
 
-    /// Is the user in the middle of drawing something right now?
     pub fn is_drawing(&self) -> bool {
-        self.preview.is_some() || self.active_crop_handle != CropHandle::None
-    }
-
-    pub fn crop_is_adjusted(&self) -> bool {
-        self.crop_rect.is_some_and(|r| {
-            r.x != 0
-                || r.y != 0
-                || r.w != self.doc.width() as i32
-                || r.h != self.doc.height() as i32
-        })
-    }
-
-    pub fn start_crop_mode(&mut self) {
-        self.tool = ToolKind::Crop;
-        self.crop_rect = Some(RectI::new(
-            0,
-            0,
-            self.doc.width() as i32,
-            self.doc.height() as i32,
-        ));
-    }
-
-    pub fn cancel_crop_mode(&mut self) {
-        self.crop_rect = None;
-        self.active_crop_handle = CropHandle::None;
-        self.crop_drag_start_rect = None;
+        self.session.is_interacting()
     }
 
     pub fn apply_active_crop(&mut self) -> bool {
-        let Some(crop) = self.crop_rect.take() else {
-            return false;
-        };
-        self.active_crop_handle = CropHandle::None;
-        self.crop_drag_start_rect = None;
-        let changed = self.doc.apply_crop(crop);
-        self.pan = (0.0, 0.0);
+        let changed = self.session.apply_active_crop();
+        if changed {
+            self.reset_view();
+        }
         changed
     }
 }
@@ -189,10 +137,16 @@ pub struct CanvasCallbacks {
     pub on_crop_changed: Rc<dyn Fn(Option<RectI>)>,
 }
 
+enum PendingTextTarget {
+    New((f64, f64)),
+    Edit(usize),
+}
+
 pub struct EditorCanvas {
     pub overlay: gtk::Overlay,
     pub da: gtk::DrawingArea,
     pub state: Rc<RefCell<CanvasState>>,
+    commit_text_fn: Rc<dyn Fn()>,
 }
 
 impl EditorCanvas {
@@ -232,12 +186,87 @@ impl EditorCanvas {
         inline_text_box.append(&inline_cancel);
         overlay.add_overlay(&inline_text_box);
 
-        let pending_text_pos = Rc::new(RefCell::new(None));
+        let pending_text: Rc<RefCell<Option<PendingTextTarget>>> = Rc::new(RefCell::new(None));
+
+        // Commit helper (never holds state borrow across callbacks)
+        let commit_text_fn: Rc<dyn Fn()> = {
+            let st = Rc::clone(&state);
+            let da_ref = da.clone();
+            let box_ref = inline_text_box.clone();
+            let entry_ref = inline_entry.clone();
+            let pending_ref = Rc::clone(&pending_text);
+            let cb = callbacks.clone();
+            Rc::new(move || {
+                let target = pending_ref.borrow_mut().take();
+                let txt = entry_ref.text().to_string();
+                box_ref.set_visible(false);
+                let Some(target) = target else {
+                    return;
+                };
+                let changed = {
+                    let mut s = st.borrow_mut();
+                    match target {
+                        PendingTextTarget::New(pt) => {
+                            if txt.trim().is_empty() {
+                                false
+                            } else {
+                                let color = s.session.pen_color;
+                                let font_size = s.session.font_size;
+                                s.session.doc.push_annotation(Annotation::Text {
+                                    pos: pt,
+                                    text: txt,
+                                    color,
+                                    font_size,
+                                    pill_bg: true,
+                                });
+                                true
+                            }
+                        }
+                        PendingTextTarget::Edit(idx) => s.session.doc.update_text(idx, txt),
+                    }
+                };
+                if changed {
+                    da_ref.queue_draw();
+                    (cb.on_state_changed)(true);
+                }
+            })
+        };
+
+        // Wire inline text actions
+        {
+            let c1 = Rc::clone(&commit_text_fn);
+            inline_entry.connect_activate(move |_| c1());
+            let c2 = Rc::clone(&commit_text_fn);
+            inline_ok.connect_clicked(move |_| c2());
+            let box_cancel = inline_text_box.clone();
+            let pending_cancel = Rc::clone(&pending_text);
+            let da_cancel = da.clone();
+            inline_cancel.connect_clicked(move |_| {
+                *pending_cancel.borrow_mut() = None;
+                box_cancel.set_visible(false);
+                da_cancel.grab_focus();
+            });
+            let box_esc = inline_text_box.clone();
+            let pending_esc = Rc::clone(&pending_text);
+            let da_esc = da.clone();
+            let ek = gtk::EventControllerKey::new();
+            ek.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    *pending_esc.borrow_mut() = None;
+                    box_esc.set_visible(false);
+                    da_esc.grab_focus();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            inline_entry.add_controller(ek);
+        }
 
         let canvas = Rc::new(Self {
             overlay,
             da: da.clone(),
             state: Rc::clone(&state),
+            commit_text_fn: Rc::clone(&commit_text_fn),
         });
 
         // Draw callback
@@ -261,87 +290,49 @@ impl EditorCanvas {
             da.connect_resize(move |_, _, _| (cb.on_state_changed)(false));
         }
 
-        // Inline text commit/cancel
-        {
-            let st = Rc::clone(&state);
-            let da_ref = da.clone();
-            let box_ref = inline_text_box.clone();
-            let entry_ref = inline_entry.clone();
-            let pos_ref = Rc::clone(&pending_text_pos);
-            let cb = callbacks.clone();
-            let commit_fn = Rc::new(move || {
-                let txt = entry_ref.text().to_string();
-                box_ref.set_visible(false);
-                if let Some(pt) = pos_ref.borrow_mut().take() {
-                    if !txt.trim().is_empty() {
-                        let mut s = st.borrow_mut();
-                        let color = s.pen_color;
-                        let font_size = s.font_size;
-                        s.doc.push_annotation(Annotation::Text {
-                            pos: pt,
-                            text: txt,
-                            color,
-                            font_size,
-                            pill_bg: true,
-                        });
-                        drop(s);
-                        da_ref.queue_draw();
-                        (cb.on_state_changed)(true);
-                    }
-                }
-            });
-            let c1 = Rc::clone(&commit_fn);
-            inline_entry.connect_activate(move |_| c1());
-            let c2 = Rc::clone(&commit_fn);
-            inline_ok.connect_clicked(move |_| c2());
-            let box_cancel = inline_text_box.clone();
-            let pos_cancel = Rc::clone(&pending_text_pos);
-            inline_cancel.connect_clicked(move |_| {
-                *pos_cancel.borrow_mut() = None;
-                box_cancel.set_visible(false);
-            });
-            let box_esc = inline_text_box.clone();
-            let pos_esc = Rc::clone(&pending_text_pos);
-            let ek = gtk::EventControllerKey::new();
-            ek.connect_key_pressed(move |_, key, _, _| {
-                if key == gdk::Key::Escape {
-                    *pos_esc.borrow_mut() = None;
-                    box_esc.set_visible(false);
-                    return glib::Propagation::Stop;
-                }
-                glib::Propagation::Proceed
-            });
-            inline_entry.add_controller(ek);
-        }
-
-        // Motion tracking (for ColorPicker loupe & crop cursor hints)
+        // Motion tracking (for ColorPicker loupe, pen tip, shape & crop cursor hints)
         let motion = gtk::EventControllerMotion::new();
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
             motion.connect_motion(move |_, x, y| {
-                let mut s = st.borrow_mut();
-                let vp = viewport_for(&s, &da_ref);
-                let img_pt = vp.widget_to_image((x, y));
-                s.hover_img_pt = Some(img_pt);
+                let (cursor_name, redraw) = {
+                    let mut s = st.borrow_mut();
+                    let vp = viewport_for(&s, &da_ref);
+                    let img_pt = vp.widget_to_image((x, y));
+                    s.hover_img_pt = Some(img_pt);
 
-                if s.tool == ToolKind::Crop {
-                    if let Some(crop) = s.crop_rect {
-                        let handle = hit_test_crop_handle(crop, img_pt, 10.0 / vp.scale);
-                        da_ref.set_cursor_from_name(Some(cursor_for_handle(handle)));
-                    }
-                } else if matches!(
-                    s.tool,
-                    ToolKind::ColorPicker | ToolKind::Pen | ToolKind::Highlighter
-                ) {
-                    da_ref.queue_draw();
-                } else if tool_edits_shapes(s.tool) {
-                    let over = hit_selected_handle(&s, img_pt, HANDLE_GRAB_PX / vp.scale).is_some();
-                    da_ref.set_cursor_from_name(Some(if over {
-                        "move"
+                    if s.session.tool == ToolKind::Crop {
+                        let cursor = s.session.crop_rect.map(|crop| {
+                            let h = hit_test_crop_handle(crop, img_pt, 10.0 / vp.scale);
+                            cursor_for_handle(h)
+                        });
+                        (cursor, false)
+                    } else if matches!(
+                        s.session.tool,
+                        ToolKind::ColorPicker | ToolKind::Pen | ToolKind::Highlighter
+                    ) {
+                        (None, true)
+                    } else if tool_edits_shapes(s.session.tool) {
+                        let over = s
+                            .session
+                            .hit_selected_handle(img_pt, HANDLE_GRAB_PX / vp.scale)
+                            .is_some();
+                        let c = if over {
+                            "move"
+                        } else {
+                            cursor_for_tool(s.session.tool)
+                        };
+                        (Some(c), false)
                     } else {
-                        cursor_for_tool(s.tool)
-                    }));
+                        (None, false)
+                    }
+                };
+                if let Some(name) = cursor_name {
+                    da_ref.set_cursor_from_name(Some(name));
+                }
+                if redraw {
+                    da_ref.queue_draw();
                 }
             });
         }
@@ -355,348 +346,163 @@ impl EditorCanvas {
         }
         da.add_controller(motion);
 
-        // Primary drag interaction (drawing, erasing, cropping, selecting, color picking)
-        let drag_origin: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
-        let drag_moving_selected: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
-        let drag_last_img: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
-        let drag_did_move: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
-        // (handle index, fixed anchor) while a shape handle is being dragged
-        let drag_reshape: Rc<RefCell<Option<(usize, (f64, f64))>>> = Rc::new(RefCell::new(None));
+        // Primary drag interaction (delegated to EditorSession; borrows always dropped before GTK calls)
+        let drag_start_widget: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
+        let drag_click_count: Rc<RefCell<i32>> = Rc::new(RefCell::new(1));
+        let click_tracker = gtk::GestureClick::new();
+        click_tracker.set_button(gdk::BUTTON_PRIMARY);
+        {
+            let cc = Rc::clone(&drag_click_count);
+            click_tracker.connect_pressed(move |_, n_press, _, _| {
+                *cc.borrow_mut() = n_press;
+            });
+        }
+        da.add_controller(click_tracker);
 
         let drag = gtk::GestureDrag::new();
         drag.set_button(gdk::BUTTON_PRIMARY);
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
-            let orig = Rc::clone(&drag_origin);
-            let moving = Rc::clone(&drag_moving_selected);
-            let moved = Rc::clone(&drag_did_move);
-            let reshape = Rc::clone(&drag_reshape);
-            let last_pt = Rc::clone(&drag_last_img);
+            let w_start = Rc::clone(&drag_start_widget);
+            let cc = Rc::clone(&drag_click_count);
             let box_ref = inline_text_box.clone();
             let entry_ref = inline_entry.clone();
-            let pos_ref = Rc::clone(&pending_text_pos);
+            let pending_ref = Rc::clone(&pending_text);
+            let commit_fn = Rc::clone(&commit_text_fn);
             let cb = callbacks.clone();
 
             drag.connect_drag_begin(move |g, x, y| {
-                da_ref.grab_focus();
-                let mod_state = g.current_event_state();
-                let mut s = st.borrow_mut();
-                s.shift_held = mod_state.contains(gdk::ModifierType::SHIFT_MASK);
-                let vp = viewport_for(&s, &da_ref);
-                let img_pt = vp.widget_to_image((x, y));
-                let clamped = (
-                    img_pt.0.clamp(0.0, s.doc.width() as f64),
-                    img_pt.1.clamp(0.0, s.doc.height() as f64),
-                );
-                *orig.borrow_mut() = clamped;
-                *last_pt.borrow_mut() = clamped;
-                *moving.borrow_mut() = false;
-                *moved.borrow_mut() = false;
-                *reshape.borrow_mut() = None;
-
-                // Grabbing a handle of the shape that was just drawn (or selected) adjusts it
-                // instead of starting a new one.
-                if let Some(grab) = hit_selected_handle(&s, img_pt, HANDLE_GRAB_PX / vp.scale) {
-                    s.doc.begin_move_selected();
-                    *reshape.borrow_mut() = Some(grab);
-                    return;
+                // Commit any open text box before handling the new click
+                if pending_ref.borrow().is_some() {
+                    commit_fn();
                 }
+                da_ref.grab_focus();
+                *w_start.borrow_mut() = (x, y);
+                let shift = g
+                    .current_event_state()
+                    .contains(gdk::ModifierType::SHIFT_MASK);
+                let n_press = *cc.borrow();
 
-                match s.tool {
-                    ToolKind::ColorPicker => {
-                        if let Some((r, g, b, _)) = sample_pixel(
-                            &s.doc.base,
-                            clamped.0.floor() as i32,
-                            clamped.1.floor() as i32,
-                        ) {
-                            let hex = format_hex(r, g, b);
-                            drop(s);
-                            (cb.on_color_picked)(hex);
+                let (res, is_select_tool, color_picker_override, box_pos) = {
+                    let mut s = st.borrow_mut();
+                    let vp = viewport_for(&s, &da_ref);
+                    let img_pt = vp.widget_to_image((x, y));
+                    let handle_tol = if s.session.tool == ToolKind::Crop {
+                        12.0 / vp.scale
+                    } else {
+                        HANDLE_GRAB_PX / vp.scale
+                    };
+                    let hit_tol = 8.0 / vp.scale;
+                    let mut res = s
+                        .session
+                        .pointer_down(img_pt, shift, handle_tol, hit_tol, n_press);
+                    // For ColorPicker privacy, sample from the baked (blurred/pixelated) buffer
+                    let mut picked = None;
+                    if s.session.tool == ToolKind::ColorPicker
+                        && s.session.doc.width() > 0
+                        && s.session.doc.height() > 0
+                    {
+                        let clamped = s.session.clamp_pt(img_pt);
+                        let sx = (clamped.0.floor() as i32)
+                            .clamp(0, s.session.doc.width() as i32 - 1);
+                        let sy = (clamped.1.floor() as i32)
+                            .clamp(0, s.session.doc.height() as i32 - 1);
+                        if let Some((baked, _)) = s.baked() {
+                            if let Some((r, g, b, _)) = sample_pixel(&baked, sx, sy) {
+                                picked = Some(format_hex(r, g, b));
+                            }
                         }
+                        res.picked_color = None;
                     }
-                    ToolKind::Text => {
-                        *pos_ref.borrow_mut() = Some(clamped);
-                        box_ref.set_margin_start((x as i32).clamp(8, (da_ref.width() - 260).max(8)));
-                        box_ref.set_margin_top((y as i32).clamp(8, (da_ref.height() - 48).max(8)));
-                        entry_ref.set_text("");
-                        box_ref.set_visible(true);
-                        entry_ref.grab_focus();
-                    }
-                    ToolKind::StepNumber => {
-                        let num = s.doc.next_step;
-                        let color = s.pen_color;
-                        s.doc.push_annotation(Annotation::StepNumber {
-                            center: clamped,
-                            number: num,
-                            color,
-                            radius: 15.0,
-                        });
-                        drop(s);
-                        da_ref.queue_draw();
-                        (cb.on_state_changed)(true);
-                    }
-                    ToolKind::Eraser => {
-                        let tol = 8.0 / vp.scale;
-                        let erased = s.doc.erase_at(clamped, tol);
-                        drop(s);
-                        if erased {
-                            da_ref.queue_draw();
-                            (cb.on_state_changed)(true);
-                        }
-                    }
-                    ToolKind::Select => {
-                        let tol = 8.0 / vp.scale;
-                        if s.doc.select_at(clamped, tol).is_some() {
-                            *moving.borrow_mut() = s.doc.begin_move_selected();
-                        }
-                        drop(s);
-                        da_ref.queue_draw();
-                        (cb.on_state_changed)(false);
-                    }
-                    ToolKind::Crop => {
-                        if let Some(crop) = s.crop_rect {
-                            let h = hit_test_crop_handle(crop, img_pt, 12.0 / vp.scale);
-                            s.active_crop_handle = h;
-                            s.crop_drag_start_rect = Some(crop);
-                        }
-                    }
-                    ToolKind::Pen => {
-                        let color = s.pen_color;
-                        let width = s.pen_width;
-                        s.preview = Some(Annotation::Pen {
-                            points: vec![clamped],
-                            color,
-                            width,
-                        });
-                    }
-                    ToolKind::Highlighter => {
-                        let color = s.highlighter_color;
-                        let width = s.highlighter_width;
-                        s.preview = Some(Annotation::Highlighter {
-                            points: vec![clamped],
-                            color,
-                            width,
-                        });
-                    }
-                    ToolKind::Line => {
-                        let color = s.pen_color;
-                        let width = s.pen_width;
-                        s.preview = Some(Annotation::Line {
-                            start: clamped,
-                            end: clamped,
-                            color,
-                            width,
-                        });
-                    }
-                    ToolKind::Arrow => {
-                        let color = s.pen_color;
-                        let width = s.pen_width;
-                        s.preview = Some(Annotation::Arrow {
-                            start: clamped,
-                            end: clamped,
-                            color,
-                            width,
-                        });
-                    }
-                    ToolKind::Rectangle => {
-                        let color = s.pen_color;
-                        let width = s.pen_width;
-                        s.preview = Some(Annotation::Rectangle {
-                            rect: RectF::from_points(clamped.0, clamped.1, clamped.0, clamped.1),
-                            color,
-                            width,
-                            fill: None,
-                            radius: 4.0,
-                        });
-                    }
-                    ToolKind::Ellipse => {
-                        let color = s.pen_color;
-                        let width = s.pen_width;
-                        s.preview = Some(Annotation::Ellipse {
-                            rect: RectF::from_points(clamped.0, clamped.1, clamped.0, clamped.1),
-                            color,
-                            width,
-                            fill: None,
-                        });
-                    }
-                    ToolKind::Blur => {
-                        let radius = s.blur_radius;
-                        s.preview = Some(Annotation::Blur {
-                            rect: RectF::from_points(clamped.0, clamped.1, clamped.0, clamped.1),
-                            radius,
-                        });
-                    }
-                    ToolKind::Pixelate => {
-                        let block_size = s.pixelate_block_size;
-                        s.preview = Some(Annotation::Pixelate {
-                            rect: RectF::from_points(clamped.0, clamped.1, clamped.0, clamped.1),
-                            block_size,
-                        });
-                    }
+                    let wx_pos = if let Some((_, pos, _)) = &res.edit_text_at {
+                        vp.image_to_widget(*pos)
+                    } else {
+                        (x, y)
+                    };
+                    (res, s.session.tool == ToolKind::Select, picked, wx_pos)
+                };
+
+                if let Some(hex) = color_picker_override {
+                    (cb.on_color_picked)(hex);
+                } else if let Some(hex) = res.picked_color {
+                    (cb.on_color_picked)(hex);
+                }
+                if let Some((idx, _pos, existing)) = res.edit_text_at {
+                    *pending_ref.borrow_mut() = Some(PendingTextTarget::Edit(idx));
+                    box_ref.set_margin_start(
+                        (box_pos.0 as i32).clamp(8, (da_ref.width() - 260).max(8)),
+                    );
+                    box_ref.set_margin_top(
+                        (box_pos.1 as i32).clamp(8, (da_ref.height() - 48).max(8)),
+                    );
+                    entry_ref.set_text(&existing);
+                    box_ref.set_visible(true);
+                    entry_ref.grab_focus();
+                } else if let Some(pt) = res.open_text_at {
+                    *pending_ref.borrow_mut() = Some(PendingTextTarget::New(pt));
+                    box_ref.set_margin_start(
+                        (x as i32).clamp(8, (da_ref.width() - 260).max(8)),
+                    );
+                    box_ref.set_margin_top(
+                        (y as i32).clamp(8, (da_ref.height() - 48).max(8)),
+                    );
+                    entry_ref.set_text("");
+                    box_ref.set_visible(true);
+                    entry_ref.grab_focus();
+                }
+                if res.needs_redraw {
+                    da_ref.queue_draw();
+                }
+                if res.modified || is_select_tool {
+                    (cb.on_state_changed)(res.modified);
                 }
             });
         }
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
-            let orig = Rc::clone(&drag_origin);
-            let moving = Rc::clone(&drag_moving_selected);
-            let last_pt = Rc::clone(&drag_last_img);
-            let moved = Rc::clone(&drag_did_move);
-            let reshape = Rc::clone(&drag_reshape);
+            let w_start = Rc::clone(&drag_start_widget);
             let cb = callbacks.clone();
 
             drag.connect_drag_update(move |g, dx, dy| {
-                let mod_state = g.current_event_state();
-                let mut s = st.borrow_mut();
-                s.shift_held = mod_state.contains(gdk::ModifierType::SHIFT_MASK);
-                let vp = viewport_for(&s, &da_ref);
-                let start_img = *orig.borrow();
-                let curr_img = (
-                    (start_img.0 + dx / vp.scale).clamp(0.0, s.doc.width() as f64),
-                    (start_img.1 + dy / vp.scale).clamp(0.0, s.doc.height() as f64),
-                );
-                s.hover_img_pt = Some(curr_img);
-
-                if let Some((handle, anchor)) = *reshape.borrow() {
-                    let is_line = s
-                        .doc
-                        .selected
-                        .and_then(|i| s.doc.annotations.get(i))
-                        .is_some_and(|a| a.handles().len() == 2);
-                    let to = match (s.shift_held, is_line) {
-                        (true, true) => constrain_shift_line(anchor, curr_img),
-                        (true, false) => constrain_shift_rect(anchor, curr_img),
-                        (false, _) => curr_img,
-                    };
-                    if s.doc.reshape_selected(handle, anchor, to) {
-                        *moved.borrow_mut() = true;
-                    }
-                    drop(s);
+                let shift = g
+                    .current_event_state()
+                    .contains(gdk::ModifierType::SHIFT_MASK);
+                let (wx, wy) = {
+                    let s = *w_start.borrow();
+                    (s.0 + dx, s.1 + dy)
+                };
+                let res = {
+                    let mut s = st.borrow_mut();
+                    let vp = viewport_for(&s, &da_ref);
+                    let img_pt = vp.widget_to_image((wx, wy));
+                    s.hover_img_pt = Some(s.session.clamp_pt(img_pt));
+                    let hit_tol = 8.0 / vp.scale;
+                    s.session.pointer_move(img_pt, shift, hit_tol)
+                };
+                if res.needs_redraw {
                     da_ref.queue_draw();
-                    return;
                 }
-
-                if s.tool == ToolKind::Crop {
-                    if let (Some(start_rect), h) = (s.crop_drag_start_rect, s.active_crop_handle) {
-                        if h != CropHandle::None {
-                            let idx = (dx / vp.scale).round() as i32;
-                            let idy = (dy / vp.scale).round() as i32;
-                            let new_rect = apply_crop_drag(
-                                start_rect,
-                                h,
-                                idx,
-                                idy,
-                                s.doc.width(),
-                                s.doc.height(),
-                            );
-                            s.crop_rect = Some(new_rect);
-                            drop(s);
-                            da_ref.queue_draw();
-                            (cb.on_crop_changed)(Some(new_rect));
-                            return;
-                        }
-                    }
-                } else if s.tool == ToolKind::Select {
-                    if *moving.borrow() {
-                        let prev = *last_pt.borrow();
-                        if s.doc.translate_selected(curr_img.0 - prev.0, curr_img.1 - prev.1) {
-                            *moved.borrow_mut() = true;
-                        }
-                        *last_pt.borrow_mut() = curr_img;
-                        da_ref.queue_draw();
-                    }
-                    return;
-                } else if s.tool == ToolKind::Eraser {
-                    let tol = 8.0 / vp.scale;
-                    if s.doc.erase_at(curr_img, tol) {
-                        drop(s);
-                        da_ref.queue_draw();
-                        (cb.on_state_changed)(true);
-                        return;
-                    }
+                if let Some(crop) = res.crop_changed {
+                    (cb.on_crop_changed)(Some(crop));
                 }
-
-                let shift = s.shift_held;
-                if let Some(prev) = s.preview.as_mut() {
-                    match prev {
-                        Annotation::Pen { points, .. } | Annotation::Highlighter { points, .. } => {
-                            if shift {
-                                // Shift = ruler: a perfectly straight stroke from where it began.
-                                *points = vec![start_img, constrain_shift_line(start_img, curr_img)];
-                            } else if let Some(&last) = points.last() {
-                                if (curr_img.0 - last.0).powi(2) + (curr_img.1 - last.1).powi(2) >= 2.25 {
-                                    points.push(curr_img);
-                                }
-                            }
-                        }
-                        Annotation::Line { start, end, .. }
-                        | Annotation::Arrow { start, end, .. } => {
-                            *end = if shift {
-                                constrain_shift_line(*start, curr_img)
-                            } else {
-                                curr_img
-                            };
-                        }
-                        Annotation::Rectangle { rect, .. }
-                        | Annotation::Ellipse { rect, .. }
-                        | Annotation::Blur { rect, .. }
-                        | Annotation::Pixelate { rect, .. } => {
-                            let target = if shift {
-                                constrain_shift_rect(start_img, curr_img)
-                            } else {
-                                curr_img
-                            };
-                            *rect = RectF::from_points(start_img.0, start_img.1, target.0, target.1);
-                        }
-                        _ => {}
-                    }
+                if res.modified {
+                    (cb.on_state_changed)(true);
                 }
-                da_ref.queue_draw();
             });
         }
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
-            let moving = Rc::clone(&drag_moving_selected);
-            let moved = Rc::clone(&drag_did_move);
-            let reshape = Rc::clone(&drag_reshape);
             let cb = callbacks.clone();
 
             drag.connect_drag_end(move |_, _, _| {
-                let mut committed = false;
-                {
-                    let mut s = st.borrow_mut();
-                    s.active_crop_handle = CropHandle::None;
-                    s.crop_drag_start_rect = None;
-                    *moving.borrow_mut() = false;
-                    *reshape.borrow_mut() = None;
-                    if moved.replace(false) {
-                        committed = true;
-                    }
-                    if let Some(ann) = s.preview.take() {
-                        let valid = match &ann {
-                            Annotation::Pen { points, .. }
-                            | Annotation::Highlighter { points, .. } => !points.is_empty(),
-                            Annotation::Line { start, end, .. }
-                            | Annotation::Arrow { start, end, .. } => {
-                                ((end.0 - start.0).powi(2) + (end.1 - start.1).powi(2)) >= 9.0
-                            }
-                            Annotation::Rectangle { rect, .. }
-                            | Annotation::Ellipse { rect, .. }
-                            | Annotation::Blur { rect, .. }
-                            | Annotation::Pixelate { rect, .. } => rect.w >= 4.0 && rect.h >= 4.0,
-                            _ => true,
-                        };
-                        if valid {
-                            s.doc.push_annotation(ann);
-                            committed = true;
-                        }
-                    }
+                let res = st.borrow_mut().session.pointer_up();
+                if res.needs_redraw {
+                    da_ref.queue_draw();
                 }
-                da_ref.queue_draw();
-                if committed {
+                if res.modified {
                     (cb.on_state_changed)(true);
                 }
             });
@@ -726,7 +532,7 @@ impl EditorCanvas {
         }
         da.add_controller(pan_drag);
 
-        // Ctrl+Scroll zoom
+        // Ctrl+Scroll zoom & plain scroll pan
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         {
             let st = Rc::clone(&state);
@@ -735,28 +541,34 @@ impl EditorCanvas {
             scroll.connect_scroll(move |ctrl, _dx, dy| {
                 let mods = ctrl.current_event_state();
                 if mods.contains(gdk::ModifierType::CONTROL_MASK) {
-                    let mut s = st.borrow_mut();
-                    let factor = if dy < 0.0 { 1.12 } else { 1.0 / 1.12 };
-                    s.zoom = (s.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-                    if s.zoom <= 1.0 {
-                        s.pan = (0.0, 0.0);
+                    {
+                        let mut s = st.borrow_mut();
+                        let factor = if dy < 0.0 { 1.12 } else { 1.0 / 1.12 };
+                        s.zoom = (s.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                        if s.zoom <= 1.0 {
+                            s.pan = (0.0, 0.0);
+                        }
                     }
-                    drop(s);
                     da_ref.queue_draw();
                     (cb.on_state_changed)(false);
                     return glib::Propagation::Stop;
                 }
-                // Plain scrolling moves around a zoomed-in picture.
-                let mut s = st.borrow_mut();
-                if s.zoom > 1.0 {
-                    let step = 48.0;
-                    if mods.contains(gdk::ModifierType::SHIFT_MASK) {
-                        s.pan.0 -= dy * step;
+                let pan_moved = {
+                    let mut s = st.borrow_mut();
+                    if s.zoom > 1.0 {
+                        let step = 48.0;
+                        if mods.contains(gdk::ModifierType::SHIFT_MASK) {
+                            s.pan.0 -= dy * step;
+                        } else {
+                            s.pan.0 -= _dx * step;
+                            s.pan.1 -= dy * step;
+                        }
+                        true
                     } else {
-                        s.pan.0 -= _dx * step;
-                        s.pan.1 -= dy * step;
+                        false
                     }
-                    drop(s);
+                };
+                if pan_moved {
                     da_ref.queue_draw();
                     return glib::Propagation::Stop;
                 }
@@ -768,19 +580,13 @@ impl EditorCanvas {
         canvas
     }
 
+    pub fn commit_pending_text(&self) {
+        (self.commit_text_fn)();
+    }
+
     pub fn set_tool(&self, tool: ToolKind) {
-        let mut s = self.state.borrow_mut();
-        if s.tool == ToolKind::Crop && tool != ToolKind::Crop {
-            s.cancel_crop_mode();
-        }
-        s.tool = tool;
-        if tool == ToolKind::Crop {
-            s.start_crop_mode();
-        }
-        if !tool_edits_shapes(tool) {
-            s.doc.selected = None;
-        }
-        drop(s);
+        self.commit_pending_text();
+        self.state.borrow_mut().session.set_tool(tool);
         self.da.set_cursor_from_name(Some(cursor_for_tool(tool)));
         self.da.queue_draw();
     }
@@ -790,12 +596,13 @@ impl EditorCanvas {
     }
 
     pub fn zoom_by(&self, factor: f64) {
-        let mut s = self.state.borrow_mut();
-        s.zoom = (s.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-        if s.zoom <= 1.0 {
-            s.pan = (0.0, 0.0);
+        {
+            let mut s = self.state.borrow_mut();
+            s.zoom = (s.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+            if s.zoom <= 1.0 {
+                s.pan = (0.0, 0.0);
+            }
         }
-        drop(s);
         self.da.queue_draw();
     }
 
@@ -806,58 +613,11 @@ impl EditorCanvas {
     }
 }
 
-/// Tools in which the handles of the selected shape can be grabbed to adjust it.
-pub fn tool_edits_shapes(tool: ToolKind) -> bool {
-    matches!(
-        tool,
-        ToolKind::Select
-            | ToolKind::Arrow
-            | ToolKind::Line
-            | ToolKind::Rectangle
-            | ToolKind::Ellipse
-            | ToolKind::Blur
-            | ToolKind::Pixelate
-    )
-}
-
-/// Handles of the currently selected shape (image coordinates), if they should be shown.
-fn visible_handles(s: &CanvasState) -> Vec<(f64, f64)> {
-    if !tool_edits_shapes(s.tool) || s.preview.is_some() {
-        return Vec::new();
-    }
-    s.doc
-        .selected
-        .and_then(|i| s.doc.annotations.get(i))
-        .map(|a| a.handles())
-        .unwrap_or_default()
-}
-
-/// Which handle (index, fixed anchor point) is under `img_pt`?
-fn hit_selected_handle(
-    s: &CanvasState,
-    img_pt: (f64, f64),
-    tol: f64,
-) -> Option<(usize, (f64, f64))> {
-    let handles = visible_handles(s);
-    let ann = s.doc.selected.and_then(|i| s.doc.annotations.get(i))?;
-    handles
-        .iter()
-        .enumerate()
-        .filter(|(_, h)| (h.0 - img_pt.0).hypot(h.1 - img_pt.1) <= tol)
-        .min_by(|a, b| {
-            let da = (a.1.0 - img_pt.0).hypot(a.1.1 - img_pt.1);
-            let db = (b.1.0 - img_pt.0).hypot(b.1.1 - img_pt.1);
-            da.total_cmp(&db)
-        })
-        .and_then(|(i, _)| ann.handle_anchor(i).map(|anchor| (i, anchor)))
-}
-
 fn cursor_for_tool(tool: ToolKind) -> &'static str {
     match tool {
         ToolKind::Select => "default",
         ToolKind::Text => "text",
         ToolKind::Eraser => "cell",
-        // The pen and highlighter draw their own tip (true size and colour) instead.
         ToolKind::Pen | ToolKind::Highlighter => "none",
         _ => "crosshair",
     }
@@ -870,8 +630,6 @@ fn viewport_for(s: &CanvasState, da: &gtk::DrawingArea) -> ViewportTransform {
     s.viewport(da.width() as f64, da.height() as f64)
 }
 
-/// Blurs/pixelates just the area being dragged right now, so the live preview costs only
-/// as much as that small area instead of the whole screenshot.
 fn live_redaction_patch(baked: &RgbaBuffer, ann: &Annotation) -> Option<(RgbaBuffer, RectI)> {
     let (rect, is_pixelate, strength) = match ann {
         Annotation::Blur { rect, radius } => (rect.to_rect_i(), false, *radius),
@@ -911,7 +669,7 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
     let vp = s.viewport(widget_w, widget_h);
     let (ix, iy, iw, ih) = vp.image_rect_on_widget();
 
-    // Soft drop shadow behind the photo (many faint layers = smooth falloff, no banding)
+    // Soft drop shadow behind the photo
     for i in 1..=12 {
         let grow = i as f64 * 1.5;
         trace_rounded_rect(
@@ -929,27 +687,25 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
     let _ = cr.save();
     cr.rectangle(ix, iy, iw, ih);
     cr.clip();
-    // Checkerboard shows through see-through areas (freeform snips)
     draw_checkerboard(cr, ix, iy, iw, ih, 10.0);
 
-    if let Some((baked, surf)) = s.baked() {
+    let baked_pair = s.baked();
+    if let Some((baked, surf)) = &baked_pair {
         let _ = cr.save();
         cr.translate(ix, iy);
         cr.scale(vp.scale, vp.scale);
-        let _ = cr.set_source_surface(&surf, 0.0, 0.0);
+        let _ = cr.set_source_surface(surf, 0.0, 0.0);
         if vp.scale > 1.6 {
-            // Zoomed far in: show honest, sharp pixels instead of a smeared picture.
             cr.source().set_filter(cairo::Filter::Nearest);
         }
         let _ = cr.paint();
-        if let Some(prev) = &s.preview {
-            if let Some((patch, r)) = live_redaction_patch(&baked, prev) {
+        if let Some(prev) = &s.session.preview {
+            if let Some((patch, r)) = live_redaction_patch(baked, prev) {
                 if let Ok(psurf) = rgba_to_cairo_surface(&patch) {
                     let _ = cr.set_source_surface(&psurf, r.x as f64, r.y as f64);
                     cr.rectangle(r.x as f64, r.y as f64, r.w as f64, r.h as f64);
                     let _ = cr.fill();
                 }
-                // Thin outline so the area is visible while dragging on flat backgrounds
                 cr.set_line_width(1.0 / vp.scale);
                 cr.set_dash(&[4.0 / vp.scale, 3.0 / vp.scale], 0.0);
                 cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
@@ -958,27 +714,27 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
                 cr.set_dash(&[], 0.0);
             }
         }
-        for (idx, ann) in s.doc.annotations.iter().enumerate() {
-            let show_sel = s.tool == ToolKind::Select
-                && s.doc.selected == Some(idx)
+        for (idx, ann) in s.session.doc.annotations.iter().enumerate() {
+            let show_sel = s.session.tool == ToolKind::Select
+                && s.session.doc.selected == Some(idx)
                 && ann.handles().is_empty();
-            let _ = paint_annotation(cr, ann, show_sel, Some(&baked));
+            let _ = paint_annotation(cr, ann, show_sel, Some(baked));
         }
-        if let Some(prev) = &s.preview {
-            let _ = paint_annotation(cr, prev, false, Some(&baked));
+        if let Some(prev) = &s.session.preview {
+            let _ = paint_annotation(cr, prev, false, Some(baked));
         }
         let _ = cr.restore();
     }
     let _ = cr.restore();
 
-    // Hairline around the photo so light screenshots do not melt into a light background
+    // Hairline around the photo
     cr.set_line_width(1.0);
     cr.set_source_rgba(0.5, 0.5, 0.55, 0.35);
     cr.rectangle(ix - 0.5, iy - 0.5, iw + 1.0, ih + 1.0);
     let _ = cr.stroke();
 
     // Grab-handles on the selected shape
-    for (hx, hy) in visible_handles(s) {
+    for (hx, hy) in s.session.visible_handles() {
         let (wx, wy) = vp.image_to_widget((hx, hy));
         cr.arc(wx, wy, 5.5, 0.0, std::f64::consts::TAU);
         cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
@@ -988,14 +744,14 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
         let _ = cr.stroke();
     }
 
-    // Pen / highlighter tip: shows the real size and colour before you draw
-    if matches!(s.tool, ToolKind::Pen | ToolKind::Highlighter) {
+    // Pen / highlighter tip
+    if matches!(s.session.tool, ToolKind::Pen | ToolKind::Highlighter) {
         if let Some(pt) = s.hover_img_pt {
             let (wx, wy) = vp.image_to_widget(pt);
-            let (color, width, alpha) = if s.tool == ToolKind::Pen {
-                (s.pen_color, s.pen_width, 1.0)
+            let (color, width, alpha) = if s.session.tool == ToolKind::Pen {
+                (s.session.pen_color, s.session.pen_width, 1.0)
             } else {
-                (s.highlighter_color, s.highlighter_width, 0.55)
+                (s.session.highlighter_color, s.session.highlighter_width, 0.55)
             };
             let r = (width * vp.scale * 0.5).max(2.0);
             cr.arc(wx, wy, r, 0.0, std::f64::consts::TAU);
@@ -1010,9 +766,9 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
         }
     }
 
-    // Active crop overlay with 8 Windows-style handles & rule-of-thirds guides
-    if s.tool == ToolKind::Crop {
-        if let Some(crop) = s.crop_rect {
+    // Active crop overlay with 8 Windows-style handles & crisp rule-of-thirds guides
+    if s.session.tool == ToolKind::Crop {
+        if let Some(crop) = s.session.crop_rect {
             let (cx0, cy0) = vp.image_to_widget((crop.x as f64, crop.y as f64));
             let (cx1, cy1) = vp.image_to_widget((crop.right() as f64, crop.bottom() as f64));
             let cw = cx1 - cx0;
@@ -1026,17 +782,19 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
             cr.rectangle(cx1, cy0, (ix + iw - cx1).max(0.0), ch);
             let _ = cr.fill();
 
-            // Rule-of-thirds dashed guides
-            cr.set_line_width(1.0);
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
-            cr.set_dash(&[4.0, 4.0], 0.0);
-            for k in [1.0 / 3.0, 2.0 / 3.0] {
-                cr.move_to(cx0 + cw * k, cy0);
-                cr.line_to(cx0 + cw * k, cy1);
-                cr.move_to(cx0, cy0 + ch * k);
-                cr.line_to(cx1, cy0 + ch * k);
+            // Rule-of-thirds dashed guides (dark halo + light line = crisp on white AND dark pictures)
+            for (lw, rgba) in [(2.0, (0.0, 0.0, 0.0, 0.24)), (1.0, (1.0, 1.0, 1.0, 0.58))] {
+                cr.set_line_width(lw);
+                cr.set_source_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
+                cr.set_dash(&[4.0, 4.0], 0.0);
+                for k in [1.0 / 3.0, 2.0 / 3.0] {
+                    cr.move_to(cx0 + cw * k, cy0);
+                    cr.line_to(cx0 + cw * k, cy1);
+                    cr.move_to(cx0, cy0 + ch * k);
+                    cr.line_to(cx1, cy0 + ch * k);
+                }
+                let _ = cr.stroke();
             }
-            let _ = cr.stroke();
             cr.set_dash(&[], 0.0);
 
             // Crisp crop border
@@ -1068,35 +826,45 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
         }
     }
 
-    // Color picker magnified loupe
-    if s.tool == ToolKind::ColorPicker {
+    // Color picker magnified loupe (sampled from baked pixels so hidden areas stay hidden)
+    if s.session.tool == ToolKind::ColorPicker {
         if let Some(pt) = s.hover_img_pt {
-            let ix_p = pt.0.floor() as i32;
-            let iy_p = pt.1.floor() as i32;
-            if let Some((r, g, b, _)) = sample_pixel(&s.doc.base, ix_p, iy_p) {
-                let (wx, wy) = vp.image_to_widget(pt);
-                let hex = format_hex(r, g, b);
-                let px = (wx + 18.0).min(widget_w - 110.0);
-                let py = (wy - 38.0).max(10.0);
-                trace_rounded_rect(cr, px, py, 98.0, 28.0, 8.0);
-                cr.set_source_rgba(0.08, 0.09, 0.13, 0.92);
-                let _ = cr.fill_preserve();
-                cr.set_line_width(1.0);
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.2);
-                let _ = cr.stroke();
+            if s.session.doc.width() > 0 && s.session.doc.height() > 0 {
+                let ix_p = (pt.0.floor() as i32).clamp(0, s.session.doc.width() as i32 - 1);
+                let iy_p = (pt.1.floor() as i32).clamp(0, s.session.doc.height() as i32 - 1);
+                let sample = baked_pair
+                    .as_ref()
+                    .and_then(|(b, _)| sample_pixel(b, ix_p, iy_p))
+                    .or_else(|| sample_pixel(&s.session.doc.base, ix_p, iy_p));
+                if let Some((r, g, b, _)) = sample {
+                    let (wx, wy) = vp.image_to_widget(pt);
+                    let hex = format_hex(r, g, b);
+                    let px = (wx + 18.0).min(widget_w - 110.0);
+                    let py = (wy - 38.0).max(10.0);
+                    trace_rounded_rect(cr, px, py, 98.0, 28.0, 8.0);
+                    cr.set_source_rgba(0.08, 0.09, 0.13, 0.92);
+                    let _ = cr.fill_preserve();
+                    cr.set_line_width(1.0);
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.2);
+                    let _ = cr.stroke();
 
-                cr.set_source_rgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
-                cr.arc(px + 15.0, py + 14.0, 7.0, 0.0, std::f64::consts::TAU);
-                let _ = cr.fill_preserve();
-                cr.set_line_width(1.2);
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
-                let _ = cr.stroke();
+                    cr.set_source_rgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+                    cr.arc(px + 15.0, py + 14.0, 7.0, 0.0, std::f64::consts::TAU);
+                    let _ = cr.fill_preserve();
+                    cr.set_line_width(1.2);
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+                    let _ = cr.stroke();
 
-                cr.select_font_face("Monospace", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-                cr.set_font_size(11.5);
-                cr.move_to(px + 28.0, py + 18.0);
-                cr.set_source_rgb(0.96, 0.97, 0.99);
-                let _ = cr.show_text(&hex);
+                    cr.select_font_face(
+                        "Monospace",
+                        cairo::FontSlant::Normal,
+                        cairo::FontWeight::Bold,
+                    );
+                    cr.set_font_size(11.5);
+                    cr.move_to(px + 28.0, py + 18.0);
+                    cr.set_source_rgb(0.96, 0.97, 0.99);
+                    let _ = cr.show_text(&hex);
+                }
             }
         }
     }

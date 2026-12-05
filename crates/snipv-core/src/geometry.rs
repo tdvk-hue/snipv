@@ -73,8 +73,6 @@ pub fn hit_test_crop_handle(
     let y0 = crop.y as f64;
     let x1 = crop.right() as f64;
     let y1 = crop.bottom() as f64;
-    let xm = (x0 + x1) * 0.5;
-    let ym = (y0 + y1) * 0.5;
 
     let near = |ax: f64, ay: f64| -> bool {
         (img_pt.0 - ax).abs() <= handle_radius && (img_pt.1 - ay).abs() <= handle_radius
@@ -88,13 +86,25 @@ pub fn hit_test_crop_handle(
         CropHandle::Se
     } else if near(x0, y1) {
         CropHandle::Sw
-    } else if near(xm, y0) {
+    } else if (img_pt.1 - y0).abs() <= handle_radius
+        && img_pt.0 >= x0 - handle_radius
+        && img_pt.0 <= x1 + handle_radius
+    {
         CropHandle::N
-    } else if near(x1, ym) {
+    } else if (img_pt.0 - x1).abs() <= handle_radius
+        && img_pt.1 >= y0 - handle_radius
+        && img_pt.1 <= y1 + handle_radius
+    {
         CropHandle::E
-    } else if near(xm, y1) {
+    } else if (img_pt.1 - y1).abs() <= handle_radius
+        && img_pt.0 >= x0 - handle_radius
+        && img_pt.0 <= x1 + handle_radius
+    {
         CropHandle::S
-    } else if near(x0, ym) {
+    } else if (img_pt.0 - x0).abs() <= handle_radius
+        && img_pt.1 >= y0 - handle_radius
+        && img_pt.1 <= y1 + handle_radius
+    {
         CropHandle::W
     } else if img_pt.0 >= x0 && img_pt.0 <= x1 && img_pt.1 >= y0 && img_pt.1 <= y1 {
         CropHandle::Move
@@ -115,14 +125,18 @@ pub fn apply_crop_drag(
     img_w: u32,
     img_h: u32,
 ) -> RectI {
-    let max_w = (img_w as i32).max(MIN_CROP_SIZE);
-    let max_h = (img_h as i32).max(MIN_CROP_SIZE);
     let min_w = MIN_CROP_SIZE.min(img_w as i32);
     let min_h = MIN_CROP_SIZE.min(img_h as i32);
 
     if handle == CropHandle::Move {
-        let nx = start_crop.x.saturating_add(dx).clamp(0, (max_w - start_crop.w).max(0));
-        let ny = start_crop.y.saturating_add(dy).clamp(0, (max_h - start_crop.h).max(0));
+        let nx = start_crop
+            .x
+            .saturating_add(dx)
+            .clamp(0, (img_w as i32 - start_crop.w).max(0));
+        let ny = start_crop
+            .y
+            .saturating_add(dy)
+            .clamp(0, (img_h as i32 - start_crop.h).max(0));
         return RectI::new(nx, ny, start_crop.w, start_crop.h);
     }
 

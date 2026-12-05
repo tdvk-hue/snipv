@@ -1,4 +1,4 @@
-use crate::canvas::{CanvasCallbacks, EditorCanvas, tool_edits_shapes};
+use crate::canvas::{CanvasCallbacks, EditorCanvas};
 use crate::icons::{Icon, IconView, icon, icon_button, icon_label_button};
 use crate::render::{
     export_document_png_bytes, generate_sample_desktop_rgba, load_rgba_from_file,
@@ -220,22 +220,22 @@ impl EditorWindow {
         {
             let s = settings.borrow();
             let mut cs = canvas.state.borrow_mut();
-            cs.pen_color = s.pen_color();
-            cs.pen_width = s.pen_width;
-            cs.highlighter_color = s.highlighter_color();
-            cs.highlighter_width = s.highlighter_width;
-            cs.blur_radius = s.blur_radius;
-            cs.pixelate_block_size = s.pixelate_block_size;
+            cs.session.pen_color = s.pen_color();
+            cs.session.pen_width = s.pen_width;
+            cs.session.highlighter_color = s.highlighter_color();
+            cs.session.highlighter_width = s.highlighter_width;
+            cs.session.blur_radius = s.blur_radius;
+            cs.session.pixelate_block_size = s.pixelate_block_size;
         }
         canvas.overlay.add_overlay(&crop_bar);
         canvas.overlay.add_overlay(&toast_rev);
 
         let pen_icon = IconView::new(Icon::Pen);
-        pen_icon.set_accent(Some(canvas.state.borrow().pen_color));
+        pen_icon.set_accent(Some(canvas.state.borrow().session.pen_color));
         let hl_icon = IconView::new(Icon::Highlighter);
-        hl_icon.set_accent(Some(canvas.state.borrow().highlighter_color));
+        hl_icon.set_accent(Some(canvas.state.borrow().session.highlighter_color));
         let shape_icon = IconView::new(Icon::Arrow);
-        shape_icon.set_accent(Some(canvas.state.borrow().pen_color));
+        shape_icon.set_accent(Some(canvas.state.borrow().session.pen_color));
         let redact_icon = IconView::new(Icon::Blur);
 
         let tool_marks: Rc<RefCell<Vec<(Vec<ToolKind>, gtk::Widget)>>> = Rc::default();
@@ -407,10 +407,12 @@ impl EditorWindow {
                 if key == gdk::Key::Delete || key == gdk::Key::BackSpace {
                     // Only when the selection is visible, so Delete never removes
                     // something the user cannot see is selected.
-                    let deleted = {
-                        let mut s = ed_ref.canvas.state.borrow_mut();
-                        tool_edits_shapes(s.tool) && !s.is_drawing() && s.doc.delete_selected()
-                    };
+                    let deleted = ed_ref
+                        .canvas
+                        .state
+                        .borrow_mut()
+                        .session
+                        .delete_visible_selection();
                     if deleted {
                         ed_ref.canvas.queue_draw();
                         ed_ref.sync_status();
@@ -418,7 +420,7 @@ impl EditorWindow {
                     }
                     return glib::Propagation::Stop;
                 }
-                let in_crop = ed_ref.canvas.state.borrow().tool == ToolKind::Crop;
+                let in_crop = ed_ref.canvas.state.borrow().session.tool == ToolKind::Crop;
                 if in_crop && (key == gdk::Key::Return || key == gdk::Key::KP_Enter) {
                     ed_ref.apply_crop();
                     return glib::Propagation::Stop;
@@ -427,7 +429,7 @@ impl EditorWindow {
                     if in_crop {
                         ed_ref.cancel_crop();
                     } else {
-                        ed_ref.canvas.state.borrow_mut().doc.selected = None;
+                        ed_ref.canvas.state.borrow_mut().session.doc.selected = None;
                         ed_ref.canvas.queue_draw();
                     }
                     return glib::Propagation::Stop;
@@ -503,14 +505,14 @@ impl EditorWindow {
         let (img_w, img_h) = (buf.width, buf.height);
         let tool = {
             let mut s = self.canvas.state.borrow_mut();
-            s.doc = SnipDocument::new(buf);
+            s.session.doc = SnipDocument::new(buf);
             s.reset_view();
-            s.crop_rect = None;
-            s.preview = None;
-            if s.tool == ToolKind::Crop {
+            s.session.cancel_crop_mode();
+            s.session.preview = None;
+            if s.session.tool == ToolKind::Crop {
                 self.tool_before_crop.get()
             } else {
-                s.tool
+                s.session.tool
             }
         };
         self.crop_bar.set_visible(false);
@@ -534,7 +536,7 @@ impl EditorWindow {
             path = dir.join(format!("{base}_{n}.png"));
             n += 1;
         }
-        let doc = self.canvas.state.borrow().doc.clone();
+        let doc = self.canvas.state.borrow().session.doc.clone();
         match save_document_to_file(&doc, &path) {
             Ok(()) => Some(path),
             Err(e) => {
@@ -578,7 +580,8 @@ impl EditorWindow {
 
     /// Prints the picture with everything drawn on it, scaled to fit one page.
     pub fn print(&self) {
-        let doc = self.canvas.state.borrow().doc.clone();
+        self.canvas.commit_pending_text();
+        let doc = self.canvas.state.borrow().session.doc.clone();
         let Ok(surface) = render_document_surface(&doc, None) else {
             self.show_toast("Could not prepare the picture for printing");
             return;
@@ -642,7 +645,7 @@ impl EditorWindow {
     }
 
     pub fn select_tool(&self, tool: ToolKind) {
-        let prev = self.canvas.state.borrow().tool;
+        let prev = self.canvas.state.borrow().session.tool;
         if tool == ToolKind::Crop && prev != ToolKind::Crop {
             self.tool_before_crop.set(prev);
         }
@@ -658,7 +661,7 @@ impl EditorWindow {
         }
 
         if tool == ToolKind::Crop {
-            if let Some(r) = self.canvas.state.borrow().crop_rect {
+            if let Some(r) = self.canvas.state.borrow().session.crop_rect {
                 self.crop_size_lbl.set_text(&format!("{} × {}", r.w, r.h));
             }
         }
@@ -683,7 +686,7 @@ impl EditorWindow {
     }
 
     pub fn set_crop_rect(&self, rect: RectI) {
-        self.canvas.state.borrow_mut().crop_rect = Some(rect);
+        self.canvas.state.borrow_mut().session.crop_rect = Some(rect);
         self.crop_size_lbl.set_text(&format!("{} × {}", rect.w, rect.h));
         self.canvas.queue_draw();
     }
@@ -691,15 +694,10 @@ impl EditorWindow {
     /// The cropped area becomes the picture you keep working on. Ctrl+Z brings the full
     /// picture (and everything drawn on it) back.
     pub fn apply_crop(&self) {
-        let applied = {
-            let mut s = self.canvas.state.borrow_mut();
-            let applied = s.apply_active_crop();
-            if applied {
-                s.reset_view();
-            }
-            applied
-        };
-        self.select_tool(self.tool_before_crop.get());
+        self.canvas.commit_pending_text();
+        let applied = self.canvas.state.borrow_mut().apply_active_crop();
+        let return_tool = self.canvas.state.borrow().session.tool_before_crop;
+        self.select_tool(return_tool);
         self.canvas.queue_draw();
         self.sync_status();
         if applied {
@@ -709,8 +707,9 @@ impl EditorWindow {
     }
 
     pub fn cancel_crop(&self) {
-        self.canvas.state.borrow_mut().cancel_crop_mode();
-        self.select_tool(self.tool_before_crop.get());
+        self.canvas.state.borrow_mut().session.cancel_crop_mode();
+        let return_tool = self.canvas.state.borrow().session.tool_before_crop;
+        self.select_tool(return_tool);
         self.canvas.queue_draw();
     }
 
@@ -728,39 +727,32 @@ impl EditorWindow {
         self.step_history(true);
     }
 
-    /// One step back or forward. Thought through so Ctrl+Z always does the obvious thing:
-    /// * while a stroke is still being drawn, nothing happens (no half-undone strokes);
-    /// * while choosing a crop, the first Ctrl+Z only resets the crop frame you were dragging;
-    /// * undoing a crop restores the full picture with all its drawings and re-fits the view.
+    /// One step back or forward via `EditorSession::step_history`.
     fn step_history(&self, forward: bool) {
-        let (changed, base_changed) = {
+        let (changed, base_changed, reset_crop_only, next_tool, crop_after) = {
             let mut s = self.canvas.state.borrow_mut();
-            if s.is_drawing() {
-                return;
-            }
-            if s.tool == ToolKind::Crop {
-                if s.crop_is_adjusted() {
-                    s.start_crop_mode();
-                    let full = s.crop_rect;
-                    drop(s);
-                    if let Some(r) = full {
-                        self.crop_size_lbl.set_text(&format!("{} × {}", r.w, r.h));
-                    }
-                    self.canvas.queue_draw();
-                    return;
-                }
-                drop(s);
-                self.cancel_crop();
-                s = self.canvas.state.borrow_mut();
-            }
-            let rev = s.doc.base_rev();
-            let changed = if forward { s.doc.redo() } else { s.doc.undo() };
-            let base_changed = s.doc.base_rev() != rev;
+            let (changed, base_changed, reset_crop_only) = s.session.step_history(forward);
             if base_changed {
                 s.reset_view();
             }
-            (changed, base_changed)
+            (
+                changed,
+                base_changed,
+                reset_crop_only,
+                s.session.tool,
+                s.session.crop_rect,
+            )
         };
+        if reset_crop_only {
+            if let Some(r) = crop_after {
+                self.crop_size_lbl.set_text(&format!("{} × {}", r.w, r.h));
+            }
+            self.canvas.queue_draw();
+            return;
+        }
+        if next_tool != ToolKind::Crop {
+            self.select_tool(next_tool);
+        }
         if changed {
             self.canvas.queue_draw();
             self.sync_status();
@@ -776,6 +768,7 @@ impl EditorWindow {
     }
 
     pub fn copy_to_clipboard(&self) {
+        self.canvas.commit_pending_text();
         if self.copy_quiet() {
             self.show_toast("Copied to clipboard");
         } else {
@@ -784,11 +777,8 @@ impl EditorWindow {
     }
 
     fn copy_quiet(&self) -> bool {
-        let bytes = {
-            let s = self.canvas.state.borrow();
-            export_document_png_bytes(&s.doc)
-        };
-        match bytes {
+        let doc = self.canvas.state.borrow().session.doc.clone();
+        match export_document_png_bytes(&doc) {
             Ok(png) => self.shell.copy_png_bytes(&png),
             Err(e) => {
                 eprintln!("snipv copy failed: {e}");
@@ -814,6 +804,7 @@ impl EditorWindow {
     }
 
     pub fn prompt_save_dialog(&self) {
+        self.canvas.commit_pending_text();
         let stamp = Local::now().format("Screenshot_%Y-%m-%d_%H-%M-%S.png").to_string();
         let save_dir = self.settings.borrow().save_dir.clone();
         let _ = std::fs::create_dir_all(&save_dir);
@@ -839,7 +830,7 @@ impl EditorWindow {
         dialog.save(Some(&self.win), gio::Cancellable::NONE, move |res| {
             if let Ok(file) = res {
                 if let Some(path) = file.path() {
-                    let doc = canvas.state.borrow().doc.clone();
+                    let doc = canvas.state.borrow().session.doc.clone();
                     match save_document_to_file(&doc, &path) {
                         Ok(()) => show_toast_parts(
                             &toast_lbl,
@@ -861,12 +852,19 @@ impl EditorWindow {
 
     pub fn sync_status(&self) {
         let pct = self.canvas.zoom_percent();
-        let s = self.canvas.state.borrow();
-        self.dim_lbl
-            .set_text(&format!("{} × {} px", s.doc.width(), s.doc.height()));
+        let (w, h, can_undo, can_redo) = {
+            let s = self.canvas.state.borrow();
+            (
+                s.session.doc.width(),
+                s.session.doc.height(),
+                s.session.doc.can_undo(),
+                s.session.doc.can_redo(),
+            )
+        };
+        self.dim_lbl.set_text(&format!("{w} × {h} px"));
         self.zoom_btn.set_label(&format!("{pct}%"));
-        self.undo_btn.set_sensitive(s.doc.can_undo());
-        self.redo_btn.set_sensitive(s.doc.can_redo());
+        self.undo_btn.set_sensitive(can_undo);
+        self.redo_btn.set_sensitive(can_redo);
     }
 
     pub fn show_toast(&self, msg: &str) {
@@ -882,14 +880,34 @@ impl EditorWindow {
     }
 
     fn set_pen_color(&self, color: Color) {
-        self.canvas.state.borrow_mut().pen_color = color;
+        let updated_shape = {
+            let mut s = self.canvas.state.borrow_mut();
+            s.session.pen_color = color;
+            s.session.has_visible_selection()
+                && s.session.doc.update_selected_style(Some(color), None, None)
+        };
         self.pen_icon.set_accent(Some(color));
         self.shape_icon.set_accent(Some(color));
+        if updated_shape {
+            self.canvas.queue_draw();
+            self.sync_status();
+            self.schedule_auto_copy();
+        }
     }
 
     fn set_highlighter_color(&self, color: Color) {
-        self.canvas.state.borrow_mut().highlighter_color = color;
+        let updated_shape = {
+            let mut s = self.canvas.state.borrow_mut();
+            s.session.highlighter_color = color;
+            s.session.has_visible_selection()
+                && s.session.doc.update_selected_style(Some(color), None, None)
+        };
         self.hl_icon.set_accent(Some(color));
+        if updated_shape {
+            self.canvas.queue_draw();
+            self.sync_status();
+            self.schedule_auto_copy();
+        }
     }
 }
 
@@ -901,18 +919,23 @@ fn arm_auto_copy(
     let slot_c = Rc::clone(&slot);
     let id = glib::timeout_add_local_once(std::time::Duration::from_millis(450), move || {
         *slot_c.borrow_mut() = None;
-        if canvas.state.borrow().is_drawing() {
-            // Still mid-stroke: try again shortly instead of hitching the pen.
-            arm_auto_copy(canvas, shell, slot_c);
-            return;
-        }
-        let bytes = {
+        let doc = {
             let s = canvas.state.borrow();
-            export_document_png_bytes(&s.doc)
+            if s.is_drawing() {
+                drop(s);
+                arm_auto_copy(canvas, shell, slot_c);
+                return;
+            }
+            s.session.doc.clone()
         };
-        if let Ok(png) = bytes {
-            shell.copy_png_bytes(&png);
-        }
+        // Encode PNG off the main thread so 4K captures never stall drawing
+        std::thread::spawn(move || {
+            if let Ok(png) = export_document_png_bytes(&doc) {
+                glib::MainContext::default().invoke(move || {
+                    shell.copy_png_bytes(&png);
+                });
+            }
+        });
     });
     *slot.borrow_mut() = Some(id);
 }
@@ -1032,7 +1055,7 @@ fn build_toolbar(p: ToolbarParts) -> Toolbar {
         b.connect_clicked(move |_| {
             with_editor(&ew, |ed| {
                 let tool = pick(ed);
-                let already = ed.canvas.state.borrow().tool == tool;
+                let already = ed.canvas.state.borrow().session.tool == tool;
                 if already {
                     if let Some(m) = &options {
                         m.popup();
@@ -1349,29 +1372,43 @@ struct InkShared {
 
 impl InkShared {
     fn new(kind: InkKind, canvas: &Rc<EditorCanvas>, settings: &Rc<RefCell<SnipSettings>>) -> Self {
-        let s = canvas.state.borrow();
-        let (value, lo, hi, step) = match kind {
-            InkKind::Pen => (s.pen_width, 2.0, 20.0, 1.0),
-            InkKind::Highlighter => (s.highlighter_width, 10.0, 48.0, 2.0),
+        let (value, lo, hi, step) = {
+            let s = canvas.state.borrow();
+            match kind {
+                InkKind::Pen => (s.session.pen_width, 2.0, 20.0, 1.0),
+                InkKind::Highlighter => (s.session.highlighter_width, 10.0, 48.0, 2.0),
+            }
         };
-        drop(s);
         let size = gtk::Adjustment::new(value.clamp(lo, hi), lo, hi, step, step * 2.0, 0.0);
         let c_ref = Rc::clone(canvas);
         let s_ref = Rc::clone(settings);
         size.connect_value_changed(move |adj| {
             let v = adj.value();
-            let mut s = s_ref.borrow_mut();
-            match kind {
-                InkKind::Pen => {
-                    c_ref.state.borrow_mut().pen_width = v;
-                    s.pen_width = v;
-                }
-                InkKind::Highlighter => {
-                    c_ref.state.borrow_mut().highlighter_width = v;
-                    s.highlighter_width = v;
+            {
+                let mut cs = c_ref.state.borrow_mut();
+                match kind {
+                    InkKind::Pen => {
+                        cs.session.pen_width = v;
+                        if cs.session.has_visible_selection() {
+                            cs.session.doc.update_selected_style(None, Some(v), None);
+                        }
+                    }
+                    InkKind::Highlighter => {
+                        cs.session.highlighter_width = v;
+                        if cs.session.has_visible_selection() {
+                            cs.session.doc.update_selected_style(None, Some(v), None);
+                        }
+                    }
                 }
             }
-            let _ = s.save();
+            {
+                let mut s = s_ref.borrow_mut();
+                match kind {
+                    InkKind::Pen => s.pen_width = v,
+                    InkKind::Highlighter => s.highlighter_width = v,
+                }
+                let _ = s.save();
+            }
             c_ref.queue_draw();
         });
         Self {
@@ -1397,8 +1434,8 @@ fn ink_controls(
     let (palette, current) = {
         let s = canvas.state.borrow();
         match kind {
-            InkKind::Pen => (PEN_PALETTE, s.pen_color),
-            InkKind::Highlighter => (HIGHLIGHTER_PALETTE, s.highlighter_color),
+            InkKind::Pen => (PEN_PALETTE, s.session.pen_color),
+            InkKind::Highlighter => (HIGHLIGHTER_PALETTE, s.session.highlighter_color),
         }
     };
 
@@ -1537,13 +1574,13 @@ fn build_eraser_popover(canvas: &Rc<EditorCanvas>, editor_weak: &EditorWeak) -> 
     let pop = new_popover(false);
     let btn = menu_item(Icon::Trash, "Erase everything drawn", None);
     btn.add_css_class("danger");
-    btn.set_tooltip_text(Some("Removes all pen and highlighter marks. Ctrl+Z brings them back."));
+    btn.set_tooltip_text(Some("Removes all ink and shapes. Ctrl+Z brings them back."));
     let c_ref = Rc::clone(canvas);
     let ew = Rc::clone(editor_weak);
     let p_ref = pop.clone();
     btn.connect_clicked(move |_| {
         p_ref.popdown();
-        let changed = c_ref.state.borrow_mut().doc.erase_all_ink();
+        let changed = c_ref.state.borrow_mut().session.doc.erase_all_ink();
         if changed {
             c_ref.queue_draw();
             with_editor(&ew, |ed| {

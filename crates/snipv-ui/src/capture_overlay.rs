@@ -56,7 +56,10 @@ pub fn show_capture_overlay(
     let da = gtk::DrawingArea::new();
     da.set_hexpand(true);
     da.set_vexpand(true);
-    da.set_cursor_from_name(Some("crosshair"));
+    da.set_cursor_from_name(Some(match initial_mode {
+        CaptureMode::Window | CaptureMode::Fullscreen => "pointer",
+        _ => "crosshair",
+    }));
 
     let st_draw = Rc::clone(&state);
     let surf_draw = Rc::clone(&stage_surf);
@@ -110,10 +113,9 @@ pub fn show_capture_overlay(
                 win_ref.close();
                 cb(Some(full), CaptureMode::Fullscreen, delay);
             } else {
-                da_ref.set_cursor_from_name(Some(if m == CaptureMode::Window {
-                    "pointer"
-                } else {
-                    "crosshair"
+                da_ref.set_cursor_from_name(Some(match m {
+                    CaptureMode::Window | CaptureMode::Fullscreen => "pointer",
+                    _ => "crosshair",
                 }));
                 da_ref.queue_draw();
             }
@@ -249,7 +251,8 @@ pub fn show_capture_overlay(
                             .or(s.hovered_win);
                         idx.map(|i| {
                             let wr = &s.windows[i];
-                            crop_rgba(&s.stage, wr.to_rect_i())
+                            let r = wr.to_rect_i().clamp_to(s.stage.width, s.stage.height);
+                            crop_rgba(&s.stage, r)
                         })
                     }
                     CaptureMode::Fullscreen => Some(s.stage.clone()),
@@ -272,7 +275,7 @@ pub fn show_capture_overlay(
     }
     da.add_controller(drag);
 
-    // Escape cancels overlay
+    // Escape cancels overlay; Enter in Fullscreen captures immediately
     let keys = gtk::EventControllerKey::new();
     {
         let st = Rc::clone(&state);
@@ -292,10 +295,44 @@ pub fn show_capture_overlay(
                 cb(None, m, d);
                 return glib::Propagation::Stop;
             }
+            if key == gdk::Key::Return || key == gdk::Key::KP_Enter {
+                let cap = {
+                    let mut s = st.borrow_mut();
+                    if s.finished || s.mode != CaptureMode::Fullscreen {
+                        return glib::Propagation::Proceed;
+                    }
+                    s.finished = true;
+                    (s.stage.clone(), s.mode, s.delay_secs)
+                };
+                win_ref.close();
+                cb(Some(cap.0), cap.1, cap.2);
+                return glib::Propagation::Stop;
+            }
             glib::Propagation::Proceed
         });
     }
     win.add_controller(keys);
+
+    // Ensure compositor/Alt+F4 close also resets capturing state cleanly
+    {
+        let st = Rc::clone(&state);
+        let cb = Rc::clone(&on_captured);
+        win.connect_close_request(move |_| {
+            let outcome = {
+                let mut s = st.borrow_mut();
+                if s.finished {
+                    None
+                } else {
+                    s.finished = true;
+                    Some((s.mode, s.delay_secs))
+                }
+            };
+            if let Some((m, d)) = outcome {
+                cb(None, m, d);
+            }
+            glib::Propagation::Proceed
+        });
+    }
 
     win.set_child(Some(&root));
     win.fullscreen();
@@ -366,7 +403,7 @@ fn mode_hint(mode: CaptureMode) -> &'static str {
     match mode {
         CaptureMode::Rectangle => "Drag to select an area · Esc to cancel",
         CaptureMode::Window => "Click a window to capture it · Esc to cancel",
-        CaptureMode::Fullscreen => "Capturing the whole screen",
+        CaptureMode::Fullscreen => "Click anywhere or press Enter for full screen · Esc to cancel",
         CaptureMode::Freeform => "Draw around what you want · Esc to cancel",
     }
 }
@@ -471,7 +508,11 @@ fn draw_overlay_scene(
                 s.drag_curr.1,
             ))
         } else if s.mode == CaptureMode::Window {
-            s.hovered_win.map(|i| s.windows[i].to_rect_i())
+            s.hovered_win.map(|i| {
+                s.windows[i]
+                    .to_rect_i()
+                    .clamp_to(s.stage.width, s.stage.height)
+            })
         } else {
             None
         }
