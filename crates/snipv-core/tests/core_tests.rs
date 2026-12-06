@@ -208,7 +208,7 @@ fn window_hit_test_and_shift_constraints_and_viewport() {
     let json = serde_json::to_string(&s).unwrap();
     let parsed: SnipSettings = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.theme, ThemeMode::Dark);
-    assert!(parsed.auto_copy_on_edit);
+    assert!(!parsed.auto_copy_on_edit);
 }
 
 #[test]

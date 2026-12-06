@@ -18,9 +18,13 @@ impl Default for ThemeMode {
     }
 }
 
+pub const CURRENT_SETTINGS_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnipSettings {
+    #[serde(default)]
+    pub settings_version: u32,
     pub theme: ThemeMode,
     pub glass_opacity: f64,
     pub auto_copy_on_capture: bool,
@@ -55,10 +59,11 @@ pub struct SnipSettings {
 impl Default for SnipSettings {
     fn default() -> Self {
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             theme: ThemeMode::Auto,
             glass_opacity: 0.78,
             auto_copy_on_capture: true,
-            auto_copy_on_edit: true,
+            auto_copy_on_edit: false,
             auto_save: true,
             save_dir: default_pictures_dir(),
             last_capture_mode: CaptureMode::Rectangle,
@@ -98,12 +103,24 @@ impl SnipSettings {
         base.join("snipv").join("settings.json")
     }
 
+    pub fn migrate_if_needed(&mut self) -> bool {
+        if self.settings_version < CURRENT_SETTINGS_VERSION {
+            // Stop filling clipboard history on every stroke for existing installs too.
+            self.auto_copy_on_edit = false;
+            self.settings_version = CURRENT_SETTINGS_VERSION;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
         let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let migrated = s.migrate_if_needed();
         s.glass_opacity = if s.glass_opacity.is_finite() {
             s.glass_opacity.clamp(0.45, 0.98)
         } else {
@@ -127,6 +144,9 @@ impl SnipSettings {
         s.blur_radius = s.blur_radius.clamp(2, 64);
         s.pixelate_block_size = s.pixelate_block_size.clamp(2, 128);
         s.snip_border_width = s.snip_border_width.clamp(1, 32);
+        if migrated {
+            let _ = s.save();
+        }
         s
     }
 
@@ -210,5 +230,24 @@ mod tests {
 
         let frozen: SnipSettings = serde_json::from_str(r#"{"freeze_on_capture":true}"#).unwrap();
         assert!(frozen.freeze_on_capture);
+    }
+
+    #[test]
+    fn auto_copy_on_edit_defaults_false_and_migrates_legacy_configs() {
+        let def = SnipSettings::default();
+        assert_eq!(def.settings_version, CURRENT_SETTINGS_VERSION);
+        assert!(!def.auto_copy_on_edit);
+
+        let mut legacy: SnipSettings = serde_json::from_str(r#"{"auto_copy_on_edit":true}"#).unwrap();
+        assert_eq!(legacy.settings_version, 0);
+        assert!(legacy.auto_copy_on_edit);
+        assert!(legacy.migrate_if_needed());
+        assert_eq!(legacy.settings_version, CURRENT_SETTINGS_VERSION);
+        assert!(!legacy.auto_copy_on_edit);
+
+        let mut v2_on: SnipSettings =
+            serde_json::from_str(r#"{"settings_version":2,"auto_copy_on_edit":true}"#).unwrap();
+        assert!(!v2_on.migrate_if_needed());
+        assert!(v2_on.auto_copy_on_edit);
     }
 }

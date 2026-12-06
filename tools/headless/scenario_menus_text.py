@@ -16,6 +16,11 @@ drag_img(0.233, 0.369, 0.333, 0.500); wait(0.2); shot('m02b-text-moved')
 click_img(0.65, 0.2); wait(0.3)
 say('after text:', alive(app))
 shot('m03-text-done')
+# Still on Text tool after clicking empty space (0.65, 0.2): typing 'here' must start a new
+# text label at that spot rather than triggering Highlighter ('h'), Eraser ('e'), or Rectangle ('r').
+typ('here'); wait(0.25); shot('m03b-text-typing-here'); click_img(0.65, 0.7); wait(0.3)
+shot('m03c-text-second-label')
+key('ctrl', 'z'); wait(0.2)
 key('ctrl', 'z'); wait(0.3); key('ctrl', 'z'); wait(0.3)
 check('label edit then two undos leaves no label and no crash', alive(app))
 click_on('Text actions'); wait(0.8); shot('m04-text-actions')

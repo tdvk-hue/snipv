@@ -49,6 +49,62 @@ impl ShellBridge {
         );
     }
 
+    pub fn set_glass_sync(&self, panes: &[(f64, f64, f64, f64, f64, f64)]) {
+        let Some(bus) = &self.bus else {
+            return;
+        };
+        let _ = bus.call_sync(
+            Some(BUS),
+            PATH,
+            BUS,
+            "SetGlass",
+            Some(&(panes.to_vec(),).to_variant()),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            300,
+            gio::Cancellable::NONE,
+        );
+    }
+
+    pub fn has_shell_bridge(&self) -> bool {
+        let Some(bus) = &self.bus else {
+            return false;
+        };
+        bus.call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            Some(&(BUS,).to_variant()),
+            Some(glib::VariantTy::new("(b)").unwrap()),
+            gio::DBusCallFlags::NONE,
+            300,
+            gio::Cancellable::NONE,
+        )
+        .ok()
+        .and_then(|v| v.get::<(bool,)>())
+        .map(|(b,)| b)
+        .unwrap_or(false)
+    }
+
+    pub fn extension_version(&self) -> Option<u32> {
+        let bus = self.bus.as_ref()?;
+        let reply = bus
+            .call_sync(
+                Some(BUS),
+                PATH,
+                BUS,
+                "ExtensionVersion",
+                None,
+                Some(glib::VariantTy::new("(u)").unwrap()),
+                gio::DBusCallFlags::NO_AUTO_START,
+                300,
+                gio::Cancellable::NONE,
+            )
+            .ok()?;
+        reply.get::<(u32,)>().map(|(v,)| v)
+    }
+
     /// Copies a PNG file to the Wayland clipboard cleanly via GNOME Shell bridge
     /// (ensuring ClipV sees the single final image without double-copying),
     /// falling back to `wl-copy` / GDK clipboard if the extension isn't active yet.
@@ -377,6 +433,7 @@ impl GlassTracker {
             clock.disconnect(id);
         }
         self.sent.borrow_mut().clear();
-        self.shell.set_glass(&[], |_| {});
+        self.pane.remove_css_class("glass");
+        self.shell.set_glass_sync(&[]);
     }
 }

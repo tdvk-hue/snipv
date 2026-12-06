@@ -15,7 +15,7 @@ use snipv_core::{
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
-pub const CANVAS_PADDING: f64 = 28.0;
+pub const CANVAS_PADDING: f64 = 0.0;
 /// How far a small picture may be enlarged to fill the window.
 pub const FILL_MAX_UPSCALE: f64 = 4.0;
 const HANDLE_GRAB_PX: f64 = 11.0;
@@ -195,6 +195,7 @@ pub struct CanvasState {
     pub border: Option<BorderStyle>,
     pub ocr: Option<OcrOverlayState>,
     pub active_text: Option<ActiveTextEdit>,
+    pub pending_text_pt: Option<(f64, f64)>,
     hovered_text_idx: Option<usize>,
     text_drag: TextBoxDrag,
     /// Physical pixels per logical pixel (1.25 on a display scaled to 125 %).
@@ -335,6 +336,7 @@ impl CanvasState {
             border: None,
             ocr: None,
             active_text: None,
+            pending_text_pt: None,
             hovered_text_idx: None,
             text_drag: TextBoxDrag::None,
             device_scale: 1.0,
@@ -465,6 +467,7 @@ impl CanvasState {
         // The picture just changed size or place; the remembered pointer spot no longer
         // matches, so the pen tip must not be drawn there until the pointer moves again.
         self.hover_img_pt = None;
+        self.pending_text_pt = None;
     }
 
     pub fn is_drawing(&self) -> bool {
@@ -493,6 +496,9 @@ pub struct EditorCanvas {
     pub state: Rc<RefCell<CanvasState>>,
     commit_text_fn: Rc<dyn Fn()>,
     text_view: gtk::TextView,
+    text_buf: gtk::TextBuffer,
+    start_blink: Rc<dyn Fn()>,
+    suppress_sync: Rc<Cell<bool>>,
     hover_widget: gtk::DrawingArea,
     hover_state: Rc<RefCell<HoverOverlayState>>,
 }
@@ -554,7 +560,7 @@ impl EditorCanvas {
                 }
             })
         };
-        let start_blink = {
+        let start_blink: Rc<dyn Fn()> = {
             let bt = Rc::clone(&blink_timer);
             let st = Rc::clone(&state);
             let da_weak = da.downgrade();
@@ -653,6 +659,7 @@ impl EditorCanvas {
                     let mut s = st.borrow_mut();
                     s.text_drag = TextBoxDrag::None;
                     s.hovered_text_idx = None;
+                    s.pending_text_pt = None;
                     s.active_text.take()
                 };
                 sup.set(true);
@@ -722,6 +729,7 @@ impl EditorCanvas {
                     {
                         let mut s = st.borrow_mut();
                         s.active_text = None;
+                        s.pending_text_pt = None;
                         s.text_drag = TextBoxDrag::None;
                     }
                     sup.set(true);
@@ -743,6 +751,9 @@ impl EditorCanvas {
             state: Rc::clone(&state),
             commit_text_fn: Rc::clone(&commit_text_fn),
             text_view: text_view.clone(),
+            text_buf: text_buf.clone(),
+            start_blink: Rc::clone(&start_blink),
+            suppress_sync: Rc::clone(&suppress_sync),
             hover_widget: hover_widget.clone(),
             hover_state: Rc::clone(&hover_state),
         });
@@ -905,7 +916,7 @@ impl EditorCanvas {
                         None
                     } else if s.session.tool == ToolKind::Crop {
                         s.session.crop_rect.map(|crop| {
-                            let h = hit_test_crop_handle(crop, img_pt, 10.0 / vp.scale);
+                            let h = hit_test_crop_handle(crop, img_pt, 14.0 / vp.scale);
                             cursor_for_handle(h)
                         })
                     } else if matches!(
@@ -1222,6 +1233,7 @@ impl EditorCanvas {
                         if let Some(idx) =
                             hit_dormant_text(&s.session.doc.annotations, img_pt, 4.0 / vp.scale)
                         {
+                            s.pending_text_pt = None;
                             let wake = wake_dormant_text(&mut s, idx, img_pt, &vp);
                             (
                                 snipv_core::PointerEventResult {
@@ -1235,7 +1247,9 @@ impl EditorCanvas {
                                 false,
                             )
                         } else if was_editing {
-                            // Clicking empty space lays the active text layer dormant without starting another.
+                            // Clicking empty space lays the active text layer dormant AND arms
+                            // this spot so typing immediately opens a new text box right here.
+                            s.pending_text_pt = Some(clamped);
                             (
                                 snipv_core::PointerEventResult {
                                     needs_redraw: true,
@@ -1265,6 +1279,7 @@ impl EditorCanvas {
                             );
                             let wpos = vp.image_to_widget(pos);
                             s.hovered_text_idx = None;
+                            s.pending_text_pt = None;
                             s.text_drag = TextBoxDrag::None;
                             s.active_text = Some(ActiveTextEdit {
                                 target: TextEditTarget::New,
@@ -1291,7 +1306,7 @@ impl EditorCanvas {
                         }
                     } else {
                         let handle_tol = if s.session.tool == ToolKind::Crop {
-                            12.0 / vp.scale
+                            14.0 / vp.scale
                         } else {
                             HANDLE_GRAB_PX / vp.scale
                         };
@@ -1682,6 +1697,65 @@ impl EditorCanvas {
         (self.commit_text_fn)();
     }
 
+    pub fn begin_text_at_pending_and_insert(&self, ch: char) -> bool {
+        let init = {
+            let mut s = self.state.borrow_mut();
+            if s.session.tool != ToolKind::Text || s.active_text.is_some() {
+                return false;
+            }
+            let Some(clamped) = s.pending_text_pt.take() else {
+                return false;
+            };
+            let vp = viewport_for(&s, &self.da);
+            let f = s.session.font_size;
+            let c = s.session.pen_color;
+            let p = s.session.text_pill_bg;
+            let pos = (
+                clamp_safe(
+                    clamped.0,
+                    0.0,
+                    (s.session.doc.width() as f64 - 8.0).max(0.0),
+                ),
+                clamp_safe(
+                    (clamped.1 - f * 0.45).max(0.0),
+                    0.0,
+                    (s.session.doc.height() as f64 - 8.0).max(0.0),
+                ),
+            );
+            let wpos = vp.image_to_widget(pos);
+            let initial = ch.to_string();
+            s.hovered_text_idx = None;
+            s.text_drag = TextBoxDrag::None;
+            s.active_text = Some(ActiveTextEdit {
+                target: TextEditTarget::New,
+                pos,
+                color: c,
+                font_size: f,
+                pill_bg: p,
+                text: initial.clone(),
+                cursor_char: 1,
+                selection: None,
+                caret_visible: true,
+            });
+            (initial, wpos)
+        };
+        let (initial, wpos) = init;
+        self.text_view
+            .set_margin_start((wpos.0 as i32).clamp(4, (self.da.width() - 8).max(4)));
+        self.text_view
+            .set_margin_top((wpos.1 as i32).clamp(4, (self.da.height() - 8).max(4)));
+        self.suppress_sync.set(true);
+        self.text_buf.set_text(&initial);
+        let end = self.text_buf.end_iter();
+        self.text_buf.place_cursor(&end);
+        self.suppress_sync.set(false);
+        self.text_view.set_visible(true);
+        self.text_view.grab_focus();
+        (self.start_blink)();
+        self.da.queue_draw();
+        true
+    }
+
     pub fn update_active_text_style(&self) {
         let updated = {
             let mut s = self.state.borrow_mut();
@@ -1710,7 +1784,11 @@ impl EditorCanvas {
 
     pub fn set_tool(&self, tool: ToolKind) {
         self.commit_pending_text();
-        self.state.borrow_mut().session.set_tool(tool);
+        {
+            let mut s = self.state.borrow_mut();
+            s.pending_text_pt = None;
+            s.session.set_tool(tool);
+        }
         *self.hover_state.borrow_mut() = HoverOverlayState::Hidden;
         if self.hover_widget.is_visible() {
             self.hover_widget.set_visible(false);
@@ -2031,16 +2109,18 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
     let (ix, iy, iw, ih) = vp.image_rect_on_widget();
     let img_rect = graphene::Rect::new(ix as f32, iy as f32, iw as f32, ih as f32);
 
-    // GPU-accelerated drop shadow outside the photo
-    let shadow_rrect = gsk::RoundedRect::from_rect(img_rect, 1.0);
-    snapshot.append_outset_shadow(
-        &shadow_rrect,
-        &gdk::RGBA::new(0.0, 0.0, 0.0, 0.24),
-        0.0,
-        5.0,
-        0.0,
-        14.0,
-    );
+    // GPU-accelerated drop shadow only when padding/aspect leaves empty canvas around the photo
+    if ix > 0.5 || iy > 0.5 || iw < widget_w - 1.0 || ih < widget_h - 1.0 {
+        let shadow_rrect = gsk::RoundedRect::from_rect(img_rect, 1.0);
+        snapshot.append_outset_shadow(
+            &shadow_rrect,
+            &gdk::RGBA::new(0.0, 0.0, 0.0, 0.24),
+            0.0,
+            5.0,
+            0.0,
+            14.0,
+        );
+    }
 
     let exclude_idx = s.session.active_redaction_drag_index();
     let (baked, baked_tex, has_transparency) = s.baked_for_gsk(exclude_idx);
@@ -2200,19 +2280,6 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
 
     snapshot.pop(); // end img_rect clip
 
-    // Crisp GPU hairline around the photo
-    let border_rect = graphene::Rect::new(
-        ix as f32 - 0.5,
-        iy as f32 - 0.5,
-        iw as f32 + 1.0,
-        ih as f32 + 1.0,
-    );
-    snapshot.append_border(
-        &gsk::RoundedRect::from_rect(border_rect, 0.0),
-        &[1.0; 4],
-        &[gdk::RGBA::new(0.5, 0.5, 0.55, 0.35); 4],
-    );
-
     // Selection handles, active text frame, or crop guides (skipped completely when idle!)
     let handles = s.session.visible_handles();
     let has_text_chrome = s.active_text.is_some()
@@ -2345,13 +2412,27 @@ fn paint_widget_overlays(
             }
             cr.set_dash(&[], 0.0);
 
+            let bx0 = if (cx0 - ix).abs() < 1.5 { ix + 1.0 } else { cx0 };
+            let by0 = if (cy0 - iy).abs() < 1.5 { iy + 1.0 } else { cy0 };
+            let bx1 = if (cx1 - (ix + iw)).abs() < 1.5 {
+                ix + iw - 1.0
+            } else {
+                cx1
+            };
+            let by1 = if (cy1 - (iy + ih)).abs() < 1.5 {
+                iy + ih - 1.0
+            } else {
+                cy1
+            };
             cr.set_line_width(2.0);
             cr.set_source_rgba(0.38, 0.65, 0.98, 0.98);
-            cr.rectangle(cx0, cy0, cw, ch);
+            cr.rectangle(bx0, by0, (bx1 - bx0).max(1.0), (by1 - by0).max(1.0));
             let _ = cr.stroke();
 
             let xm = cx0 + cw * 0.5;
             let ym = cy0 + ch * 0.5;
+            let max_hx = (ix + iw - 6.5).max(ix + 6.5);
+            let max_hy = (iy + ih - 6.5).max(iy + 6.5);
             for (hx, hy) in [
                 (cx0, cy0),
                 (xm, cy0),
@@ -2362,6 +2443,8 @@ fn paint_widget_overlays(
                 (cx0, cy1),
                 (cx0, ym),
             ] {
+                let hx = hx.clamp(ix + 6.5, max_hx);
+                let hy = hy.clamp(iy + 6.5, max_hy);
                 cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
                 cr.arc(hx, hy, 5.5, 0.0, std::f64::consts::TAU);
                 let _ = cr.fill_preserve();
@@ -2478,11 +2561,6 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
                     );
                 }
                 let _ = bcr.restore();
-
-                bcr.set_line_width(1.0);
-                bcr.set_source_rgba(0.5, 0.5, 0.55, 0.35);
-                bcr.rectangle(ix - 0.5, iy - 0.5, iw + 1.0, ih + 1.0);
-                let _ = bcr.stroke();
             }
             *cache = Some(ViewportCairoCache {
                 key,

@@ -70,7 +70,7 @@ fn tool_hint(tool: ToolKind, hl_straight: bool) -> &'static str {
         ToolKind::Rectangle => "Drag to draw a box · hold Shift for a square",
         ToolKind::Ellipse => "Drag to draw an oval · hold Shift for a circle",
         ToolKind::StepNumber => "Click to place numbered steps: 1, 2, 3 …",
-        ToolKind::Text => "Click to type · Drag border to move · Drag corners to resize · Click outside when done",
+        ToolKind::Text => "Click anywhere to type · click existing text to edit · Esc leaves Text tool",
         ToolKind::Blur => "Drag over anything you want to hide",
         ToolKind::Pixelate => "Drag over anything you want to hide",
         ToolKind::Eraser => "Click or drag over something you added to remove it",
@@ -243,6 +243,7 @@ pub struct EditorWindow {
     pub settings_menu: gtk::MenuButton,
     on_new_snip: Rc<dyn Fn(CaptureKind, CaptureMode)>,
     glass: Option<Rc<GlassTracker>>,
+    ext_warned: Cell<bool>,
 }
 
 impl EditorWindow {
@@ -688,6 +689,7 @@ impl EditorWindow {
             settings_menu: tb.settings_menu,
             on_new_snip,
             glass,
+            ext_warned: Cell::new(false),
         });
         *editor_weak.borrow_mut() = Some(Rc::downgrade(&ed));
 
@@ -780,10 +782,18 @@ impl EditorWindow {
                 let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
                 let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
                 let alt = mods.contains(gdk::ModifierType::ALT_MASK);
-                // Never steal keys while the user is typing text.
-                let typing = gtk::prelude::GtkWindowExt::focus(&ed_ref.win).is_some_and(|w| {
-                    w.is::<gtk::Text>() || w.is::<gtk::Entry>() || w.is::<gtk::TextView>()
-                });
+                // Never steal keys while the user is typing text (even if focus slipped off text_view).
+                let active_text = ed_ref.canvas.state.borrow().active_text.is_some();
+                let typing = active_text
+                    || gtk::prelude::GtkWindowExt::focus(&ed_ref.win).is_some_and(|w| {
+                        w.is::<gtk::Text>() || w.is::<gtk::Entry>() || w.is::<gtk::TextView>()
+                    });
+                if active_text
+                    && !gtk::prelude::GtkWindowExt::focus(&ed_ref.win)
+                        .is_some_and(|w| w.is::<gtk::TextView>())
+                {
+                    ed_ref.canvas.refocus_active_text();
+                }
                 if typing {
                     return glib::Propagation::Proceed;
                 }
@@ -902,11 +912,31 @@ impl EditorWindow {
                     } else if in_crop {
                         ed_ref.cancel_crop();
                     } else {
-                        ed_ref.canvas.state.borrow_mut().session.clear_selection();
-                        ed_ref.canvas.queue_draw();
-                        ed_ref.sync_status();
+                        let was_text_armed = {
+                            let mut st = ed_ref.canvas.state.borrow_mut();
+                            st.pending_text_pt = None;
+                            let _ = st.session.clear_selection();
+                            st.session.tool == ToolKind::Text
+                        };
+                        if was_text_armed {
+                            ed_ref.select_tool(ToolKind::Select);
+                        } else {
+                            ed_ref.canvas.queue_draw();
+                            ed_ref.sync_status();
+                        }
                     }
                     return glib::Propagation::Stop;
+                }
+                // Typing right after clicking away to finish a text box starts a new label at the clicked spot.
+                if !ctrl
+                    && !alt
+                    && ed_ref.canvas.state.borrow().session.tool == ToolKind::Text
+                    && ed_ref.canvas.state.borrow().pending_text_pt.is_some()
+                {
+                    if let Some(ch) = key.to_unicode().filter(|c| !c.is_control()) {
+                        ed_ref.canvas.begin_text_at_pending_and_insert(ch);
+                        return glib::Propagation::Stop;
+                    }
                 }
                 // Tool keys: plain letter, or Alt+letter like Windows (Alt+B pen, Alt+H, Alt+E).
                 let tool = match lower {
@@ -1385,11 +1415,29 @@ impl EditorWindow {
         }
     }
 
+    /// Clears frosted glass and drops window opacity to 0 synchronously so a 0-alpha
+    /// frame commits before GTK unmaps, keeping the window invisible even if GNOME animates.
+    pub fn hide_for_capture(&self) {
+        self.stop_glass();
+        self.win.set_opacity(0.0);
+    }
+
+    fn warn_if_extension_outdated(&self) {
+        if self.ext_warned.get() {
+            return;
+        }
+        if self.shell.has_shell_bridge() && self.shell.extension_version().unwrap_or(0) < 2 {
+            self.ext_warned.set(true);
+            self.show_toast("Log out and back in once so GNOME loads the updated capture layer");
+        }
+    }
+
     pub fn present(&self) {
         let is_dark = resolve_is_dark(self.settings.borrow().theme);
         apply_theme_classes(&self.win, is_dark);
         self.dyn_css
             .load_from_string(&dynamic_css(&self.settings.borrow(), is_dark));
+        self.win.set_opacity(1.0);
         self.win.present();
         if !self.is_home() {
             self.canvas.da.grab_focus();
@@ -1397,6 +1445,7 @@ impl EditorWindow {
         if let Some(g) = &self.glass {
             g.start();
         }
+        self.warn_if_extension_outdated();
     }
 
     pub fn select_tool(&self, tool: ToolKind) {
@@ -3683,7 +3732,10 @@ fn build_settings_popover(
     }
     vbox.append(&as_cap);
 
-    let ac_edit = gtk::CheckButton::with_label("Update the copy while I edit");
+    let ac_edit = gtk::CheckButton::with_label("Update clipboard after every edit");
+    ac_edit.set_tooltip_text(Some(
+        "Off by default so each edit does not fill your clipboard history. Press Ctrl+C or Copy when finished.",
+    ));
     ac_edit.set_active(settings.borrow().auto_copy_on_edit);
     {
         let s_ref = Rc::clone(settings);

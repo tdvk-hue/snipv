@@ -43,6 +43,9 @@ const IFACE = `
       <arg type="i" direction="in" name="width"/>
       <arg type="i" direction="in" name="height"/>
     </method>
+    <method name="ExtensionVersion">
+      <arg type="u" direction="out" name="version"/>
+    </method>
   </interface>
 </node>`;
 
@@ -351,6 +354,10 @@ export default class SnipVBridge extends Extension {
 
     SetGlass(panes) {
         this._glass?.setRects(panes ?? []);
+    }
+
+    ExtensionVersion() {
+        return 2;
     }
 
     async CaptureStageAsync(_params, invocation) {

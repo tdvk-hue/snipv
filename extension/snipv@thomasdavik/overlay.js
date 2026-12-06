@@ -370,12 +370,12 @@ class SnippitCaptureOverlay extends St.Widget {
         for (const actor of global.get_window_actors()) {
             const win = actor.meta_window;
             const appId = win?.get_gtk_application_id?.() || win?.get_wm_class?.() || '';
-            if (appId !== 'local.snipv.ui')
+            if (appId !== 'local.snipv.ui' && win?.get_title?.() !== 'Snippit')
                 continue;
             if (!viaApp && actor.visible && !win?.is_hidden?.() &&
                 !this._hiddenSnippitActors.includes(actor))
                 this._hiddenSnippitActors.push(actor);
-            if (win?.is_hidden?.())
+            if (viaApp || win?.is_hidden?.() || Main.wm._destroying?.has?.(actor))
                 actor.remove_all_transitions();
             if (actor.visible) {
                 actor.hide();
@@ -482,7 +482,7 @@ class SnippitCaptureOverlay extends St.Widget {
         if (shouldFreeze) {
             try {
                 if (hidNow || viaApp)
-                    await this._nextFrame(30);
+                    await this._nextFrame(45);
                 const shooter = new Shell.Screenshot();
                 const [content, scale] = await shooter.screenshot_stage_to_content();
                 if (this._destroyed || !this._isOpen) {

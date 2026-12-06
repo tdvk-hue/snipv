@@ -129,7 +129,9 @@ def img(fx, fy, title='Snippit'):
     lay = layout()
     _, wx, wy, _, _, _ = win(title)
     r = lay['image']
-    return (wx + r['x'] + r['w'] * fx, wy + r['y'] + r['h'] * fy)
+    dx = max(2.0, min(r['w'] - 2.0, r['w'] * fx)) if r['w'] > 4 else r['w'] * fx
+    dy = max(2.0, min(r['h'] - 2.0, r['h'] * fy)) if r['h'] > 4 else r['h'] * fy
+    return (wx + r['x'] + dx, wy + r['y'] + dy)
 
 def click_on(name, title='Snippit'): click(*at(name, title))
 def click_img(fx, fy): click(*img(fx, fy))

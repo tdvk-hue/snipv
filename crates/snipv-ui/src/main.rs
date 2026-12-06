@@ -410,10 +410,17 @@ impl SnipVApp {
         let mut hid_editor = false;
         let editor = self.editor.borrow().clone();
         if let Some(ed) = editor.filter(|ed| ed.win.is_visible()) {
-            ed.stop_glass();
-            ed.win.set_visible(false);
+            ed.hide_for_capture();
             self.editor_hidden_for_capture.set(true);
             hid_editor = true;
+            let ed_unmap = Rc::clone(&ed);
+            let me_unmap = Rc::clone(self);
+            glib::timeout_add_local_once(Duration::from_millis(45), move || {
+                if me_unmap.capture_delay_gen.get() == seq && me_unmap.editor_hidden_for_capture.get()
+                {
+                    ed_unmap.win.set_visible(false);
+                }
+            });
         }
 
         let me = Rc::clone(self);
@@ -459,8 +466,8 @@ impl SnipVApp {
         if delay > 0 {
             glib::timeout_add_local_once(Duration::from_secs(delay as u64), run);
         } else if hid_editor {
-            // Wait long enough for GNOME's hide/unmap fade animation to finish cleanly.
-            glib::timeout_add_local_once(Duration::from_millis(300), run);
+            // Opacity hits 0 synchronously, unmap commits at 45 ms, then GNOME finishes any fade.
+            glib::timeout_add_local_once(Duration::from_millis(220), run);
         } else {
             run();
         }
