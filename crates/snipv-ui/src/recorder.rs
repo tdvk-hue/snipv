@@ -5,7 +5,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use snipv_core::{
     AudioTrack, RecordArea, RecordingAudio, TrimRange, ffmpeg_gif_args, ffmpeg_mux_tracks,
-    ffmpeg_trim_args, format_mmss, format_mmss_tenths, unique_file_name,
+    ffmpeg_trim_args, format_mmss, format_mmss_tenths, safe_ffmpeg_path, unique_file_name,
 };
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -171,6 +171,9 @@ fn spawn_mic_audio(rec_dir: &Path, stamp: i64) -> (Option<PathBuf>, Option<Child
 
 fn stop_audio_child(child: Option<Child>) {
     let Some(mut c) = child else { return };
+    if let Ok(Some(_)) = c.try_wait() {
+        return;
+    }
     let pid = c.id().to_string();
     let _ = Command::new("kill")
         .args(["-INT", &pid])
@@ -605,6 +608,7 @@ pub fn show_recording_bar(
 
 /// How long the video is, or `None` if it cannot be read (broken or empty file).
 fn probe_duration_secs(path: &Path) -> Option<f64> {
+    let safe = safe_ffmpeg_path(&path.to_string_lossy());
     let out = Command::new("ffprobe")
         .args([
             "-v",
@@ -614,7 +618,7 @@ fn probe_duration_secs(path: &Path) -> Option<f64> {
             "-of",
             "default=noprint_wrappers=1:nokey=1",
         ])
-        .arg(path)
+        .arg(&safe)
         .stdin(Stdio::null())
         .output()
         .ok()?;

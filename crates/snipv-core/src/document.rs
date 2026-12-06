@@ -249,7 +249,7 @@ impl SnipDocument {
 
     /// Returns `true` if the selected item moved.
     pub fn translate_selected(&mut self, dx: f64, dy: f64) -> bool {
-        if dx == 0.0 && dy == 0.0 {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
             return false;
         }
         let Some(idx) = self.selected.filter(|i| *i < self.annotations.len()) else {
@@ -293,6 +293,13 @@ impl SnipDocument {
 
     /// Resizes and repositions a selected text layer as one undo step via `begin_move_selected`.
     pub fn resize_selected_text(&mut self, new_pos: (f64, f64), new_font_size: f64) -> bool {
+        if !new_pos.0.is_finite()
+            || !new_pos.1.is_finite()
+            || !new_font_size.is_finite()
+            || new_font_size <= 0.0
+        {
+            return false;
+        }
         let Some(idx) = self.selected.filter(|i| *i < self.annotations.len()) else {
             return false;
         };
@@ -330,6 +337,11 @@ impl SnipDocument {
         new_width: Option<f64>,
         new_fill: Option<Option<Color>>,
     ) -> bool {
+        if let Some(w) = new_width {
+            if !w.is_finite() || w <= 0.0 {
+                return false;
+            }
+        }
         let Some(idx) = self.selected.filter(|i| *i < self.annotations.len()) else {
             return false;
         };
@@ -440,6 +452,13 @@ impl SnipDocument {
             };
             self.bump_annotations_rev();
             return true;
+        }
+        if !new_pos.0.is_finite()
+            || !new_pos.1.is_finite()
+            || !new_font_size.is_finite()
+            || new_font_size <= 0.0
+        {
+            return false;
         }
         if (pos.0 - new_pos.0).abs() < 1e-6
             && (pos.1 - new_pos.1).abs() < 1e-6

@@ -144,6 +144,13 @@ impl SnipSettings {
         s.blur_radius = s.blur_radius.clamp(2, 64);
         s.pixelate_block_size = s.pixelate_block_size.clamp(2, 128);
         s.snip_border_width = s.snip_border_width.clamp(1, 32);
+        s.delay_secs = s.delay_secs.min(60);
+        if s.save_dir.as_os_str().is_empty() {
+            s.save_dir = default_pictures_dir();
+        }
+        if s.video_save_dir.as_os_str().is_empty() {
+            s.video_save_dir = default_videos_dir();
+        }
         if migrated {
             let _ = s.save();
         }

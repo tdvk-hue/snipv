@@ -277,14 +277,30 @@ impl ViewportTransform {
     ) -> Self {
         let iw = (img_w as f64).max(1.0);
         let ih = (img_h as f64).max(1.0);
+        let widget_w = if widget_w.is_finite() { widget_w } else { 1.0 };
+        let widget_h = if widget_h.is_finite() { widget_h } else { 1.0 };
+        let padding = if padding.is_finite() { padding.max(0.0) } else { 0.0 };
+        let max_fit_scale = if max_fit_scale.is_finite() {
+            max_fit_scale.max(0.05)
+        } else {
+            1.0
+        };
+        let zoom = if zoom.is_finite() {
+            zoom.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        let pan_x = if pan.0.is_finite() { pan.0 } else { 0.0 };
+        let pan_y = if pan.1.is_finite() { pan.1 } else { 0.0 };
+
         let avail_w = (widget_w - padding * 2.0).max(1.0);
         let avail_h = (widget_h - padding * 2.0).max(1.0);
-        let fit_scale = (avail_w / iw).min(avail_h / ih).min(max_fit_scale.max(0.05));
-        let scale = (fit_scale * zoom.clamp(0.1, 8.0)).max(0.05);
+        let fit_scale = (avail_w / iw).min(avail_h / ih).min(max_fit_scale);
+        let scale = (fit_scale * zoom).max(0.05);
         let draw_w = iw * scale;
         let draw_h = ih * scale;
-        let offset_x = (widget_w - draw_w) * 0.5 + pan.0;
-        let offset_y = (widget_h - draw_h) * 0.5 + pan.1;
+        let offset_x = (widget_w - draw_w) * 0.5 + pan_x;
+        let offset_y = (widget_h - draw_h) * 0.5 + pan_y;
         Self {
             img_w: iw,
             img_h: ih,
@@ -339,11 +355,13 @@ pub fn fit_window_for_image(
     let s = if scale.is_finite() { scale.max(0.25) } else { 1.0 };
     let max_w = ((mon_w as f64) * 0.88).round().max(320.0) as i32;
     let max_h = ((mon_h as f64) * 0.86).round().max(260.0) as i32;
+    let pad = pad.max(0);
+    let chrome_h = chrome_h.max(0);
     let eff_min_w = clamp_safe(min_w, 320, max_w);
     let eff_min_h = clamp_safe(min_h, 260, max_h);
 
-    let avail_max_w = (max_w - pad).max(64) as f64;
-    let avail_max_h = (max_h - pad - chrome_h).max(64) as f64;
+    let avail_max_w = max_w.saturating_sub(pad).max(64) as f64;
+    let avail_max_h = max_h.saturating_sub(pad).saturating_sub(chrome_h).max(64) as f64;
 
     let lw = (img_w.max(1) as f64) / s;
     let lh = (img_h.max(1) as f64) / s;

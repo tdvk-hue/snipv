@@ -24,7 +24,7 @@ pub use pixel_ops::{
 };
 pub use recording::{
     AudioTrack, CaptureKind, RecordArea, RecordingAudio, TrimRange, ffmpeg_gif_args,
-    ffmpeg_mux_args, ffmpeg_mux_tracks, unique_file_name,
-    ffmpeg_trim_args, format_mmss, format_mmss_tenths, stage_rect_to_logical,
+    ffmpeg_mux_args, ffmpeg_mux_tracks, ffmpeg_trim_args, format_mmss, format_mmss_tenths,
+    safe_ffmpeg_path, stage_rect_to_logical, unique_file_name,
 };
 pub use settings::{SnipSettings, ThemeMode};

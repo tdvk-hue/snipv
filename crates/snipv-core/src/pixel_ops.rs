@@ -67,11 +67,12 @@ impl RectI {
         let y0 = self.y.max(other.y);
         let x1 = self.right().min(other.right());
         let y1 = self.bottom().min(other.bottom());
-        Self {
-            x: x0,
-            y: y0,
-            w: (x1 - x0).max(0),
-            h: (y1 - y0).max(0),
+        let w = x1.saturating_sub(x0).max(0);
+        let h = y1.saturating_sub(y0).max(0);
+        if w == 0 || h == 0 {
+            Self { x: 0, y: 0, w: 0, h: 0 }
+        } else {
+            Self { x: x0, y: y0, w, h }
         }
     }
 }
@@ -160,21 +161,23 @@ pub fn freeform_mask_crop(buf: &RgbaBuffer, polygon: &[(f64, f64)]) -> Option<(R
     if buf.is_empty() || polygon.len() < 3 {
         return None;
     }
+    let clean: Vec<(f64, f64)> = polygon
+        .iter()
+        .copied()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .collect();
+    if clean.len() < 3 {
+        return None;
+    }
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for &(px, py) in polygon {
-        if !px.is_finite() || !py.is_finite() {
-            continue;
-        }
+    for &(px, py) in &clean {
         min_x = min_x.min(px);
         min_y = min_y.min(py);
         max_x = max_x.max(px);
         max_y = max_y.max(py);
-    }
-    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
-        return None;
     }
     let bbox = RectI::from_points(min_x, min_y, max_x, max_y).clamp_to(buf.width, buf.height);
     if bbox.w < 2 || bbox.h < 2 {
@@ -187,7 +190,7 @@ pub fn freeform_mask_crop(buf: &RgbaBuffer, polygon: &[(f64, f64)]) -> Option<(R
         let sy = (bbox.y + dy) as f64 + 0.5;
         for dx in 0..bbox.w {
             let sx = (bbox.x + dx) as f64 + 0.5;
-            if point_in_polygon(sx, sy, polygon) {
+            if point_in_polygon(sx, sy, &clean) {
                 any_inside = true;
                 let px = buf.pixel((bbox.x + dx) as u32, (bbox.y + dy) as u32);
                 out.set_pixel(dx as u32, dy as u32, px);

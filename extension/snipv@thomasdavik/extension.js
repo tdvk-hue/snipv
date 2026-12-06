@@ -429,9 +429,41 @@ export default class SnipVBridge extends Extension {
 
     CopyImage(pngPath) {
         try {
-            const [ok, data] = GLib.file_get_contents(pngPath);
-            if (!ok || !data || data.length === 0)
+            if (typeof pngPath !== 'string' || pngPath.length === 0)
                 return;
+            const outgoingDir = GLib.canonicalize_filename(
+                GLib.build_filenamev([this._runtimeDir, 'outgoing']),
+                null,
+            );
+            const canon = GLib.canonicalize_filename(pngPath, null);
+            if (!canon.startsWith(`${outgoingDir}/`)) {
+                console.warn(`Snippit: rejected CopyImage path outside outgoing dir: ${pngPath}`);
+                return;
+            }
+            const gfile = Gio.File.new_for_path(canon);
+            const info = gfile.query_info(
+                'standard::type,standard::size,standard::is-symlink',
+                Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                null,
+            );
+            if (
+                info.get_is_symlink() ||
+                info.get_file_type() !== Gio.FileType.REGULAR ||
+                info.get_size() <= 8 ||
+                info.get_size() > 64 * 1024 * 1024
+            ) {
+                console.warn(`Snippit: rejected unsafe or oversized CopyImage target: ${pngPath}`);
+                return;
+            }
+            const [ok, data] = GLib.file_get_contents(canon);
+            if (!ok || !data || data.length <= 8)
+                return;
+            // Verify 8-byte PNG signature so arbitrary non-PNG files aren't copied as image/png.
+            const sig = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+            for (let i = 0; i < sig.length; i++) {
+                if (data[i] !== sig[i])
+                    return;
+            }
             const bytes = GLib.Bytes.new(data);
             St.Clipboard.get_default().set_content(
                 St.ClipboardType.CLIPBOARD,

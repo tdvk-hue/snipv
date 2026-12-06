@@ -120,7 +120,10 @@ pub fn format_mmss(secs: u64) -> String {
 }
 
 pub fn format_mmss_tenths(secs: f64) -> String {
-    let clamped = secs.max(0.0);
+    if !secs.is_finite() || secs <= 0.0 {
+        return "00:00.0".to_string();
+    }
+    let clamped = secs.min(359_999.9);
     let total_tenths = (clamped * 10.0).round() as u64;
     let m = total_tenths / 600;
     let s = (total_tenths / 10) % 60;
@@ -150,8 +153,9 @@ impl AudioTrack {
     }
 }
 
-fn safe_ffmpeg_path(path: &str) -> String {
-    if path.starts_with('-') {
+pub fn safe_ffmpeg_path(path: &str) -> String {
+    let has_scheme_in_first_segment = path.split('/').next().is_some_and(|first| first.contains(':'));
+    if path.starts_with('-') || (!path.starts_with('/') && has_scheme_in_first_segment) {
         format!("./{path}")
     } else {
         path.to_string()
@@ -169,9 +173,14 @@ pub fn ffmpeg_mux_tracks(
 ) -> Vec<String> {
     let mut args: Vec<String> = vec!["-y".into(), "-i".into(), safe_ffmpeg_path(video_path)];
     for t in tracks.iter().take(2) {
+        let offset = if t.start_offset_secs.is_finite() {
+            t.start_offset_secs.clamp(0.0, 5.0)
+        } else {
+            0.0
+        };
         args.extend([
             "-itsoffset".into(),
-            format!("{:.3}", t.start_offset_secs),
+            format!("{offset:.3}"),
             "-i".into(),
             safe_ffmpeg_path(&t.path),
         ]);

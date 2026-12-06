@@ -14,13 +14,13 @@ use recorder::{
     start_recording,
 };
 use render::{generate_setup_notice_rgba, load_rgba_from_file};
-use shell::{ShellBridge, sync_capture_mode_gsettings};
+use shell::{ShellBridge, runtime_dir, sync_capture_mode_gsettings};
 use snipv_core::{
     CaptureKind, CaptureMode, RecordArea, RecordingAudio, RectI, SnipDocument, SnipSettings,
     ToolKind, freeform_mask_crop, stage_rect_to_logical,
 };
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 use theme::{
@@ -489,11 +489,24 @@ impl SnipVApp {
         self.capture_delay_gen.set(self.capture_delay_gen.get().wrapping_add(1));
         self.editor_hidden_for_capture.set(false);
         let png_path = PathBuf::from(png);
+        if !is_safe_stage_file(&png_path) {
+            eprintln!("snipv: rejected unsafe shell-snip png path: {}", png_path.display());
+            self.tell("The snip could not be read");
+            return;
+        }
         let loaded = load_rgba_from_file(&png_path);
         let _ = std::fs::remove_file(&png_path);
         let polygon: Option<Vec<(f64, f64)>> = polygon_json.and_then(|file| {
-            let text = std::fs::read_to_string(file).ok();
-            let _ = std::fs::remove_file(file);
+            let poly_path = Path::new(file);
+            if !is_safe_stage_file(poly_path) {
+                eprintln!(
+                    "snipv: rejected unsafe shell-snip polygon path: {}",
+                    poly_path.display()
+                );
+                return None;
+            }
+            let text = std::fs::read_to_string(poly_path).ok();
+            let _ = std::fs::remove_file(poly_path);
             serde_json::from_str(&text?).ok()
         });
         let Ok(mut buf) = loaded else {
@@ -769,15 +782,34 @@ fn render_preview_png(
     glib::ExitCode::SUCCESS
 }
 
+/// Only allows regular (non-symlink) files inside `$XDG_RUNTIME_DIR/snipv/stage` to be loaded
+/// or removed by `--shell-snip` / `org.gtk.Actions` IPC.
+fn is_safe_stage_file(path: &Path) -> bool {
+    let stage_dir = runtime_dir().join("stage");
+    let Ok(stage_canon) = std::fs::canonicalize(&stage_dir) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(canon) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    canon.starts_with(&stage_canon) && canon != stage_canon
+}
+
 /// Removes stale Shell capture files left behind if the app or session ended mid-handover.
 fn sweep_stale_stage_files() {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let Ok(entries) = std::fs::read_dir(base.join("snipv").join("stage")) else {
+    let Ok(entries) = std::fs::read_dir(runtime_dir().join("stage")) else {
         return;
     };
     for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
         let old = entry
             .metadata()
             .and_then(|m| m.modified())

@@ -38,6 +38,24 @@ pub fn load_rgba_from_file(path: &Path) -> Result<RgbaBuffer, String> {
 /// Converts straight RGBA8 pixels into a premultiplied Cairo ARgb32 ImageSurface
 /// (little-endian BGRA premultiplied).
 pub fn rgba_to_cairo_surface(buf: &RgbaBuffer) -> Result<cairo::ImageSurface, String> {
+    if buf.width == 0
+        || buf.height == 0
+        || buf.width > i32::MAX as u32
+        || buf.height > i32::MAX as u32
+    {
+        return Err(format!("invalid image dimensions: {}x{}", buf.width, buf.height));
+    }
+    let expected_len = (buf.width as usize)
+        .checked_mul(buf.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "image byte size overflow".to_string())?;
+    if buf.data.len() < expected_len {
+        return Err(format!(
+            "truncated image buffer: got {} bytes, expected at least {}",
+            buf.data.len(),
+            expected_len
+        ));
+    }
     let w = buf.width as i32;
     let h = buf.height as i32;
     let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)
@@ -72,6 +90,19 @@ pub fn rgba_to_cairo_surface(buf: &RgbaBuffer) -> Result<cairo::ImageSurface, St
 }
 
 pub fn rgba_to_gdk_texture(buf: &RgbaBuffer) -> gdk::Texture {
+    let valid_len = (buf.width as usize)
+        .checked_mul(buf.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .is_some_and(|n| buf.data.len() >= n);
+    if buf.width == 0
+        || buf.height == 0
+        || buf.width > i32::MAX as u32
+        || buf.height > i32::MAX as u32
+        || !valid_len
+    {
+        let fallback = glib::Bytes::from_static(&[0, 0, 0, 0]);
+        return gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::R8g8b8a8, &fallback, 4).into();
+    }
     let stride = (buf.width as usize) * 4;
     let bytes = glib::Bytes::from(&buf.data);
     gdk::MemoryTexture::new(
@@ -676,7 +707,16 @@ pub fn trace_rounded_rect(
     h: f64,
     radius: f64,
 ) {
-    let r = radius.clamp(0.0, w.min(h) * 0.5);
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
+        return;
+    }
+    let max_r = (w.min(h) * 0.5).max(0.0);
+    let r = if radius.is_finite() {
+        radius.clamp(0.0, max_r)
+    } else {
+        0.0
+    };
     if r <= 0.1 {
         cr.rectangle(x, y, w, h);
         return;

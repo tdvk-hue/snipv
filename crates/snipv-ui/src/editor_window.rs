@@ -1163,22 +1163,48 @@ impl EditorWindow {
 
     /// Writes the current picture into the Screenshots folder with a timestamped name.
     fn save_to_screenshots(&self) -> Option<std::path::PathBuf> {
+        use std::io::Write;
+
         let dir = self.settings.borrow().save_dir.clone();
         std::fs::create_dir_all(&dir).ok()?;
-        let base = Local::now().format("Screenshot_%Y-%m-%d_%H-%M-%S").to_string();
-        let mut path = dir.join(format!("{base}.png"));
-        let mut n = 2;
-        while path.exists() {
-            path = dir.join(format!("{base}_{n}.png"));
-            n += 1;
-        }
         let doc = self.canvas.state.borrow().session.doc.clone();
         let border = self.border_style();
-        match save_document_to_file(&doc, &path, border) {
-            Ok(()) => Some(path),
+        let png = match export_document_png_bytes(&doc, border) {
+            Ok(bytes) => bytes,
             Err(e) => {
-                eprintln!("snipv auto-save failed: {e}");
-                None
+                eprintln!("snipv auto-save encode failed: {e}");
+                return None;
+            }
+        };
+        let base = Local::now().format("Screenshot_%Y-%m-%d_%H-%M-%S").to_string();
+        let mut n = 1u32;
+        loop {
+            let name = if n == 1 {
+                format!("{base}.png")
+            } else {
+                format!("{base}_{n}.png")
+            };
+            let candidate = dir.join(name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(&png) {
+                        let _ = std::fs::remove_file(&candidate);
+                        eprintln!("snipv auto-save write failed: {e}");
+                        return None;
+                    }
+                    return Some(candidate);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => {
+                    n += 1;
+                }
+                Err(e) => {
+                    eprintln!("snipv auto-save failed: {e}");
+                    return None;
+                }
             }
         }
     }
@@ -1237,9 +1263,19 @@ impl EditorWindow {
         let dir = runtime_dir().join("share");
         let _ = std::fs::create_dir_all(&dir);
         sweep_stale_share_files();
-        let name = Local::now().format("Snippit_%Y-%m-%d_%H-%M-%S.png").to_string();
+        let name = format!(
+            "Snippit_{}_{}.png",
+            Local::now().format("%Y-%m-%d_%H-%M-%S"),
+            glib::monotonic_time()
+        );
         let path = dir.join(name);
-        if std::fs::write(&path, png).is_err() {
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, &png));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&path);
             self.show_toast("Could not prepare the picture to share");
             return;
         }

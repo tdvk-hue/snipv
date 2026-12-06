@@ -108,10 +108,14 @@ impl OcrDocument {
                 if gap < -next.rect.h * 0.25 || gap > next.rect.h * 1.4 {
                     break;
                 }
-                total_digits += count_digits(&next.text);
+                let next_digits = count_digits(&next.text);
+                if total_digits + next_digits > 15 {
+                    break;
+                }
+                total_digits += next_digits;
                 combined = union_rect(combined, next.rect);
                 j += 1;
-                if total_digits >= 15 {
+                if total_digits == 15 {
                     break;
                 }
             }
@@ -261,8 +265,22 @@ fn is_phone_token(raw: &str) -> bool {
     if digits == 0 {
         return false;
     }
-    s.chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.'))
+    s.chars().all(|c| {
+        c.is_ascii_digit()
+            || matches!(
+                c,
+                '+' | '-'
+                    | '('
+                    | ')'
+                    | '.'
+                    | '\u{2010}'
+                    | '\u{2011}'
+                    | '\u{2012}'
+                    | '\u{2013}'
+                    | '\u{2014}'
+                    | '\u{2212}'
+            )
+    })
 }
 
 fn count_digits(s: &str) -> usize {

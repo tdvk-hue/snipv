@@ -403,6 +403,10 @@ impl Annotation {
     /// Moves `handle` to `to`, keeping `anchor` (from [`handle_anchor`](Self::handle_anchor),
     /// captured when the drag began) fixed. Returns `false` if the result would be too small.
     pub fn reshape(&mut self, handle: usize, anchor: (f64, f64), to: (f64, f64)) -> bool {
+        if !anchor.0.is_finite() || !anchor.1.is_finite() || !to.0.is_finite() || !to.1.is_finite()
+        {
+            return false;
+        }
         match self {
             Annotation::Line { start, end, .. } | Annotation::Arrow { start, end, .. } => {
                 if dist(anchor, to) < 3.0 {
