@@ -559,4 +559,20 @@ fn lanczos3_downscale_preserves_solid_colors_sharp_edges_and_alpha() {
         stroke_peak >= 140,
         "linear-light stroke peak too dim/muddy: {stroke_peak}"
     );
+
+    // Solid colors across dark/mid/bright sRGB values round-trip cleanly through LUTs.
+    for &(r, g, b) in &[(24u8, 24u8, 24u8), (55, 58, 64), (128, 128, 128), (200, 175, 140), (255, 255, 255)] {
+        let mut patch = RgbaBuffer::new_empty(40, 20);
+        for y in 0..20 {
+            for x in 0..40 {
+                patch.set_pixel(x, y, [r, g, b, 255]);
+            }
+        }
+        let patch_down = resample_rgba_lanczos3(&patch, 20, 10).unwrap();
+        let px = patch_down.pixel(10, 5);
+        assert!(
+            px[0].abs_diff(r) <= 1 && px[1].abs_diff(g) <= 1 && px[2].abs_diff(b) <= 1 && px[3] == 255,
+            "solid LUT round-trip mismatch for ({r},{g},{b}): got {px:?}"
+        );
+    }
 }

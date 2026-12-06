@@ -370,25 +370,49 @@ pub fn format_hex(r: u8, g: u8, b: u8) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let s = i as f32 * (1.0 / 255.0);
+            if s <= 0.04045 {
+                s * (1.0 / 12.92)
+            } else {
+                ((s + 0.055) * (1.0 / 1.055)).powf(2.4)
+            }
+        })
+    })
+}
+
+fn linear_to_srgb_lut() -> &'static [u8; 4097] {
+    static LUT: std::sync::OnceLock<[u8; 4097]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let l = i as f32 * (1.0 / 4096.0);
+            let s = if l <= 0.003_130_8 {
+                l * 12.92
+            } else {
+                1.055 * l.powf(1.0 / 2.4) - 0.055
+            };
+            (s * 255.0).round().clamp(0.0, 255.0) as u8
+        })
+    })
+}
+
 #[inline]
 fn srgb_u8_to_linear(v: u8) -> f32 {
-    let s = v as f32 * (1.0 / 255.0);
-    if s <= 0.04045 {
-        s * (1.0 / 12.92)
-    } else {
-        ((s + 0.055) * (1.0 / 1.055)).powf(2.4)
-    }
+    srgb_to_linear_lut()[v as usize]
 }
 
 #[inline]
 fn linear_to_srgb_u8(lin: f32) -> u8 {
     let l = lin.clamp(0.0, 1.0);
-    let s = if l <= 0.003_130_8 {
-        l * 12.92
+    if l <= 0.003_130_8 {
+        (l * (12.92 * 255.0)).round().clamp(0.0, 255.0) as u8
     } else {
-        1.055 * l.powf(1.0 / 2.4) - 0.055
-    };
-    (s * 255.0).round().clamp(0.0, 255.0) as u8
+        let idx = ((l * 4096.0).round() as usize).min(4096);
+        linear_to_srgb_lut()[idx]
+    }
 }
 
 /// Mitchell-Netravali cubic filter (`B = 1/3, C = 1/3`): crisp downscaled text without

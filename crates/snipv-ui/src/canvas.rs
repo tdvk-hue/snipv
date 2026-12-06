@@ -116,6 +116,15 @@ mod imp {
             self.parent_size_allocate(width, height, baseline);
             let prev = self.last_alloc.replace((width, height));
             if prev != (width, height) {
+                if width > 0 && height > 0 {
+                    if let Some(st) = self.state.get() {
+                        if let Ok(mut s) = st.try_borrow_mut() {
+                            if s.pan != (0.0, 0.0) {
+                                s.clamp_pan(width as f64, height as f64);
+                            }
+                        }
+                    }
+                }
                 if let Some(cb) = self.on_resize.get() {
                     let cb = Rc::clone(cb);
                     glib::idle_add_local_once(move || cb());
@@ -1906,11 +1915,13 @@ impl EditorCanvas {
 
         // Ctrl+Scroll zoom & plain scroll pan (handles discrete mouse wheel AND continuous touchpad pixels)
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
             let cb = callbacks.clone();
             let lpw = Rc::clone(&last_pointer_widget);
+            let hw = hover_widget.clone();
             scroll.connect_scroll(move |ctrl, dx, dy| {
                 let mods = ctrl.current_event_state();
                 let unit = ctrl.unit();
@@ -1931,13 +1942,15 @@ impl EditorCanvas {
                         let next_z = s.zoom * factor;
                         s.set_zoom_around(next_z, focal, w, h);
                     }
+                    hw.set_visible(false);
                     da_ref.queue_draw();
                     (cb.on_state_changed)(false);
                     return glib::Propagation::Stop;
                 }
                 let pan_moved = {
                     let mut s = st.borrow_mut();
-                    if s.zoom > 1.0 {
+                    let vp = s.viewport(w, h);
+                    if vp.img_w * vp.scale > w + 0.5 || vp.img_h * vp.scale > h + 0.5 {
                         if unit == gdk::ScrollUnit::Surface {
                             s.pan.0 -= dx;
                             s.pan.1 -= dy;
@@ -1965,20 +1978,24 @@ impl EditorCanvas {
         }
         da.add_controller(scroll);
 
-        // Two-finger touchpad / touchscreen pinch-to-zoom anchored at pinch center
+        // Two-finger touchpad / touchscreen pinch-to-zoom anchored at pinch center / pointer
         let pinch_anchor: Rc<RefCell<Option<(f64, (f64, f64), (f64, f64))>>> =
             Rc::new(RefCell::new(None));
         let zoom_gesture = gtk::GestureZoom::new();
+        zoom_gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
             let pa = Rc::clone(&pinch_anchor);
             let lpw = Rc::clone(&last_pointer_widget);
+            let hw = hover_widget.clone();
             zoom_gesture.connect_begin(move |g, _| {
                 let s = st.borrow();
                 if s.is_drawing() {
                     return;
                 }
+                g.set_state(gtk::EventSequenceState::Claimed);
+                hw.set_visible(false);
                 let w = da_ref.width().max(1) as f64;
                 let h = da_ref.height().max(1) as f64;
                 let focal = g
@@ -1993,20 +2010,40 @@ impl EditorCanvas {
             let da_ref = da.clone();
             let cb = callbacks.clone();
             let pa = Rc::clone(&pinch_anchor);
-            zoom_gesture.connect_scale_changed(move |_, scale| {
+            let lpw = Rc::clone(&last_pointer_widget);
+            let hw = hover_widget.clone();
+            zoom_gesture.connect_scale_changed(move |g, scale| {
                 if !scale.is_finite() || scale <= 0.0 {
                     return;
                 }
-                let Some((z0, p0, focal)) = *pa.borrow() else {
-                    return;
-                };
                 let w = da_ref.width().max(1) as f64;
                 let h = da_ref.height().max(1) as f64;
+                let (z0, p0, focal) = {
+                    let mut anchor_guard = pa.borrow_mut();
+                    if let Some(anchor) = *anchor_guard {
+                        anchor
+                    } else {
+                        let s = st.borrow();
+                        if s.is_drawing() {
+                            return;
+                        }
+                        g.set_state(gtk::EventSequenceState::Claimed);
+                        hw.set_visible(false);
+                        let focal = g
+                            .bounding_box_center()
+                            .or_else(|| *lpw.borrow())
+                            .unwrap_or((w * 0.5, h * 0.5));
+                        let anchor = (s.zoom, s.pan, focal);
+                        *anchor_guard = Some(anchor);
+                        anchor
+                    }
+                };
+                let live_focal = g.bounding_box_center().unwrap_or(focal);
                 {
                     let mut s = st.borrow_mut();
                     s.zoom = z0;
                     s.pan = p0;
-                    s.set_zoom_around(z0 * scale, focal, w, h);
+                    s.set_zoom_around(z0 * scale, live_focal, w, h);
                 }
                 da_ref.queue_draw();
                 (cb.on_state_changed)(false);
@@ -2199,7 +2236,7 @@ fn cursor_for_tool(tool: ToolKind) -> &'static str {
 }
 
 const MIN_ZOOM: f64 = 0.2;
-const MAX_ZOOM: f64 = 8.0;
+const MAX_ZOOM: f64 = 16.0;
 
 fn viewport_for(s: &CanvasState, da: &CanvasView) -> ViewportTransform {
     s.viewport(da.width() as f64, da.height() as f64)
@@ -2323,12 +2360,11 @@ fn layer_state_keys(s: &CanvasState) -> (Option<usize>, Option<usize>, Option<us
 fn ann_layers_gsk(
     s: &CanvasState,
     baked: &RgbaBuffer,
-    iw: f64,
-    ih: f64,
+    dev_w: u32,
+    dev_h: u32,
 ) -> (Option<gdk::Texture>, Option<gdk::Texture>) {
-    let ds = s.device_scale.max(0.25);
-    let dev_w = (iw * ds).round().clamp(1.0, 4096.0) as i32;
-    let dev_h = (ih * ds).round().clamp(1.0, 4096.0) as i32;
+    let dev_w = dev_w.clamp(1, 4096) as i32;
+    let dev_h = dev_h.clamp(1, 4096) as i32;
     let (exclude_idx, active_edit_idx, selected_non_text, bkey) = layer_state_keys(s);
     let doc_len = s.session.doc.annotations.len();
 
@@ -2509,6 +2545,18 @@ fn snapshot_canvas(
         snapped_iw as f32,
         snapped_ih as f32,
     );
+    let ds_f32 = ds as f32;
+    let inv_ds = 1.0_f32 / ds_f32;
+    let phys_ix = (snapped_ix * ds) as f32;
+    let phys_iy = (snapped_iy * ds) as f32;
+    let phys_rect = graphene::Rect::new(phys_ix, phys_iy, dev_w as f32, dev_h as f32);
+    let append_tex_phys =
+        |sp: &gtk::Snapshot, tex: &gdk::Texture, filter: gsk::ScalingFilter, r: &graphene::Rect| {
+            sp.save();
+            sp.scale(inv_ds, inv_ds);
+            sp.append_scaled_texture(tex, filter, r);
+            sp.restore();
+        };
 
     // GPU-accelerated drop shadow only when padding/aspect leaves empty canvas around the photo
     if snapped_ix > 0.5
@@ -2529,7 +2577,7 @@ fn snapshot_canvas(
 
     let exclude_idx = s.session.active_redaction_drag_index();
     let (baked, baked_tex, has_transparency) = s.baked_for_gsk(exclude_idx);
-    let (ink_tex, hl_tex) = ann_layers_gsk(s, &baked, snapped_iw, snapped_ih);
+    let (ink_tex, hl_tex) = ann_layers_gsk(s, &baked, dev_w, dev_h);
 
     let phys_scale = (dev_w as f64 / (baked.width.max(1) as f64))
         .min(dev_h as f64 / (baked.height.max(1) as f64));
@@ -2558,7 +2606,9 @@ fn snapshot_canvas(
         None
     };
 
-    let patch_filter = if phys_scale >= 0.55 {
+    let patch_filter = if phys_scale >= 4.0 {
+        gsk::ScalingFilter::Nearest
+    } else if phys_scale >= 0.55 {
         gsk::ScalingFilter::Linear
     } else {
         gsk::ScalingFilter::Trilinear
@@ -2589,45 +2639,40 @@ fn snapshot_canvas(
     }
 
     let append_base_and_layers = |snap: &gtk::Snapshot| {
+        let sx = dev_w as f64 / (baked.width.max(1) as f64);
+        let sy = dev_h as f64 / (baked.height.max(1) as f64);
         let append_photo_and_drag_patch = |sp: &gtk::Snapshot| {
             if is_exact_native {
-                sp.append_scaled_texture(&baked_tex, gsk::ScalingFilter::Linear, &img_rect);
+                append_tex_phys(sp, &baked_tex, gsk::ScalingFilter::Linear, &phys_rect);
             } else if let Some(ref sharp_tex) = cached_scaled_tex {
-                sp.append_scaled_texture(sharp_tex, gsk::ScalingFilter::Linear, &img_rect);
+                append_tex_phys(sp, sharp_tex, gsk::ScalingFilter::Linear, &phys_rect);
             } else {
-                sp.append_scaled_texture(&baked_tex, patch_filter, &img_rect);
+                append_tex_phys(sp, &baked_tex, patch_filter, &phys_rect);
             }
             if let Some(idx) = exclude_idx {
                 if let Some(ann) = s.session.doc.annotations.get(idx) {
                     if let Some((patch, r)) = live_redaction_patch(&baked, ann) {
                         let ptex = rgba_to_gdk_texture(&patch);
-                        let (px0, py0) = vp.image_to_widget((r.x as f64, r.y as f64));
-                        let (px1, py1) = vp.image_to_widget(((r.x + r.w) as f64, (r.y + r.h) as f64));
-                        sp.append_scaled_texture(
-                            &ptex,
-                            patch_filter,
-                            &graphene::Rect::new(
-                                px0 as f32,
-                                py0 as f32,
-                                (px1 - px0) as f32,
-                                (py1 - py0) as f32,
-                            ),
+                        let prect_phys = graphene::Rect::new(
+                            phys_ix + (r.x as f64 * sx) as f32,
+                            phys_iy + (r.y as f64 * sy) as f32,
+                            (r.w as f64 * sx) as f32,
+                            (r.h as f64 * sy) as f32,
                         );
+                        append_tex_phys(sp, &ptex, patch_filter, &prect_phys);
                     }
                 }
             }
             if let Some(prev) = &s.session.preview {
                 if let Some((patch, r)) = live_redaction_patch(&baked, prev) {
                     let ptex = rgba_to_gdk_texture(&patch);
-                    let (px0, py0) = vp.image_to_widget((r.x as f64, r.y as f64));
-                    let (px1, py1) = vp.image_to_widget(((r.x + r.w) as f64, (r.y + r.h) as f64));
-                    let prect = graphene::Rect::new(
-                        px0 as f32,
-                        py0 as f32,
-                        (px1 - px0) as f32,
-                        (py1 - py0) as f32,
+                    let prect_phys = graphene::Rect::new(
+                        phys_ix + (r.x as f64 * sx) as f32,
+                        phys_iy + (r.y as f64 * sy) as f32,
+                        (r.w as f64 * sx) as f32,
+                        (r.h as f64 * sy) as f32,
                     );
-                    sp.append_scaled_texture(&ptex, patch_filter, &prect);
+                    append_tex_phys(sp, &ptex, patch_filter, &prect_phys);
                     if let Some((cb, _)) = tight_img_widget_rect(
                         RectF {
                             x: r.x as f64,
@@ -2640,7 +2685,7 @@ fn snapshot_canvas(
                         (snapped_ix, snapped_iy, snapped_iw, snapped_ih),
                     ) {
                         let cr = sp.append_cairo(&cb);
-                        cr.translate(ix, iy);
+                        cr.translate(snapped_ix, snapped_iy);
                         cr.scale(vp.scale, vp.scale);
                         cr.set_line_width(1.0 / vp.scale);
                         cr.set_dash(&[4.0 / vp.scale, 3.0 / vp.scale], 0.0);
@@ -2656,14 +2701,14 @@ fn snapshot_canvas(
             snap.push_blend(gsk::BlendMode::Multiply);
             append_photo_and_drag_patch(snap);
             snap.pop();
-            snap.append_scaled_texture(hl, gsk::ScalingFilter::Linear, &img_rect);
+            append_tex_phys(snap, hl, gsk::ScalingFilter::Linear, &phys_rect);
             snap.pop();
         } else {
             append_photo_and_drag_patch(snap);
         }
 
         if let Some(ink) = &ink_tex {
-            snap.append_scaled_texture(ink, gsk::ScalingFilter::Linear, &img_rect);
+            append_tex_phys(snap, ink, gsk::ScalingFilter::Linear, &phys_rect);
         }
     };
 

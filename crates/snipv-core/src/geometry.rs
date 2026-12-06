@@ -286,7 +286,7 @@ impl ViewportTransform {
             1.0
         };
         let zoom = if zoom.is_finite() {
-            zoom.clamp(0.1, 8.0)
+            zoom.clamp(0.1, 16.0)
         } else {
             1.0
         };
