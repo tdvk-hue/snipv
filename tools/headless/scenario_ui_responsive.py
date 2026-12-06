@@ -67,18 +67,36 @@ pen_names = [i['name'] for i in lay_pen['items']]
 check('shapes sub-toolbar hides when switching to Pen',
       not any(n.startswith('Outline colour') for n in pen_names))
 
-# 4. Responsive tier (~880 px): fits cleanly without right-edge clip
+# 4. Responsive ~880 px: compacts spacing/labels without hiding editing tools
 resize_win(880, 620)
 wait(0.6)
 lay_med = layout('Snippit')
 med_names = [i['name'] for i in lay_med['items']]
 mw = win()[3]
 shot('u04-medium')
-check('medium width fits all visible buttons without right-edge clip',
-      unclipped(lay_med, mw) and ('Crop (C or Ctrl+R)' in med_names or 'More tools' in med_names),
-      (mw, 'More tools' in med_names, [i for i in lay_med['items'] if i['name'] == 'Settings and shortcuts']))
+check('medium width keeps editing tools visible without right-edge clip',
+      unclipped(lay_med, mw)
+      and 'Crop (C or Ctrl+R)' in med_names
+      and 'Text (T)' in med_names,
+      (mw, 'Crop (C or Ctrl+R)' in med_names, [i for i in lay_med['items'] if i['name'] == 'Settings and shortcuts']))
 
-# 5. Responsive tier 3 (narrow 540 px): window shrinks cleanly & shows » overflow button without clip
+# 4b. Mid-narrow ~720 px: capture setup controls fold to », core editing icons stay on bar
+resize_win(720, 560)
+wait(0.6)
+lay_720 = layout('Snippit')
+names_720 = [i['name'] for i in lay_720['items']]
+w720 = win()[3]
+shot('u04b-mid720')
+check('720px keeps Text, Hide, Crop, Shapes, Pen visible without clip',
+      unclipped(lay_720, w720)
+      and 'Text (T)' in names_720
+      and 'Hide private details (blur or pixelate)' in names_720
+      and 'Crop (C or Ctrl+R)' in names_720
+      and any(n.startswith('Shapes:') for n in names_720)
+      and 'Pen (P)' in names_720,
+      (w720, sorted(names_720)))
+
+# 5. Narrow 540 px: window shrinks cleanly & shows » overflow button without clip
 resize_win(540, 500)
 wait(0.6)
 _, _, _, nw, nh, _ = win('Snippit')
@@ -86,9 +104,12 @@ lay_narrow = layout('Snippit')
 narrow_names = [i['name'] for i in lay_narrow['items']]
 shot('u05-narrow')
 check('narrow window shrinks cleanly <= 560 px', nw <= 560, (nw, nh))
-check('narrow window shows overflow menu, hides secondary tools, and never clips right edge',
-      'More tools' in narrow_names and 'Crop (C or Ctrl+R)' not in narrow_names and unclipped(lay_narrow, nw),
-      (nw, 'More tools' in narrow_names, [i for i in lay_narrow['items'] if i['name'] == 'Settings and shortcuts']))
+check('narrow window keeps Pen & Shapes, shows overflow menu, and never clips right edge',
+      'More tools' in narrow_names
+      and 'Pen (P)' in narrow_names
+      and any(n.startswith('Shapes:') for n in narrow_names)
+      and unclipped(lay_narrow, nw),
+      (nw, 'More tools' in narrow_names, sorted(narrow_names)))
 
 click_on('More tools')
 wait(0.5)

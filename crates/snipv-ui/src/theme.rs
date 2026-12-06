@@ -176,7 +176,9 @@ button.sv-win-btn.close:active { background-color: #B91C1C; color: #ffffff; }
   min-height: 32px;
   padding: 0 11px 0 9px;
 }
-.snipv-toolbar button.sv-secondary.icon-only {
+.snipv-toolbar button.sv-secondary.icon-only,
+.snipv-toolbar button.sv-primary.icon-only,
+.snipv-toolbar.compact button.sv-primary.icon-only {
   min-width: 32px;
   padding: 0;
 }

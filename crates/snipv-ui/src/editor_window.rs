@@ -82,12 +82,99 @@ fn tool_hint(tool: ToolKind, hl_straight: bool) -> &'static str {
     }
 }
 
+/// Progressive responsive toolbar states: reclaims spacing and text labels first,
+/// then folds capture setup controls into `»`, and only then hides editing tools one by one
+/// in reverse order of everyday importance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ResponsiveTier {
-    Wide,
-    Medium,
-    Narrow,
-    Compact,
+#[repr(u8)]
+enum ResponsiveStep {
+    Full = 0,
+    CompactSpacing = 1,
+    IconOnlyCopy = 2,
+    IconOnlyNew = 3,
+    HideDelay = 4,
+    HideArea = 5,
+    HideKind = 6,
+    HidePicker = 7,
+    HideOcr = 8,
+    HideSelect = 9,
+    HideEraser = 10,
+    HideHighlighter = 11,
+    HideCrop = 12,
+    HideRedact = 13,
+    HideText = 14,
+}
+
+impl ResponsiveStep {
+    const ALL: [Self; 15] = [
+        Self::Full,
+        Self::CompactSpacing,
+        Self::IconOnlyCopy,
+        Self::IconOnlyNew,
+        Self::HideDelay,
+        Self::HideArea,
+        Self::HideKind,
+        Self::HidePicker,
+        Self::HideOcr,
+        Self::HideSelect,
+        Self::HideEraser,
+        Self::HideHighlighter,
+        Self::HideCrop,
+        Self::HideRedact,
+        Self::HideText,
+    ];
+
+    fn uses_compact_spacing(self) -> bool {
+        self >= Self::CompactSpacing
+    }
+    fn copy_icon_only(self) -> bool {
+        self >= Self::IconOnlyCopy
+    }
+    fn new_icon_only(self) -> bool {
+        self >= Self::IconOnlyNew
+    }
+    fn hides_delay(self) -> bool {
+        self >= Self::HideDelay
+    }
+    fn hides_area(self) -> bool {
+        self >= Self::HideArea
+    }
+    fn hides_kind(self) -> bool {
+        self >= Self::HideKind
+    }
+    fn hides_picker(self) -> bool {
+        self >= Self::HidePicker
+    }
+    fn hides_ocr(self) -> bool {
+        self >= Self::HideOcr
+    }
+    fn hides_select(self) -> bool {
+        self >= Self::HideSelect
+    }
+    fn hides_eraser(self) -> bool {
+        self >= Self::HideEraser
+    }
+    fn hides_highlighter(self) -> bool {
+        self >= Self::HideHighlighter
+    }
+    fn hides_crop(self) -> bool {
+        self >= Self::HideCrop
+    }
+    fn hides_redact(self) -> bool {
+        self >= Self::HideRedact
+    }
+    fn hides_text(self) -> bool {
+        self >= Self::HideText
+    }
+    fn shows_sep1(self) -> bool {
+        !self.hides_text() || !self.hides_redact() || !self.hides_select()
+    }
+    fn shows_sep2(self) -> bool {
+        !self.hides_crop() || !self.hides_picker() || !self.hides_ocr()
+    }
+    fn shows_overflow(self) -> bool {
+        self >= Self::HideDelay
+    }
 }
 
 mod responsive_bar {
@@ -224,18 +311,27 @@ pub struct EditorWindow {
     capture_kind: Cell<CaptureKind>,
     capture_mode: Cell<CaptureMode>,
     new_btn: gtk::Button,
+    new_lbl: gtk::Label,
     photo_kind_btn: gtk::Button,
     video_kind_btn: gtk::Button,
     area_menu: gtk::MenuButton,
     delay_menu: gtk::MenuButton,
+    sync_delay: Rc<dyn Fn(u32)>,
     freeform_area_item: gtk::Button,
     kind_seg: gtk::Box,
     copy_btn: gtk::Button,
     copy_lbl: gtk::Label,
     overflow_menu: gtk::MenuButton,
-    tier_now: Cell<ResponsiveTier>,
-    tier2_widgets: Vec<gtk::Widget>,
-    tier3_widgets: Vec<gtk::Widget>,
+    step_now: Cell<ResponsiveStep>,
+    hl_split: gtk::Widget,
+    eraser_split: gtk::Widget,
+    sep1: gtk::Widget,
+    select_btn: gtk::Widget,
+    text_split: gtk::Widget,
+    redact_split: gtk::Widget,
+    sep2: gtk::Widget,
+    crop_btn: gtk::Widget,
+    picker_btn: gtk::Widget,
     /// Tool to return to after a crop is applied or cancelled.
     tool_before_crop: Cell<ToolKind>,
     pub pen_menu: gtk::MenuButton,
@@ -673,18 +769,27 @@ impl EditorWindow {
             capture_kind: Cell::new(CaptureKind::Photo),
             capture_mode: Cell::new(initial_cap_mode),
             new_btn: tb.new_btn,
+            new_lbl: tb.new_lbl,
             photo_kind_btn: tb.photo_kind_btn,
             video_kind_btn: tb.video_kind_btn,
             area_menu: tb.area_menu,
             delay_menu: tb.delay_menu,
+            sync_delay: tb.sync_delay,
             freeform_area_item: tb.freeform_area_item,
             kind_seg: tb.kind_seg,
             copy_btn: tb.copy_btn,
             copy_lbl: tb.copy_lbl,
             overflow_menu: tb.overflow_menu,
-            tier_now: Cell::new(ResponsiveTier::Wide),
-            tier2_widgets: tb.tier2_widgets,
-            tier3_widgets: tb.tier3_widgets,
+            step_now: Cell::new(ResponsiveStep::Full),
+            hl_split: tb.hl_split,
+            eraser_split: tb.eraser_split,
+            sep1: tb.sep1,
+            select_btn: tb.select_btn,
+            text_split: tb.text_split,
+            redact_split: tb.redact_split,
+            sep2: tb.sep2,
+            crop_btn: tb.crop_btn,
+            picker_btn: tb.picker_btn,
             tool_before_crop: Cell::new(ToolKind::Pen),
             pen_menu: tb.pen_menu,
             hl_menu: tb.hl_menu,
@@ -1103,7 +1208,7 @@ impl EditorWindow {
         self.show_crop_controls(false);
         self.shapes_bar.set_visible(false);
         self.body_stack.set_visible_child_name("home");
-        self.apply_responsive_tier(ResponsiveTier::Wide);
+        self.apply_responsive_step(ResponsiveStep::Full);
         if self.window_may_be_resized() {
             self.request_window_size(560, 280);
         }
@@ -1121,7 +1226,7 @@ impl EditorWindow {
         self.show_crop_controls(false);
         self.shapes_bar.set_visible(false);
         self.body_stack.set_visible_child_name("video");
-        self.apply_responsive_tier(ResponsiveTier::Wide);
+        self.apply_responsive_step(ResponsiveStep::Full);
         self.video_review.load_file(path);
         // A video needs room whatever picture was open before (the window may be hugging
         // a tiny snip).
@@ -1585,13 +1690,8 @@ impl EditorWindow {
         if !self.body_stack.visible_child_name().as_deref().is_some_and(|n| n == "photo") {
             return;
         }
-        for tier in [
-            ResponsiveTier::Wide,
-            ResponsiveTier::Medium,
-            ResponsiveTier::Narrow,
-            ResponsiveTier::Compact,
-        ] {
-            self.apply_responsive_tier(tier);
+        for step in ResponsiveStep::ALL {
+            self.apply_responsive_step(step);
             let (min_w, _, _, _) = self.toolbar_box.measure(gtk::Orientation::Horizontal, -1);
             if min_w <= width {
                 return;
@@ -1599,10 +1699,10 @@ impl EditorWindow {
         }
     }
 
-    fn apply_responsive_tier(&self, tier: ResponsiveTier) {
-        self.tier_now.set(tier);
+    fn apply_responsive_step(&self, step: ResponsiveStep) {
+        self.step_now.set(step);
         let in_photo = self.body_stack.visible_child_name().as_deref() == Some("photo");
-        if tier >= ResponsiveTier::Medium && in_photo {
+        if step.uses_compact_spacing() && in_photo {
             self.toolbar_box.add_css_class("compact");
         } else {
             self.toolbar_box.remove_css_class("compact");
@@ -1612,6 +1712,10 @@ impl EditorWindow {
             for w in &self.photo_actions {
                 w.set_visible(false);
             }
+            self.new_lbl.set_visible(true);
+            self.new_btn.remove_css_class("icon-only");
+            self.copy_lbl.set_visible(true);
+            self.copy_btn.remove_css_class("icon-only");
             self.overflow_menu.set_visible(false);
             self.kind_seg.set_visible(true);
             self.area_menu.set_visible(true);
@@ -1623,25 +1727,38 @@ impl EditorWindow {
         for w in &self.photo_actions {
             w.set_visible(true);
         }
-        let icon_only = tier >= ResponsiveTier::Medium;
-        self.copy_lbl.set_visible(!icon_only);
-        if icon_only {
+
+        let copy_icon_only = step.copy_icon_only();
+        self.copy_lbl.set_visible(!copy_icon_only);
+        if copy_icon_only {
             self.copy_btn.add_css_class("icon-only");
         } else {
             self.copy_btn.remove_css_class("icon-only");
         }
-        let hide_t2 = tier >= ResponsiveTier::Narrow;
-        let hide_t3 = tier >= ResponsiveTier::Compact;
-        self.area_menu.set_visible(!hide_t2);
-        self.delay_menu.set_visible(!hide_t2);
-        for w in &self.tier2_widgets {
-            w.set_visible(!hide_t2);
+
+        let new_icon_only = step.new_icon_only();
+        self.new_lbl.set_visible(!new_icon_only);
+        if new_icon_only {
+            self.new_btn.add_css_class("icon-only");
+        } else {
+            self.new_btn.remove_css_class("icon-only");
         }
-        self.kind_seg.set_visible(!hide_t3);
-        for w in &self.tier3_widgets {
-            w.set_visible(!hide_t3);
-        }
-        self.overflow_menu.set_visible(hide_t2);
+
+        self.delay_menu.set_visible(!step.hides_delay());
+        self.area_menu.set_visible(!step.hides_area());
+        self.kind_seg.set_visible(!step.hides_kind());
+
+        self.picker_btn.set_visible(!step.hides_picker());
+        self.text_scan_btn.set_visible(!step.hides_ocr());
+        self.select_btn.set_visible(!step.hides_select());
+        self.eraser_split.set_visible(!step.hides_eraser());
+        self.hl_split.set_visible(!step.hides_highlighter());
+        self.crop_btn.set_visible(!step.hides_crop());
+        self.redact_split.set_visible(!step.hides_redact());
+        self.text_split.set_visible(!step.hides_text());
+        self.sep1.set_visible(step.shows_sep1());
+        self.sep2.set_visible(step.shows_sep2());
+        self.overflow_menu.set_visible(step.shows_overflow());
     }
 
     fn sync_shape_dots(&self) {
@@ -2277,17 +2394,26 @@ struct Toolbar {
     strip: gtk::Widget,
     photo_actions: Vec<gtk::Widget>,
     new_btn: gtk::Button,
+    new_lbl: gtk::Label,
     photo_kind_btn: gtk::Button,
     video_kind_btn: gtk::Button,
     area_menu: gtk::MenuButton,
     delay_menu: gtk::MenuButton,
+    sync_delay: Rc<dyn Fn(u32)>,
     freeform_area_item: gtk::Button,
     kind_seg: gtk::Box,
     copy_btn: gtk::Button,
     copy_lbl: gtk::Label,
     overflow_menu: gtk::MenuButton,
-    tier2_widgets: Vec<gtk::Widget>,
-    tier3_widgets: Vec<gtk::Widget>,
+    hl_split: gtk::Widget,
+    eraser_split: gtk::Widget,
+    sep1: gtk::Widget,
+    select_btn: gtk::Widget,
+    text_split: gtk::Widget,
+    redact_split: gtk::Widget,
+    sep2: gtk::Widget,
+    crop_btn: gtk::Widget,
+    picker_btn: gtk::Widget,
     pen_menu: gtk::MenuButton,
     hl_menu: gtk::MenuButton,
     shapes_menu: gtk::MenuButton,
@@ -2335,7 +2461,14 @@ fn build_toolbar(p: ToolbarParts) -> Toolbar {
     let ew = p.editor_weak;
 
     // ---- Left: New snip + Capture kind (Photo/Video) + Area mode + Timer
-    let new_btn = icon_label_button(Icon::Plus, "New");
+    let new_btn = gtk::Button::new();
+    let new_box = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+    new_box.set_halign(gtk::Align::Center);
+    new_box.append(&icon(Icon::Plus));
+    let new_lbl = gtk::Label::new(Some("New"));
+    new_lbl.set_valign(gtk::Align::Center);
+    new_box.append(&new_lbl);
+    new_btn.set_child(Some(&new_box));
     new_btn.add_css_class("sv-primary");
     new_btn.set_tooltip_text(Some("Take a new snip (Win+Shift+S or Ctrl+N)"));
     {
@@ -2370,7 +2503,7 @@ fn build_toolbar(p: ToolbarParts) -> Toolbar {
     kind_seg.append(&video_kind_btn);
 
     let (area_menu, freeform_area_item) = build_capture_area_menu(p.area_icon, p.settings, ew);
-    let delay_menu = build_delay_menu(p.settings);
+    let (delay_menu, sync_delay) = build_delay_menu(p.settings);
 
     let left = gtk::Box::new(gtk::Orientation::Horizontal, 5);
     left.append(&new_btn);
@@ -2710,25 +2843,26 @@ fn build_toolbar(p: ToolbarParts) -> Toolbar {
         strip: strip.upcast(),
         photo_actions: vec![save_btn.upcast(), copy_btn.clone().upcast()],
         new_btn,
+        new_lbl,
         photo_kind_btn,
         video_kind_btn,
         area_menu,
         delay_menu,
+        sync_delay,
         freeform_area_item,
         kind_seg,
         copy_btn,
         copy_lbl,
         overflow_menu,
-        tier2_widgets: vec![picker_btn.upcast(), text_scan_btn.clone().upcast()],
-        tier3_widgets: vec![
-            eraser_split.upcast(),
-            sep1.upcast(),
-            select_btn.upcast(),
-            text_split.upcast(),
-            redact_split.upcast(),
-            sep2.upcast(),
-            crop_btn.upcast(),
-        ],
+        hl_split: hl_split.upcast(),
+        eraser_split: eraser_split.upcast(),
+        sep1: sep1.upcast(),
+        select_btn: select_btn.upcast(),
+        text_split: text_split.upcast(),
+        redact_split: redact_split.upcast(),
+        sep2: sep2.upcast(),
+        crop_btn: crop_btn.upcast(),
+        picker_btn: picker_btn.upcast(),
         pen_menu,
         hl_menu,
         shapes_menu,
@@ -3118,39 +3252,36 @@ impl EditorWindow {
         while let Some(child) = vbox.first_child() {
             vbox.remove(&child);
         }
-        let tier = self.tier_now.get();
+        let step = self.step_now.get();
         let active_tool = self.canvas.state.borrow().session.tool;
         let ocr_on = self.text_bar.is_visible();
 
-        if tier >= ResponsiveTier::Compact {
-            let add_tool = |ic: Icon, label: &str, key: &str, tk: ToolKind, active: bool| {
-                let b = menu_item(ic, label, Some(key));
-                if active {
-                    b.add_css_class("active");
-                }
-                let me = Rc::clone(self);
-                let p = pop.clone();
-                b.connect_clicked(move |_| {
-                    p.popdown();
-                    me.select_tool(tk);
-                });
-                vbox.append(&b);
-            };
+        let add_tool = |ic: Icon, label: &str, key: &str, tk: ToolKind, active: bool| {
+            let b = menu_item(ic, label, Some(key));
+            if active {
+                b.add_css_class("active");
+            }
+            let me = Rc::clone(self);
+            let p = pop.clone();
+            b.connect_clicked(move |_| {
+                p.popdown();
+                me.select_tool(tk);
+            });
+            vbox.append(&b);
+        };
+
+        let mut added_tools = false;
+        if step.hides_text() {
             add_tool(
-                Icon::Eraser,
-                "Eraser",
-                "E",
-                ToolKind::Eraser,
-                active_tool == ToolKind::Eraser,
+                Icon::Text,
+                "Text",
+                "T",
+                ToolKind::Text,
+                active_tool == ToolKind::Text,
             );
-            add_tool(
-                Icon::Cursor,
-                "Select & move",
-                "V",
-                ToolKind::Select,
-                active_tool == ToolKind::Select,
-            );
-            add_tool(Icon::Text, "Text", "T", ToolKind::Text, active_tool == ToolKind::Text);
+            added_tools = true;
+        }
+        if step.hides_redact() {
             let redact_tool = self.last_redact();
             let redact_label = if redact_tool == ToolKind::Pixelate {
                 "Pixelate"
@@ -3164,24 +3295,49 @@ impl EditorWindow {
                 redact_tool,
                 REDACT_TOOLS.contains(&active_tool),
             );
-            add_tool(Icon::Crop, "Crop", "C", ToolKind::Crop, active_tool == ToolKind::Crop);
+            added_tools = true;
         }
-
-        if tier >= ResponsiveTier::Narrow {
-            let picker_btn = menu_item(Icon::Picker, "Pick a colour", Some("I"));
-            if active_tool == ToolKind::ColorPicker {
-                picker_btn.add_css_class("active");
-            }
-            {
-                let me = Rc::clone(self);
-                let p = pop.clone();
-                picker_btn.connect_clicked(move |_| {
-                    p.popdown();
-                    me.select_tool(ToolKind::ColorPicker);
-                });
-            }
-            vbox.append(&picker_btn);
-
+        if step.hides_crop() {
+            add_tool(
+                Icon::Crop,
+                "Crop",
+                "C",
+                ToolKind::Crop,
+                active_tool == ToolKind::Crop,
+            );
+            added_tools = true;
+        }
+        if step.hides_highlighter() {
+            add_tool(
+                Icon::Highlighter,
+                "Highlighter",
+                "H",
+                ToolKind::Highlighter,
+                active_tool == ToolKind::Highlighter,
+            );
+            added_tools = true;
+        }
+        if step.hides_eraser() {
+            add_tool(
+                Icon::Eraser,
+                "Eraser",
+                "E",
+                ToolKind::Eraser,
+                active_tool == ToolKind::Eraser,
+            );
+            added_tools = true;
+        }
+        if step.hides_select() {
+            add_tool(
+                Icon::Cursor,
+                "Select & move",
+                "V",
+                ToolKind::Select,
+                active_tool == ToolKind::Select,
+            );
+            added_tools = true;
+        }
+        if step.hides_ocr() {
             let ocr_btn = menu_item(Icon::TextScan, "Text actions", None);
             if ocr_on {
                 ocr_btn.add_css_class("active");
@@ -3195,38 +3351,53 @@ impl EditorWindow {
                 });
             }
             vbox.append(&ocr_btn);
+            added_tools = true;
+        }
+        if step.hides_picker() {
+            add_tool(
+                Icon::Picker,
+                "Pick a colour",
+                "I",
+                ToolKind::ColorPicker,
+                active_tool == ToolKind::ColorPicker,
+            );
+            added_tools = true;
+        }
 
+        if added_tools && step.hides_delay() {
             let rule = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             rule.add_css_class("sv-rule");
             vbox.append(&rule);
+        }
 
-            if tier >= ResponsiveTier::Compact {
-                let is_video = self.capture_kind.get() == CaptureKind::Video;
-                let kind_btn = menu_item(
-                    if is_video { Icon::Camera } else { Icon::Video },
-                    if is_video {
-                        "Switch to Snip mode"
+        if step.hides_kind() {
+            let is_video = self.capture_kind.get() == CaptureKind::Video;
+            let kind_btn = menu_item(
+                if is_video { Icon::Camera } else { Icon::Video },
+                if is_video {
+                    "Switch to Snip mode"
+                } else {
+                    "Switch to Record mode"
+                },
+                None,
+            );
+            {
+                let me = Rc::clone(self);
+                let p = pop.clone();
+                kind_btn.connect_clicked(move |_| {
+                    p.popdown();
+                    let next = if me.capture_kind.get() == CaptureKind::Video {
+                        CaptureKind::Photo
                     } else {
-                        "Switch to Record mode"
-                    },
-                    None,
-                );
-                {
-                    let me = Rc::clone(self);
-                    let p = pop.clone();
-                    kind_btn.connect_clicked(move |_| {
-                        p.popdown();
-                        let next = if me.capture_kind.get() == CaptureKind::Video {
-                            CaptureKind::Photo
-                        } else {
-                            CaptureKind::Video
-                        };
-                        me.set_capture_kind(next);
-                    });
-                }
-                vbox.append(&kind_btn);
+                        CaptureKind::Video
+                    };
+                    me.set_capture_kind(next);
+                });
             }
+            vbox.append(&kind_btn);
+        }
 
+        if step.hides_area() {
             let cur_mode = self.capture_mode.get();
             let area_btn = menu_item(
                 capture_mode_icon(cur_mode),
@@ -3254,15 +3425,28 @@ impl EditorWindow {
                 });
             }
             vbox.append(&area_btn);
+        }
 
+        if step.hides_delay() {
             let secs = self.settings.borrow().delay_secs;
             let delay_btn = menu_item(Icon::Timer, &format!("Delay: {}", delay_text(secs)), None);
             {
-                let dmenu = self.delay_menu.clone();
+                let me = Rc::clone(self);
                 let p = pop.clone();
                 delay_btn.connect_clicked(move |_| {
                     p.popdown();
-                    dmenu.popup();
+                    let next = match me.settings.borrow().delay_secs {
+                        0 => 3,
+                        3 => 5,
+                        5 => 10,
+                        _ => 0,
+                    };
+                    {
+                        let mut s = me.settings.borrow_mut();
+                        s.delay_secs = next;
+                        let _ = s.save();
+                    }
+                    (me.sync_delay)(next);
                 });
             }
             vbox.append(&delay_btn);
@@ -3319,7 +3503,7 @@ fn delay_text(secs: u32) -> String {
 
 /// Delay before the next snip taken with the New button, like the timer in Windows
 /// Snipping Tool (gives you time to open a menu first). The hotkey is always instant.
-fn build_delay_menu(settings: &Rc<RefCell<SnipSettings>>) -> gtk::MenuButton {
+fn build_delay_menu(settings: &Rc<RefCell<SnipSettings>>) -> (gtk::MenuButton, Rc<dyn Fn(u32)>) {
     let mb = gtk::MenuButton::new();
     mb.add_css_class("sv-btn");
     mb.add_css_class("delay");
@@ -3343,29 +3527,33 @@ fn build_delay_menu(settings: &Rc<RefCell<SnipSettings>>) -> gtk::MenuButton {
     let pop = new_popover(false);
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let items: Rc<RefCell<Vec<(u32, gtk::Button)>>> = Rc::default();
+    let sync_items = Rc::clone(&items);
+    let sync_show = show.clone();
+    let sync_delay: Rc<dyn Fn(u32)> = Rc::new(move |secs: u32| {
+        for (v, b) in sync_items.borrow().iter() {
+            if *v == secs {
+                b.add_css_class("active");
+            } else {
+                b.remove_css_class("active");
+            }
+        }
+        sync_show(secs);
+    });
     for secs in [0u32, 3, 5, 10] {
         let btn = menu_item(Icon::Timer, &delay_text(secs), None);
         if settings.borrow().delay_secs == secs {
             btn.add_css_class("active");
         }
         let s_ref = Rc::clone(settings);
-        let all = Rc::clone(&items);
         let p_ref = pop.clone();
-        let show = show.clone();
+        let sync = Rc::clone(&sync_delay);
         btn.connect_clicked(move |_| {
             {
                 let mut s = s_ref.borrow_mut();
                 s.delay_secs = secs;
                 let _ = s.save();
             }
-            for (v, b) in all.borrow().iter() {
-                if *v == secs {
-                    b.add_css_class("active");
-                } else {
-                    b.remove_css_class("active");
-                }
-            }
-            show(secs);
+            sync(secs);
             p_ref.popdown();
         });
         vbox.append(&btn);
@@ -3373,7 +3561,7 @@ fn build_delay_menu(settings: &Rc<RefCell<SnipSettings>>) -> gtk::MenuButton {
     }
     pop.set_child(Some(&vbox));
     mb.set_popover(Some(&pop));
-    mb
+    (mb, sync_delay)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -4157,4 +4345,73 @@ pub fn sample_annotated_document(is_dark: bool, crop_mode: bool) -> (SnipDocumen
         None
     };
     (doc, crop)
+}
+
+#[cfg(test)]
+mod responsive_tests {
+    use super::ResponsiveStep;
+
+    #[test]
+    fn responsive_collapse_preserves_editing_icons_until_space_labels_and_capture_toggles_fold() {
+        assert_eq!(ResponsiveStep::ALL.len(), 15);
+
+        // First three steps only reclaim spacing and button text labels — zero icons hidden.
+        for step in [
+            ResponsiveStep::Full,
+            ResponsiveStep::CompactSpacing,
+            ResponsiveStep::IconOnlyCopy,
+            ResponsiveStep::IconOnlyNew,
+        ] {
+            assert!(!step.hides_delay());
+            assert!(!step.hides_area());
+            assert!(!step.hides_kind());
+            assert!(!step.hides_picker());
+            assert!(!step.shows_overflow());
+        }
+
+        // Capture setup controls (Delay -> Area -> Photo|Video) move to overflow before ANY tool icon.
+        for step in [
+            ResponsiveStep::HideDelay,
+            ResponsiveStep::HideArea,
+            ResponsiveStep::HideKind,
+        ] {
+            assert!(step.shows_overflow());
+            assert!(!step.hides_picker());
+            assert!(!step.hides_ocr());
+            assert!(!step.hides_select());
+            assert!(!step.hides_eraser());
+            assert!(!step.hides_highlighter());
+            assert!(!step.hides_crop());
+            assert!(!step.hides_redact());
+            assert!(!step.hides_text());
+        }
+
+        // Editing tools collapse strictly one at a time in priority order, with dividers cleanup.
+        let hidden_counts: Vec<usize> = ResponsiveStep::ALL
+            .iter()
+            .map(|s| {
+                [
+                    s.hides_delay(),
+                    s.hides_area(),
+                    s.hides_kind(),
+                    s.hides_picker(),
+                    s.hides_ocr(),
+                    s.hides_select(),
+                    s.hides_eraser(),
+                    s.hides_highlighter(),
+                    s.hides_crop(),
+                    s.hides_redact(),
+                    s.hides_text(),
+                ]
+                .into_iter()
+                .filter(|b| *b)
+                .count()
+            })
+            .collect();
+        assert_eq!(hidden_counts, vec![0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert!(ResponsiveStep::HideHighlighter.shows_sep2());
+        assert!(!ResponsiveStep::HideCrop.shows_sep2());
+        assert!(ResponsiveStep::HideRedact.shows_sep1());
+        assert!(!ResponsiveStep::HideText.shows_sep1());
+    }
 }
