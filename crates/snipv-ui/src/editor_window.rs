@@ -1379,6 +1379,12 @@ impl EditorWindow {
         self.request_window_size(w, h);
     }
 
+    pub fn stop_glass(&self) {
+        if let Some(g) = &self.glass {
+            g.stop();
+        }
+    }
+
     pub fn present(&self) {
         let is_dark = resolve_is_dark(self.settings.borrow().theme);
         apply_theme_classes(&self.win, is_dark);
@@ -3632,6 +3638,24 @@ fn build_settings_popover(
     }
     vbox.append(&theme_row);
 
+    let cap_lbl = eyebrow("When taking a snip");
+    cap_lbl.set_margin_top(6);
+    vbox.append(&cap_lbl);
+    let freeze_chk = gtk::CheckButton::with_label("Freeze the screen while picking an area");
+    freeze_chk.set_active(settings.borrow().freeze_on_capture);
+    freeze_chk.set_tooltip_text(Some(
+        "Pauses moving videos and menus as soon as you start a snip. You can always press Space during a snip to freeze or unfreeze.",
+    ));
+    {
+        let s_ref = Rc::clone(settings);
+        freeze_chk.connect_toggled(move |c| {
+            let mut s = s_ref.borrow_mut();
+            s.freeze_on_capture = c.is_active();
+            let _ = s.save();
+        });
+    }
+    vbox.append(&freeze_chk);
+
     let clip_lbl = eyebrow("After a snip");
     clip_lbl.set_margin_top(6);
     vbox.append(&clip_lbl);
@@ -3696,6 +3720,7 @@ fn build_settings_popover(
     for (i, (what, key)) in [
         ("New snip", "Win+Shift+S"),
         ("Record screen", "Win+Shift+R"),
+        ("Freeze / unfreeze screen", "Space"),
         ("Pick a tool", "P  H  E  A  T  B  C"),
         ("Undo / redo", "Ctrl+Z / Ctrl+Y"),
         ("Copy / save", "Ctrl+C / Ctrl+S"),

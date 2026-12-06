@@ -334,7 +334,7 @@ impl SnipVApp {
 
     fn show_home_or_present(self: &Rc<Self>) {
         if let Some(ed) = self.editor.borrow().as_ref() {
-            if !ed.is_home() {
+            if ed.win.is_visible() && !ed.is_home() {
                 ed.present();
             } else {
                 ed.show_home();
@@ -406,10 +406,11 @@ impl SnipVApp {
         let seq = self.capture_delay_gen.get().wrapping_add(1);
         self.capture_delay_gen.set(seq);
 
-        // Keep the editor out of the picture.
+        // Keep the editor (and its frosted glass pane) out of the picture.
         let mut hid_editor = false;
         let editor = self.editor.borrow().clone();
         if let Some(ed) = editor.filter(|ed| ed.win.is_visible()) {
+            ed.stop_glass();
             ed.win.set_visible(false);
             self.editor_hidden_for_capture.set(true);
             hid_editor = true;
@@ -431,7 +432,14 @@ impl SnipVApp {
                     return;
                 }
             }
-            let kind_name = if kind == CaptureKind::Video { "video" } else { "photo" };
+            let freeze_pref = me.settings.borrow().freeze_on_capture;
+            let kind_name = if kind == CaptureKind::Video {
+                "video"
+            } else if delay > 0 || freeze_pref {
+                "photo-freeze"
+            } else {
+                "photo"
+            };
             if me.shell.begin_capture(kind_name) {
                 return;
             }
@@ -451,8 +459,8 @@ impl SnipVApp {
         if delay > 0 {
             glib::timeout_add_local_once(Duration::from_secs(delay as u64), run);
         } else if hid_editor {
-            // A moment for the hidden editor to really be gone from the screen.
-            glib::timeout_add_local_once(Duration::from_millis(60), run);
+            // Wait long enough for GNOME's hide/unmap fade animation to finish cleanly.
+            glib::timeout_add_local_once(Duration::from_millis(300), run);
         } else {
             run();
         }
@@ -504,9 +512,19 @@ impl SnipVApp {
         (stage_w, stage_h): (i32, i32),
     ) {
         self.capture_delay_gen.set(self.capture_delay_gen.get().wrapping_add(1));
-        let editor_was_visible = self.editor_hidden_for_capture.replace(false);
+        let mut editor_was_visible = self.editor_hidden_for_capture.replace(false);
         if self.recording.borrow().is_some() {
             return;
+        }
+        if let Some(ed) = self
+            .editor
+            .borrow()
+            .as_ref()
+            .filter(|ed| ed.win.is_visible())
+        {
+            ed.stop_glass();
+            ed.win.set_visible(false);
+            editor_was_visible = true;
         }
         let area: Option<RecordArea> = (w > 0 && h > 0).then(|| {
             // Already logical pixels: this only tidies it (inside the screen, even size).

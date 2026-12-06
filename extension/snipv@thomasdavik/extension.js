@@ -54,6 +54,7 @@ export default class SnipVBridge extends Extension {
         this._overlay = new CaptureOverlay({
             settings: this._settings,
             runtimeDir: GLib.build_filenamev([GLib.get_user_runtime_dir(), 'snipv']),
+            clearGlass: () => this._glass?.setRects([]),
             sendSnip: (png, poly) => {
                 const payload = poly ? `${png}\n${poly}` : png;
                 const args = poly ? ['--shell-snip', png, '--shell-polygon', poly] : ['--shell-snip', png];
@@ -343,7 +344,9 @@ export default class SnipVBridge extends Extension {
 
     // The app asks for the capture screen (its New button, after any delay).
     BeginCapture(kind) {
-        this._overlay?.open(kind === 'video' ? 'video' : 'photo', true);
+        const freeze = kind === 'photo-freeze';
+        const k = kind === 'video' ? 'video' : 'photo';
+        this._overlay?.open(k, true, freeze);
     }
 
     SetGlass(panes) {

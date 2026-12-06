@@ -46,15 +46,37 @@ st2 = state()
 check('drag through top-center where hidden bar sat succeeds cleanly',
       st2['image'][0] == 260 and abs(st2['image'][1] - round(320 - top_mid_y)) <= 1, st2['image'])
 
-# Window mode: click the editor window itself
+# Window mode: click a real desktop window ("Test Target"), since Snippit hides itself from shots
+target_code = """
+import gi
+gi.require_version('Gtk', '4.0')
+from gi.repository import Gtk
+app = Gtk.Application()
+def on_act(a):
+    w = Gtk.ApplicationWindow(application=a, title='Test Target', default_width=520, default_height=420)
+    w.set_size_request(520, 420)
+    w.present()
+app.connect('activate', on_act)
+app.run(None)
+"""
+target_proc = subprocess.Popen(['python3', '-c', target_code])
+wait(1.0)
 key('super', 'shift', 's'); wait(1.0)
 click_bar('Window')
-t, wx, wy, ww, wh, _ = win()
+_, wx, wy, ww, wh, _ = win('Test Target')
 move(wx + ww / 2, wy + wh / 2, 4); wait(0.3); shot('k04-window-hover')
 down(); up(); wait(1.5)
+target_proc.terminate()
 st = state()
 check('window snip has the size of the clicked window', st['image'] == (ww, wh) or abs(st['image'][0] - ww) <= 2,
       (st['image'], (ww, wh)))
+
+# Optional Space freeze toggle works without stalling or crashing
+key('super', 'shift', 's'); wait(0.8)
+key('space'); wait(0.3)
+check('Space freezes cleanly while bar stays open', layer_open())
+key('space'); wait(0.2)
+key('esc'); wait(0.4)
 
 # Freeform
 key('super', 'shift', 's'); wait(1.0)

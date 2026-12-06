@@ -95,4 +95,103 @@ wait(0.5)
 shot('u06-overflow-open')
 key('esc')
 wait(0.3)
+
+# 6. With GNOME animations enabled, + New and Win+Shift+S never freeze the fading Home window
+if theme == 'dark':
+    subprocess.run(['gsettings', 'set', 'org.gnome.desktop.interface', 'enable-animations', 'true'], check=True)
+    click_on('Close')
+    wait(0.4)
+    subprocess.Popen([BIN])
+    wait(1.0)
+    _, wx, wy, ww, wh, _ = win('Snippit')
+    prev_snip = latest_saved_snip()
+    click_on('Take a new snip')
+    for _ in range(30):
+        if layer_open():
+            break
+        wait(0.1)
+    shot('u07-after-new-anim')
+    drag(wx + 60, wy + 60, wx + ww - 60, wy + wh - 60)
+    wait(1.5)
+    new_snip = wait_for_new_snip(prev_snip)
+    # Sample center brightness of the captured PNG: wallpaper is bright (> 90), dark Snippit ~28
+    import gi
+    gi.require_version('GdkPixbuf', '2.0')
+    from gi.repository import GdkPixbuf
+    pb = GdkPixbuf.Pixbuf.new_from_file(new_snip)
+    px = pb.get_pixels()
+    nch = pb.get_n_channels()
+    rs = pb.get_rowstride()
+    cx, cy = pb.get_width() // 2, pb.get_height() // 2
+    samples = []
+    for dy in range(-10, 11, 5):
+        for dx in range(-10, 11, 5):
+            off = (cy + dy) * rs + (cx + dx) * nch
+            samples.append((px[off] + px[off + 1] + px[off + 2]) / 3.0)
+    mean_luma = sum(samples) / len(samples)
+    check('animated + New leaves zero Home-window ghost in snip', mean_luma > 90.0, round(mean_luma, 1))
+
+    # Visually capture Settings popover (shows "Freeze the screen while picking an area" + Space shortcut)
+    click_on('Settings and shortcuts')
+    wait(0.5)
+    shot('u07b-settings-freeze')
+    key('esc')
+    wait(0.3)
+
+    # Enable freeze_on_capture in settings.json and verify animated + New still leaves zero ghost
+    import json
+    settings_path = os.path.join(os.environ['XDG_CONFIG_HOME'], 'snipv', 'settings.json')
+    cfg = {}
+    if os.path.exists(settings_path):
+        with open(settings_path) as f:
+            cfg = json.load(f)
+    cfg['freeze_on_capture'] = True
+    with open(settings_path, 'w') as f:
+        json.dump(cfg, f)
+
+    click_on('Close')
+    wait(0.4)
+    subprocess.Popen([BIN])
+    wait(1.0)
+    _, wx, wy, ww, wh, _ = win('Snippit')
+    prev_snip = latest_saved_snip()
+    click_on('Take a new snip')
+    for _ in range(30):
+        if layer_open():
+            break
+        wait(0.1)
+    shot('u07c-after-new-anim-freeze')
+    drag(wx + 60, wy + 60, wx + ww - 60, wy + wh - 60)
+    wait(1.5)
+    new_snip_freeze = wait_for_new_snip(prev_snip)
+    pb_f = GdkPixbuf.Pixbuf.new_from_file(new_snip_freeze)
+    px_f, nch_f, rs_f = pb_f.get_pixels(), pb_f.get_n_channels(), pb_f.get_rowstride()
+    cx_f, cy_f = pb_f.get_width() // 2, pb_f.get_height() // 2
+    samples_f = [
+        (px_f[(cy_f + dy) * rs_f + (cx_f + dx) * nch_f]
+         + px_f[(cy_f + dy) * rs_f + (cx_f + dx) * nch_f + 1]
+         + px_f[(cy_f + dy) * rs_f + (cx_f + dx) * nch_f + 2]) / 3.0
+        for dy in range(-10, 11, 5)
+        for dx in range(-10, 11, 5)
+    ]
+    mean_luma_freeze = sum(samples_f) / len(samples_f)
+    check('animated + New with Freeze ON leaves zero Home-window ghost', mean_luma_freeze > 90.0, round(mean_luma_freeze, 1))
+
+    cfg['freeze_on_capture'] = False
+    with open(settings_path, 'w') as f:
+        json.dump(cfg, f)
+
+    # Relaunch Home and trigger Super+Shift+S directly -> hides Home window & restores on Esc
+    click_on('Close')
+    wait(0.4)
+    subprocess.Popen([BIN])
+    wait(0.8)
+    key('super', 'shift', 's')
+    wait(0.8)
+    shot('u08-after-hotkey-from-home')
+    check('Super+Shift+S from Home opens capture layer cleanly', layer_open())
+    key('esc')
+    wait(0.6)
+    check('Esc restores Home window after hotkey cancel', has_win('Snippit'))
+
 check('app stayed alive across all layout tiers', alive(app))

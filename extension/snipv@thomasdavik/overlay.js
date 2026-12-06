@@ -1,9 +1,10 @@
 // The capture screen (Win+Shift+S / Win+Shift+R).
 //
-// It is drawn by the Shell itself, as a layer above everything else on screen, exactly the
-// way GNOME's own screenshot tool does it (js/ui/screenshot.js): grab the stage into a
-// texture, show that texture frozen in a top-level Shell layer, take a modal grab, let the
-// user pick, then cut the chosen part out of the same texture. No application window is
+// It is drawn by the Shell itself, as a layer above everything else on screen, just like
+// GNOME's own screenshot tool (js/ui/screenshot.js). By default the screen stays live
+// behind the overlay while you pick an area (snapshot taken on release), or it freezes
+// immediately when `freeze_on_capture` is enabled in settings or a delayed snip fires;
+// Space / the Freeze button toggles live vs. frozen on the spot. No application window is
 // opened for this, so nothing animates in, nothing shows up in Alt+Tab or the overview, the
 // top bar is covered like any other part of the screen, and it appears on the same frame
 // the key is pressed.
@@ -27,10 +28,10 @@ const BAR_TOP = 14;
 
 const HINTS = {
     photo: {
-        rectangle: 'Drag to select an area · Esc to cancel',
-        window: 'Click a window to capture it · Esc to cancel',
+        rectangle: 'Drag to select an area · Space to freeze · Esc to cancel',
+        window: 'Click a window to capture it · Space to freeze · Esc to cancel',
         fullscreen: 'Capturing the whole screen',
-        freeform: 'Draw around what you want · Esc to cancel',
+        freeform: 'Draw around what you want · Space to freeze · Esc to cancel',
     },
     video: {
         rectangle: 'Drag to record an area · Esc to cancel',
@@ -99,6 +100,12 @@ const ICONS = {
         cr.stroke();
         poly(cr, [[10.0, 14.2], [10.0, 17.0]], false);
         poly(cr, [[7.2, 17.0], [12.8, 17.0]], false);
+        cr.stroke();
+    },
+    freeze(cr) {
+        rounded(cr, 5.2, 4.5, 3.2, 11.0, 1.2);
+        cr.stroke();
+        rounded(cr, 11.6, 4.5, 3.2, 11.0, 1.2);
         cr.stroke();
     },
     close(cr) {
@@ -189,6 +196,10 @@ class SnippitCaptureOverlay extends St.Widget {
         this._ifaceSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
         this._isOpen = false;
         this._destroyed = false;
+        this._frozen = false;
+        this._togglingFreeze = false;
+        this._hiddenSnippitActors = [];
+        this._videoRestoreId = 0;
         this._grab = null;
         this._content = null;
         this._scale = 1;
@@ -244,9 +255,13 @@ class SnippitCaptureOverlay extends St.Widget {
         this.connect('scroll-event', () => Clutter.EVENT_STOP);
         this.connect('destroy', () => {
             this._destroyed = true;
+            if (this._videoRestoreId) {
+                GLib.source_remove(this._videoRestoreId);
+                this._videoRestoreId = 0;
+            }
             Main.sessionMode.disconnectObject(this);
             Main.layoutManager.disconnectObject(this);
-            this._release();
+            this._release(true);
         });
 
         // Never keep the screen frozen or the grab held if the session locks, transitions,
@@ -301,6 +316,12 @@ class SnippitCaptureOverlay extends St.Widget {
         this._bar.add_child(this._sysBtn);
         this._bar.add_child(this._micBtn);
 
+        this._freezeSep = new St.Widget({style_class: 'snippit-sep'});
+        this._bar.add_child(this._freezeSep);
+        this._freezeBtn = makeButton('freeze', null, 'Freeze screen (Space)');
+        this._freezeBtn.connect('clicked', () => this._toggleFreeze());
+        this._bar.add_child(this._freezeBtn);
+
         this._bar.add_child(new St.Widget({style_class: 'snippit-sep'}));
         const closeBtn = makeButton('close', null, 'Cancel');
         closeBtn.connect('clicked', () => this.cancel());
@@ -317,6 +338,7 @@ class SnippitCaptureOverlay extends St.Widget {
             this._kindBtns.video,
             this._sysBtn,
             this._micBtn,
+            this._freezeBtn,
             closeBtn,
         ]) {
             btn.connect('notify::hover', () => {
@@ -324,7 +346,7 @@ class SnippitCaptureOverlay extends St.Widget {
                     return;
                 this._hint.text = btn.hover
                     ? btn.accessible_name
-                    : (HINTS[this._kind]?.[this._mode] ?? '');
+                    : this._hintText();
             });
         }
     }
@@ -333,58 +355,172 @@ class SnippitCaptureOverlay extends St.Widget {
         return this._isOpen;
     }
 
+    _nextFrame(ms = 28) {
+        return new Promise(resolve => {
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                resolve();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
+
+    _hideSnippitActors(viaApp) {
+        this._host.clearGlass?.();
+        let changed = false;
+        for (const actor of global.get_window_actors()) {
+            const win = actor.meta_window;
+            const appId = win?.get_gtk_application_id?.() || win?.get_wm_class?.() || '';
+            if (appId !== 'local.snipv.ui')
+                continue;
+            if (!viaApp && actor.visible && !win?.is_hidden?.() &&
+                !this._hiddenSnippitActors.includes(actor))
+                this._hiddenSnippitActors.push(actor);
+            if (win?.is_hidden?.())
+                actor.remove_all_transitions();
+            if (actor.visible) {
+                actor.hide();
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    _restoreSnippitActors() {
+        const actors = this._hiddenSnippitActors;
+        this._hiddenSnippitActors = [];
+        for (const actor of actors) {
+            try {
+                if (!actor.is_destroyed?.())
+                    actor.show();
+            } catch {}
+        }
+    }
+
+    async _captureCleanStage() {
+        const wasVisible = this.visible;
+        if (wasVisible)
+            this.hide();
+        const hidNow = this._hideSnippitActors(this._viaApp);
+        if (wasVisible || hidNow)
+            await this._nextFrame(30);
+        const shooter = new Shell.Screenshot();
+        const [content, scale] = await shooter.screenshot_stage_to_content();
+        if (wasVisible && this._isOpen && !this._destroyed)
+            this.show();
+        return [content, scale > 0.1 ? scale : 1];
+    }
+
+    async _toggleFreeze() {
+        if (this._togglingFreeze || !this._isOpen || this._kind !== 'photo')
+            return;
+        this._togglingFreeze = true;
+        try {
+            if (this._frozen) {
+                this._frozen = false;
+                this._content = null;
+                this._shot.set_content(null);
+                this._check(this._freezeBtn, false);
+                this._updateHint();
+                this._placeBar();
+                return;
+            }
+            const [content, scale] = await this._captureCleanStage();
+            if (this._destroyed || !this._isOpen || this._kind !== 'photo') {
+                return;
+            }
+            this._content = content;
+            this._scale = scale;
+            this._shot.set_content(content);
+            this._frozen = true;
+            this._check(this._freezeBtn, true);
+            this._updateHint();
+            this._placeBar();
+        } catch (e) {
+            console.warn(`Snippit: could not freeze screen: ${e.message}`);
+            if (!this._destroyed && this._isOpen)
+                this.show();
+        } finally {
+            this._togglingFreeze = false;
+        }
+    }
+
     /**
-     * Freezes the screen and shows the capture bar.
+     * Shows the capture bar over the live screen (or frozen frame when `freeze` is true).
      *
      * @param {string} kind - 'photo' or 'video'
      * @param {boolean} viaApp - opened by the app's New button (it then wants to know
      *   about a cancel, to bring its window back)
+     * @param {boolean} freeze - freeze a screenshot immediately (e.g. delayed menu capture)
      */
-    async open(kind, viaApp = false) {
+    async open(kind, viaApp = false, freeze = false) {
         try {
-            await this._open(kind, viaApp);
+            await this._open(kind, viaApp, freeze);
         } catch (e) {
             // Whatever goes wrong, never leave the screen frozen behind a broken layer.
             console.warn(`Snippit: capture layer failed: ${e.message}\n${e.stack}`);
-            this._release();
+            this._release(true);
             if (viaApp)
                 this._host.sendCancel();
         }
     }
 
-    async _open(kind, viaApp) {
+    async _open(kind, viaApp, freeze = false) {
         if (this._destroyed || this._isOpen)
             return;
+        if (this._videoRestoreId) {
+            GLib.source_remove(this._videoRestoreId);
+            this._videoRestoreId = 0;
+        }
         this._isOpen = true;
         this._viaApp = viaApp;
         this._kind = kind === 'video' ? 'video' : 'photo';
+        this._frozen = false;
+        this._hiddenSnippitActors = [];
 
-        try {
-            const shooter = new Shell.Screenshot();
-            const [content, scale] = await shooter.screenshot_stage_to_content();
-            if (this._destroyed || !this._isOpen) {
+        const hidNow = this._hideSnippitActors(viaApp);
+        const shouldFreeze = this._kind === 'photo' && (freeze || this._freezeByDefault());
+        if (shouldFreeze) {
+            try {
+                if (hidNow || viaApp)
+                    await this._nextFrame(30);
+                const shooter = new Shell.Screenshot();
+                const [content, scale] = await shooter.screenshot_stage_to_content();
+                if (this._destroyed || !this._isOpen) {
+                    this._content = null;
+                    this._restoreSnippitActors();
+                    return;
+                }
+                this._content = content;
+                this._scale = scale > 0.1 ? scale : 1;
+                this._shot.set_content(content);
+                this._frozen = true;
+            } catch (e) {
+                console.warn(`Snippit: could not grab the screen: ${e.message}`);
+                this._isOpen = false;
                 this._content = null;
+                this._restoreSnippitActors();
+                if (viaApp)
+                    this._host.sendCancel();
                 return;
             }
-            this._content = content;
-            this._scale = scale > 0.1 ? scale : 1;
-            this._shot.set_content(content);
-        } catch (e) {
-            console.warn(`Snippit: could not grab the screen: ${e.message}`);
-            this._isOpen = false;
+        } else {
             this._content = null;
-            if (viaApp)
-                this._host.sendCancel();
-            return;
+            this._shot.set_content(null);
+            const {mon} = this._monitor();
+            const stageScale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+            this._scale = mon?.geometry_scale > 0.1
+                ? mon.geometry_scale
+                : (stageScale > 0.1 ? stageScale : 1);
         }
 
         this._windows = this._collectWindows();
 
-        // Menus and the overview are already in the frozen picture; close the real ones
-        // (their grabs would fight ours), as GNOME's own tool does.
-        Main.layoutManager.emit('system-modal-opened');
-        if (Main.overview.visible)
-            Main.overview.hide();
+        // Menus and the overview stay usable in live mode, or freeze with the screen.
+        if (this._frozen) {
+            Main.layoutManager.emit('system-modal-opened');
+            if (Main.overview.visible)
+                Main.overview.hide();
+        }
 
         this._layer.get_parent()?.set_child_above_sibling(this._layer, null);
         this._layer.set_child_above_sibling(this, null);
@@ -394,7 +530,7 @@ class SnippitCaptureOverlay extends St.Widget {
         // ones (51) always grant it and have no such check.
         if (grab.get_seat_state && (grab.get_seat_state() & Clutter.GrabState.KEYBOARD) === 0) {
             Main.popModal(grab);
-            this._release();
+            this._release(true);
             if (viaApp)
                 this._host.sendCancel();
             return;
@@ -442,13 +578,13 @@ class SnippitCaptureOverlay extends St.Widget {
         if (!this._isOpen)
             return;
         const viaApp = this._viaApp;
-        this._release();
+        this._release(true);
         if (viaApp)
             this._host.sendCancel();
     }
 
     /** Hides the layer and gives input back. Safe to call more than once. */
-    _release() {
+    _release(restoreSnippit = true) {
         if (this._placeLater) {
             GLib.source_remove(this._placeLater);
             this._placeLater = 0;
@@ -461,9 +597,14 @@ class SnippitCaptureOverlay extends St.Widget {
         this.hide();
         this._shot.set_content(null);
         this._content = null;
+        this._frozen = false;
+        this._togglingFreeze = false;
+        this._check(this._freezeBtn, false);
         this._drag = null;
         this._hover = null;
         this._isOpen = false;
+        if (restoreSnippit)
+            this._restoreSnippitActors();
     }
 
     // The pointer shape belongs to the actor on current Shells (as in GNOME's own
@@ -493,6 +634,16 @@ class SnippitCaptureOverlay extends St.Widget {
         return this._ifaceSettings.get_string('color-scheme') !== 'prefer-dark';
     }
 
+    _freezeByDefault() {
+        try {
+            const path = GLib.build_filenamev([GLib.get_user_config_dir(), 'snipv', 'settings.json']);
+            const [ok, bytes] = GLib.file_get_contents(path);
+            if (ok)
+                return JSON.parse(new TextDecoder().decode(bytes)).freeze_on_capture === true;
+        } catch {}
+        return false;
+    }
+
     _collectWindows() {
         // Topmost first, in stage (logical) coordinates.
         const out = [];
@@ -504,8 +655,8 @@ class SnippitCaptureOverlay extends St.Widget {
             const type = win.get_window_type();
             if (type === Meta.WindowType.DESKTOP || type === Meta.WindowType.DOCK)
                 continue;
-            const appId = win.get_gtk_application_id?.() ?? '';
-            if (appId === 'local.snipv.ui' && (win.get_title?.() ?? '') === 'Snippit Recording')
+            const appId = win.get_gtk_application_id?.() || win.get_wm_class?.() || '';
+            if (appId === 'local.snipv.ui')
                 continue;
             const r = win.get_frame_rect();
             if (r.width > 0 && r.height > 0)
@@ -560,6 +711,11 @@ class SnippitCaptureOverlay extends St.Widget {
         if (this._kind === kind)
             return;
         this._kind = kind;
+        if (kind === 'video' && this._frozen) {
+            this._frozen = false;
+            this._content = null;
+            this._shot.set_content(null);
+        }
         this._applyKind();
         // Freeform exists for pictures only.
         this._setMode(this._mode === 'freeform' && kind === 'video' ? 'rectangle' : this._mode, false);
@@ -573,8 +729,11 @@ class SnippitCaptureOverlay extends St.Widget {
         this._modeBtns.freeform.visible = !video;
         for (const w of [this._audioSep, this._sysBtn, this._micBtn])
             w.visible = video;
+        for (const w of [this._freezeSep, this._freezeBtn])
+            w.visible = !video;
         this._check(this._sysBtn, this._settings.get_boolean('record-system-audio'));
         this._check(this._micBtn, this._settings.get_boolean('record-mic'));
+        this._check(this._freezeBtn, this._frozen);
     }
 
     _toggleAudio(key) {
@@ -589,11 +748,27 @@ class SnippitCaptureOverlay extends St.Widget {
             btn.remove_style_pseudo_class('checked');
     }
 
+    _hintText() {
+        if (this._kind === 'photo' && this._frozen && this._mode !== 'fullscreen') {
+            if (this._mode === 'window')
+                return 'Click a window to capture it · Screen frozen (Space to unfreeze) · Esc to cancel';
+            if (this._mode === 'freeform')
+                return 'Draw around what you want · Screen frozen (Space to unfreeze) · Esc to cancel';
+            return 'Drag to select an area · Screen frozen (Space to unfreeze) · Esc to cancel';
+        }
+        return HINTS[this._kind]?.[this._mode] ?? '';
+    }
+
+    _updateHint() {
+        if (this._hint)
+            this._hint.text = this._hintText();
+    }
+
     _setMode(mode, byUser) {
         this._mode = mode;
         for (const [m, btn] of Object.entries(this._modeBtns))
             this._check(btn, m === mode);
-        this._hint.text = HINTS[this._kind][mode] ?? '';
+        this._updateHint();
         this._path.visible = mode === 'freeform';
         this._drag = null;
         this._hover = null;
@@ -777,6 +952,10 @@ class SnippitCaptureOverlay extends St.Widget {
             this.cancel();
             return Clutter.EVENT_STOP;
         }
+        if (sym === Clutter.KEY_space && this._kind === 'photo' && !this._drag) {
+            this._toggleFreeze();
+            return Clutter.EVENT_STOP;
+        }
         return Clutter.EVENT_STOP; // nothing typed here may reach the windows underneath
     }
 
@@ -803,13 +982,19 @@ class SnippitCaptureOverlay extends St.Widget {
      */
     async _finish(rect, polygon, wholeScreen = false) {
         const kind = this._kind;
-        const content = this._content;
-        const phys = this._physRect(rect, content);
+        let content = this._content;
+        let scale = this._scale;
         const [stageW, stageH] = this._stageSize();
         this._viaApp = false; // from here on the app gets a result, not a cancel
-        this._release();
 
         if (kind === 'video') {
+            this._release(false);
+            this._videoRestoreId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+                this._videoRestoreId = 0;
+                if (!this._isOpen)
+                    this._restoreSnippitActors();
+                return GLib.SOURCE_REMOVE;
+            });
             const sys = this._settings.get_boolean('record-system-audio');
             const mic = this._settings.get_boolean('record-mic');
             const area = wholeScreen ? [0, 0, 0, 0] : [rect.x, rect.y, rect.w, rect.h];
@@ -817,7 +1002,18 @@ class SnippitCaptureOverlay extends St.Widget {
             return;
         }
 
+        // Hide the dim overlay (keeping hotkey-hidden Snippit actors hidden if live) before grab.
+        this._release(false);
         try {
+            if (!content) {
+                this._hideSnippitActors(false);
+                await this._nextFrame(30);
+                const shooter = new Shell.Screenshot();
+                [content, scale] = await shooter.screenshot_stage_to_content();
+            }
+            this._restoreSnippitActors();
+            this._scale = scale > 0.1 ? scale : 1;
+            const phys = this._physRect(rect, content);
             const dir = GLib.build_filenamev([this._host.runtimeDir, 'stage']);
             GLib.mkdir_with_parents(dir, 0o700);
             const stamp = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
@@ -847,6 +1043,7 @@ class SnippitCaptureOverlay extends St.Widget {
             }
             this._host.sendSnip(png, polyFile);
         } catch (e) {
+            this._restoreSnippitActors();
             console.warn(`Snippit: could not save the snip: ${e.message}`);
         }
     }

@@ -44,6 +44,7 @@ pub struct SnipSettings {
     pub snip_border: bool,
     pub snip_border_color_hex: String,
     pub snip_border_width: u32,
+    pub freeze_on_capture: bool,
     // Kept for backwards-compatible JSON deserialization; live capture mode and recording
     // audio toggles live in the extension's GSettings schema (`org.gnome.shell.extensions.snipv`).
     pub record_system_audio: bool,
@@ -76,6 +77,7 @@ impl Default for SnipSettings {
             snip_border: false,
             snip_border_color_hex: "#3D7EF0".to_string(),
             snip_border_width: 2,
+            freeze_on_capture: false,
             record_system_audio: true,
             record_mic_audio: false,
             video_save_dir: default_videos_dir(),
@@ -193,4 +195,20 @@ fn default_videos_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     home.join("Videos").join("Screencasts")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freeze_on_capture_defaults_false_and_round_trips() {
+        assert!(!SnipSettings::default().freeze_on_capture);
+
+        let empty: SnipSettings = serde_json::from_str("{}").unwrap();
+        assert!(!empty.freeze_on_capture);
+
+        let frozen: SnipSettings = serde_json::from_str(r#"{"freeze_on_capture":true}"#).unwrap();
+        assert!(frozen.freeze_on_capture);
+    }
 }
