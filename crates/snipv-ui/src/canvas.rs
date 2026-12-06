@@ -197,6 +197,7 @@ pub struct CanvasState {
     pub active_text: Option<ActiveTextEdit>,
     pub pending_text_pt: Option<(f64, f64)>,
     hovered_text_idx: Option<usize>,
+    hovered_shape_idx: Option<usize>,
     text_drag: TextBoxDrag,
     /// Physical pixels per logical pixel (1.25 on a display scaled to 125 %).
     pub device_scale: f64,
@@ -338,6 +339,7 @@ impl CanvasState {
             active_text: None,
             pending_text_pt: None,
             hovered_text_idx: None,
+            hovered_shape_idx: None,
             text_drag: TextBoxDrag::None,
             device_scale: 1.0,
             bake_cache: RefCell::new(None),
@@ -659,6 +661,7 @@ impl EditorCanvas {
                     let mut s = st.borrow_mut();
                     s.text_drag = TextBoxDrag::None;
                     s.hovered_text_idx = None;
+                    s.hovered_shape_idx = None;
                     s.pending_text_pt = None;
                     s.active_text.take()
                 };
@@ -886,6 +889,8 @@ impl EditorCanvas {
 
                     let prev_hover = s.hovered_text_idx;
                     let mut next_hover = None;
+                    let prev_shape_hover = s.hovered_shape_idx;
+                    let mut next_shape_hover = None;
 
                     let cursor = if !matches!(s.text_drag, TextBoxDrag::None) {
                         None
@@ -955,28 +960,38 @@ impl EditorCanvas {
                                 .is_some();
                             if over_shape {
                                 Some("move")
-                            } else if next_hover.is_some() {
+                            } else if next_hover.is_some()
+                                || (!s.session.is_interacting()
+                                    && s.session
+                                        .doc
+                                        .annotations
+                                        .iter()
+                                        .rev()
+                                        .any(|a| a.hit_test(img_pt, 8.0 / vp.scale)))
+                            {
                                 Some("grab")
                             } else {
                                 Some(cursor_for_tool(ToolKind::Select))
                             }
                         }
                     } else if tool_edits_shapes(s.session.tool) {
-                        let over = s
-                            .session
-                            .hit_selected_handle(img_pt, HANDLE_GRAB_PX / vp.scale)
-                            .is_some();
-                        Some(if over {
-                            "move"
+                        if s.session.is_interacting() {
+                            None
                         } else {
-                            cursor_for_tool(s.session.tool)
-                        })
+                            let (c, hit_idx) = shape_tool_hover(&s, &vp, img_pt);
+                            next_shape_hover = hit_idx;
+                            Some(c)
+                        }
                     } else {
                         None
                     };
 
                     s.hovered_text_idx = next_hover;
-                    (cursor, prev_hover != next_hover)
+                    s.hovered_shape_idx = next_shape_hover;
+                    (
+                        cursor,
+                        prev_hover != next_hover || prev_shape_hover != next_shape_hover,
+                    )
                 };
                 if let Some(name) = cursor_name {
                     da_ref.set_cursor_from_name(Some(name));
@@ -996,7 +1011,9 @@ impl EditorCanvas {
                 let need_redraw = {
                     let mut s = st.borrow_mut();
                     s.hover_img_pt = None;
-                    s.hovered_text_idx.take().is_some()
+                    let t = s.hovered_text_idx.take().is_some();
+                    let sh = s.hovered_shape_idx.take().is_some();
+                    t || sh
                 };
                 *hs.borrow_mut() = HoverOverlayState::Hidden;
                 if hw.is_visible() {
@@ -1142,9 +1159,11 @@ impl EditorCanvas {
 
                 let (res, is_select_tool, color_picker_override, text_edit_init, new_cursor, ocr_handled) = {
                     let mut s = st.borrow_mut();
+                    s.hovered_shape_idx = None;
                     let vp = viewport_for(&s, &da_ref);
                     let img_pt = vp.widget_to_image((x, y));
                     let clamped = s.session.clamp_pt(img_pt);
+                    let prev_selected = s.session.doc.selected;
 
                     if let Some(ocr) = s.ocr.as_mut() {
                         ocr.drag_origin = Some(clamped);
@@ -1216,7 +1235,8 @@ impl EditorCanvas {
                                     hit_tol,
                                     n_press,
                                 );
-                                (res, true, None, None, None, false)
+                                let c = drag_cursor_for(&s.session.drag);
+                                (res, true, None, None, c, false)
                             }
                         } else {
                             let hit_tol = 8.0 / vp.scale;
@@ -1227,7 +1247,8 @@ impl EditorCanvas {
                                 hit_tol,
                                 n_press,
                             );
-                            (res, true, None, None, None, false)
+                            let c = drag_cursor_for(&s.session.drag);
+                            (res, true, None, None, c, false)
                         }
                     } else if s.session.tool == ToolKind::Text {
                         if let Some(idx) =
@@ -1311,9 +1332,10 @@ impl EditorCanvas {
                             HANDLE_GRAB_PX / vp.scale
                         };
                         let hit_tol = 8.0 / vp.scale;
-                        let mut res = s
+                        let res = s
                             .session
                             .pointer_down(img_pt, shift, handle_tol, hit_tol, n_press);
+                        let mut res = res;
                         let mut picked = None;
                         if s.session.tool == ToolKind::ColorPicker
                             && s.session.doc.width() > 0
@@ -1330,7 +1352,9 @@ impl EditorCanvas {
                             }
                             res.picked_color = None;
                         }
-                        (res, false, picked, None, None, false)
+                        let sel_changed = prev_selected != s.session.doc.selected;
+                        let drag_cursor = drag_cursor_for(&s.session.drag);
+                        (res, sel_changed, picked, None, drag_cursor, false)
                     }
                 };
 
@@ -1556,7 +1580,7 @@ impl EditorCanvas {
                     ActiveTextEnded(Option<&'static str>),
                     SelectResizeEnded(bool, Option<&'static str>),
                     Ocr,
-                    Core(snipv_core::PointerEventResult),
+                    Core(snipv_core::PointerEventResult, Option<&'static str>),
                 }
                 let outcome = {
                     let mut s = st.borrow_mut();
@@ -1583,7 +1607,41 @@ impl EditorCanvas {
                                 ocr.drag_rect = None;
                                 DragEndOutcome::Ocr
                             } else {
-                                DragEndOutcome::Core(s.session.pointer_up())
+                                let res = s.session.pointer_up();
+                                let restored_cursor = s.hover_img_pt.and_then(|pt| {
+                                    let vp = viewport_for(&s, &da_ref);
+                                    if s.session.tool == ToolKind::Select {
+                                        if s.session
+                                            .hit_selected_handle(pt, HANDLE_GRAB_PX / vp.scale)
+                                            .is_some()
+                                        {
+                                            Some("move")
+                                        } else if hit_dormant_text(
+                                            &s.session.doc.annotations,
+                                            pt,
+                                            4.0 / vp.scale,
+                                        )
+                                        .is_some()
+                                            || s.session
+                                                .doc
+                                                .annotations
+                                                .iter()
+                                                .rev()
+                                                .any(|a| a.hit_test(pt, 8.0 / vp.scale))
+                                        {
+                                            Some("grab")
+                                        } else {
+                                            Some(cursor_for_tool(ToolKind::Select))
+                                        }
+                                    } else if tool_edits_shapes(s.session.tool) {
+                                        let (c, next_hover) = shape_tool_hover(&s, &vp, pt);
+                                        s.hovered_shape_idx = next_hover;
+                                        Some(c)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                DragEndOutcome::Core(res, restored_cursor)
                             }
                         }
                     }
@@ -1609,8 +1667,11 @@ impl EditorCanvas {
                         da_ref.queue_draw();
                         (cb.on_state_changed)(false);
                     }
-                    DragEndOutcome::Core(res) => {
-                        if res.needs_redraw {
+                    DragEndOutcome::Core(res, restored_cursor) => {
+                        if let Some(name) = restored_cursor {
+                            da_ref.set_cursor_from_name(Some(name));
+                        }
+                        if res.needs_redraw || restored_cursor.is_some() {
                             da_ref.queue_draw();
                         }
                         if res.modified {
@@ -1787,6 +1848,7 @@ impl EditorCanvas {
         {
             let mut s = self.state.borrow_mut();
             s.pending_text_pt = None;
+            s.hovered_shape_idx = None;
             s.session.set_tool(tool);
         }
         *self.hover_state.borrow_mut() = HoverOverlayState::Hidden;
@@ -1817,6 +1879,38 @@ impl EditorCanvas {
             .borrow()
             .zoom_percent(self.da.width() as f64, self.da.height() as f64)
     }
+}
+
+fn drag_cursor_for(drag: &snipv_core::DragState) -> Option<&'static str> {
+    match drag {
+        snipv_core::DragState::Moving { .. } => Some("grabbing"),
+        snipv_core::DragState::Reshaping { .. } => Some("move"),
+        _ => None,
+    }
+}
+
+fn shape_tool_hover(
+    s: &CanvasState,
+    vp: &ViewportTransform,
+    img_pt: (f64, f64),
+) -> (&'static str, Option<usize>) {
+    let handle_tol = HANDLE_GRAB_PX / vp.scale;
+    if s.session.hit_selected_handle(img_pt, handle_tol).is_some() {
+        return ("move", None);
+    }
+    if let Some((idx, _, _)) = s.session.hit_matching_shape_handle(img_pt, handle_tol) {
+        return (
+            "move",
+            (s.session.doc.selected != Some(idx)).then_some(idx),
+        );
+    }
+    if let Some(idx) = s.session.hit_matching_shape(img_pt, 8.0 / vp.scale) {
+        return (
+            "grab",
+            (s.session.doc.selected != Some(idx)).then_some(idx),
+        );
+    }
+    (cursor_for_tool(s.session.tool), None)
 }
 
 fn cursor_for_tool(tool: ToolKind) -> &'static str {
@@ -2290,9 +2384,10 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
                 .and_then(|i| s.session.doc.annotations.get(i))
                 .is_some_and(|a| matches!(a, Annotation::Text { .. })))
         || s.hovered_text_idx.is_some();
+    let has_hovered_shape = s.hovered_shape_idx.is_some() && !s.session.is_interacting();
     let has_crop = s.session.tool == ToolKind::Crop && s.session.crop_rect.is_some();
 
-    if !handles.is_empty() || has_text_chrome || has_crop {
+    if !handles.is_empty() || has_text_chrome || has_hovered_shape || has_crop {
         let full = graphene::Rect::new(0.0, 0.0, widget_w as f32, widget_h as f32);
         let cr = snapshot.append_cairo(&full);
         paint_widget_overlays(&cr, s, &vp, &handles, (ix, iy, iw, ih));
@@ -2352,6 +2447,26 @@ fn paint_widget_overlays(
         cr.set_line_width(2.0);
         cr.set_source_rgba(0.15, 0.39, 0.92, 1.0);
         let _ = cr.stroke();
+    }
+
+    // Subtle preview handles when hovering an unselected matching shape so users immediately see
+    // they can click or drag it without leaving the active shape tool
+    if !s.session.is_interacting() {
+        if let Some(hidx) = s.hovered_shape_idx {
+            if s.session.doc.selected != Some(hidx) {
+                if let Some(ann) = s.session.doc.annotations.get(hidx) {
+                    for (hx, hy) in ann.handles() {
+                        let (wx, wy) = vp.image_to_widget((hx, hy));
+                        cr.arc(wx, wy, 4.5, 0.0, std::f64::consts::TAU);
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.80);
+                        let _ = cr.fill_preserve();
+                        cr.set_line_width(1.5);
+                        cr.set_source_rgba(0.15, 0.39, 0.92, 0.72);
+                        let _ = cr.stroke();
+                    }
+                }
+            }
+        }
     }
 
     // Active / selected / hovered text layer frame & handles

@@ -206,6 +206,58 @@ impl EditorSession {
             .and_then(|(i, _)| ann.handle_anchor(i).map(|anchor| (i, anchor)))
     }
 
+    /// Finds the topmost existing annotation matching the active shape tool whose handle is within
+    /// `tol`, returning `(ann_idx, handle_idx, anchor)` so shapes can be reshaped without switching
+    /// to Select mode.
+    pub fn hit_matching_shape_handle(
+        &self,
+        img_pt: (f64, f64),
+        tol: f64,
+    ) -> Option<(usize, usize, (f64, f64))> {
+        if !tool_edits_shapes(self.tool) || self.tool == ToolKind::Select || self.preview.is_some()
+        {
+            return None;
+        }
+        for (idx, ann) in self.doc.annotations.iter().enumerate().rev() {
+            if !annotation_matches_shape_tool(self.tool, ann) {
+                continue;
+            }
+            if let Some((h_idx, _)) = ann
+                .handles()
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| (h.0 - img_pt.0).hypot(h.1 - img_pt.1) <= tol)
+                .min_by(|a, b| {
+                    let da = (a.1.0 - img_pt.0).hypot(a.1.1 - img_pt.1);
+                    let db = (b.1.0 - img_pt.0).hypot(b.1.1 - img_pt.1);
+                    da.total_cmp(&db)
+                })
+            {
+                if let Some(anchor) = ann.handle_anchor(h_idx) {
+                    return Some((idx, h_idx, anchor));
+                }
+            }
+        }
+        None
+    }
+
+    /// Finds the topmost existing annotation matching the active shape tool at `img_pt`.
+    pub fn hit_matching_shape(&self, img_pt: (f64, f64), tol: f64) -> Option<usize> {
+        if !tool_edits_shapes(self.tool) || self.tool == ToolKind::Select || self.preview.is_some()
+        {
+            return None;
+        }
+        self.doc
+            .annotations
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, ann)| {
+                annotation_matches_shape_tool(self.tool, ann) && ann.hit_test(img_pt, tol)
+            })
+            .map(|(idx, _)| idx)
+    }
+
     pub fn clamp_pt(&self, pt: (f64, f64)) -> (f64, f64) {
         let x = if pt.0.is_finite() { pt.0 } else { 0.0 };
         let y = if pt.1.is_finite() { pt.1 } else { 0.0 };
@@ -269,6 +321,26 @@ impl EditorSession {
             self.doc.begin_move_selected();
             self.drag = DragState::Reshaping { handle, anchor };
             return out;
+        }
+
+        // Grabbing any existing matching shape (handle or body) while in a shape tool lets you
+        // select, move, or reshape it directly without switching to the Select tool.
+        if tool_edits_shapes(self.tool) && self.tool != ToolKind::Select {
+            if let Some((idx, handle, anchor)) = self.hit_matching_shape_handle(img_pt, handle_tol)
+            {
+                self.doc.selected = Some(idx);
+                self.doc.begin_move_selected();
+                self.drag = DragState::Reshaping { handle, anchor };
+                out.needs_redraw = true;
+                return out;
+            }
+            if let Some(idx) = self.hit_matching_shape(clamped, hit_tol) {
+                self.doc.selected = Some(idx);
+                self.doc.begin_move_selected();
+                self.drag = DragState::Moving { last_pt: clamped };
+                out.needs_redraw = true;
+                return out;
+            }
         }
 
         match self.tool {
@@ -684,5 +756,19 @@ pub fn tool_edits_shapes(tool: ToolKind) -> bool {
             | ToolKind::Ellipse
             | ToolKind::Blur
             | ToolKind::Pixelate
+    )
+}
+
+/// Whether `ann` belongs to the active shape-drawing tool so clicking it adjusts the existing
+/// annotation directly instead of hijacking clicks on unrelated overlays.
+pub fn annotation_matches_shape_tool(tool: ToolKind, ann: &Annotation) -> bool {
+    matches!(
+        (tool, ann),
+        (ToolKind::Arrow, Annotation::Arrow { .. })
+            | (ToolKind::Line, Annotation::Line { .. })
+            | (ToolKind::Rectangle, Annotation::Rectangle { .. })
+            | (ToolKind::Ellipse, Annotation::Ellipse { .. })
+            | (ToolKind::Blur, Annotation::Blur { .. })
+            | (ToolKind::Pixelate, Annotation::Pixelate { .. })
     )
 }

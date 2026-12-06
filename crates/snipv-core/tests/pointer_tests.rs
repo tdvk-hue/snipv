@@ -504,3 +504,134 @@ fn arrow_uses_arrow_width_independently_of_pen_width() {
         other => panic!("expected Pen, got {other:?}"),
     }
 }
+
+#[test]
+fn clicking_existing_arrow_in_arrow_mode_selects_moves_and_reshapes_it() {
+    let mut sess = EditorSession::new(blank_doc(500, 400));
+    sess.set_tool(ToolKind::Arrow);
+
+    // Draw Arrow #1 and Arrow #2 in Arrow mode.
+    sess.pointer_down((40.0, 40.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((180.0, 40.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+
+    sess.pointer_down((40.0, 140.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((180.0, 140.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.doc.annotations.len(), 2);
+    assert_eq!(sess.doc.selected, Some(1));
+
+    // Clicking unselected Arrow #1's shaft selects it cleanly without creating a 3rd arrow or undo step.
+    let down_sel = sess.pointer_down((110.0, 40.0), false, 11.0, 8.0, 1);
+    assert!(down_sel.needs_redraw);
+    assert!(!sess.pointer_up().modified);
+    assert_eq!(sess.doc.selected, Some(0));
+    assert_eq!(sess.visible_handles().len(), 2);
+    assert_eq!(sess.doc.annotations.len(), 2);
+
+    // Dragging Arrow #1's shaft moves the whole arrow in one undo step.
+    sess.pointer_down((110.0, 40.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((120.0, 50.0), false, 8.0);
+    sess.pointer_move((130.0, 60.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    match &sess.doc.annotations[0] {
+        Annotation::Arrow { start, end, .. } => {
+            assert_eq!(*start, (60.0, 60.0));
+            assert_eq!(*end, (200.0, 60.0));
+        }
+        other => panic!("expected Arrow #1, got {other:?}"),
+    }
+
+    // Grabbing unselected Arrow #2's tip directly in one drag selects & reshapes it.
+    let down_tip = sess.pointer_down((180.0, 140.0), false, 11.0, 8.0, 1);
+    assert!(down_tip.needs_redraw);
+    assert_eq!(sess.doc.selected, Some(1));
+    sess.pointer_move((240.0, 160.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.doc.annotations.len(), 2);
+    match &sess.doc.annotations[1] {
+        Annotation::Arrow { start, end, .. } => {
+            assert_eq!(*start, (40.0, 140.0));
+            assert_eq!(*end, (240.0, 160.0));
+        }
+        other => panic!("expected Arrow #2, got {other:?}"),
+    }
+
+    // Tapping empty canvas clears selection and hides handles without creating an arrow.
+    sess.pointer_down((350.0, 300.0), false, 11.0, 8.0, 1);
+    assert!(!sess.pointer_up().modified);
+    assert_eq!(sess.doc.selected, None);
+    assert!(sess.visible_handles().is_empty());
+
+    // Dragging on empty canvas still draws a new Arrow #3.
+    sess.pointer_down((300.0, 220.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((380.0, 280.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.doc.annotations.len(), 3);
+
+    // Undo chain reverses Arrow #3 draw -> Arrow #2 reshape -> Arrow #1 move cleanly.
+    assert!(sess.step_history(false).0);
+    assert_eq!(sess.doc.annotations.len(), 2);
+    assert!(sess.step_history(false).0);
+    match &sess.doc.annotations[1] {
+        Annotation::Arrow { end, .. } => assert_eq!(*end, (180.0, 140.0)),
+        other => panic!("expected Arrow #2 reverted, got {other:?}"),
+    }
+    assert!(sess.step_history(false).0);
+    match &sess.doc.annotations[0] {
+        Annotation::Arrow { start, end, .. } => {
+            assert_eq!(*start, (40.0, 40.0));
+            assert_eq!(*end, (180.0, 40.0));
+        }
+        other => panic!("expected Arrow #1 reverted, got {other:?}"),
+    }
+}
+
+#[test]
+fn shape_tool_adjusts_matching_shapes_without_hijacking_other_types() {
+    let mut sess = EditorSession::new(blank_doc(500, 400));
+
+    // Blur box (#0) and hollow Rectangle (#1)
+    sess.set_tool(ToolKind::Blur);
+    sess.pointer_down((40.0, 40.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((180.0, 140.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+
+    sess.set_tool(ToolKind::Rectangle);
+    sess.pointer_down((220.0, 40.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((360.0, 160.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+
+    // Drawing in Arrow mode starting inside the Blur box must draw a new Arrow, not move Blur.
+    sess.set_tool(ToolKind::Arrow);
+    sess.pointer_down((80.0, 80.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((320.0, 100.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.doc.annotations.len(), 3);
+    assert!(matches!(sess.doc.annotations[2], Annotation::Arrow { .. }));
+
+    // In Rectangle mode, dragging inside the hollow interior draws a box; clicking its border moves it.
+    sess.set_tool(ToolKind::Rectangle);
+    sess.pointer_down((290.0, 100.0), false, 11.0, 8.0, 1);
+    assert!(!sess.pointer_up().modified);
+    assert_eq!(sess.doc.selected, None);
+
+    sess.pointer_down((220.0, 100.0), false, 11.0, 8.0, 1);
+    assert_eq!(sess.doc.selected, Some(1));
+    sess.pointer_move((240.0, 120.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    match &sess.doc.annotations[1] {
+        Annotation::Rectangle { rect, .. } => assert_eq!(rect.x, 240.0),
+        other => panic!("expected moved Rectangle, got {other:?}"),
+    }
+
+    // In Blur mode, grabbing unselected Blur #0 selects it and tracks active_redaction_drag_index.
+    sess.set_tool(ToolKind::Blur);
+    sess.clear_selection();
+    sess.pointer_down((100.0, 90.0), false, 11.0, 8.0, 1);
+    assert_eq!(sess.doc.selected, Some(0));
+    assert_eq!(sess.active_redaction_drag_index(), Some(0));
+    sess.pointer_move((115.0, 105.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.active_redaction_drag_index(), None);
+}

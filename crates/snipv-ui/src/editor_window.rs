@@ -68,14 +68,14 @@ fn tool_hint(tool: ToolKind, hl_straight: bool) -> &'static str {
                 "Drag to highlight freehand · hold Shift for a straight line"
             }
         }
-        ToolKind::Arrow => "Drag to draw an arrow · hold Shift to keep it straight",
-        ToolKind::Line => "Drag to draw a line · hold Shift to keep it straight",
-        ToolKind::Rectangle => "Drag to draw a box · hold Shift for a square",
-        ToolKind::Ellipse => "Drag to draw an oval · hold Shift for a circle",
+        ToolKind::Arrow => "Drag to draw an arrow · click an existing arrow to move or adjust · hold Shift to keep straight",
+        ToolKind::Line => "Drag to draw a line · click an existing line to move or adjust · hold Shift to keep straight",
+        ToolKind::Rectangle => "Drag to draw a box · click its border to move or resize · hold Shift for a square",
+        ToolKind::Ellipse => "Drag to draw an oval · click its edge to move or resize · hold Shift for a circle",
         ToolKind::StepNumber => "Click to place numbered steps: 1, 2, 3 …",
         ToolKind::Text => "Click anywhere to type · click existing text to edit · Esc leaves Text tool",
-        ToolKind::Blur => "Drag over anything you want to hide",
-        ToolKind::Pixelate => "Drag over anything you want to hide",
+        ToolKind::Blur => "Drag over anything you want to hide · click a blur box to move or resize",
+        ToolKind::Pixelate => "Drag over anything you want to hide · click a box to move or resize",
         ToolKind::Eraser => "Click or drag over something you added to remove it",
         ToolKind::Crop => "Drag the corners to choose what to keep · Enter to crop · Esc to cancel",
         ToolKind::ColorPicker => "Click a colour to copy its code",

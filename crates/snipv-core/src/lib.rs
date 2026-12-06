@@ -16,7 +16,9 @@ pub use geometry::{
     clamp_safe, constrain_shift_line, constrain_shift_rect, fit_window_for_image,
     hit_test_crop_handle, hit_test_window,
 };
-pub use interaction::{DragState, EditorSession, PointerEventResult, tool_edits_shapes};
+pub use interaction::{
+    DragState, EditorSession, PointerEventResult, annotation_matches_shape_tool, tool_edits_shapes,
+};
 pub use ocr::{OcrDocument, OcrWord, parse_tesseract_tsv, sample_ocr_document};
 pub use pixel_ops::{
     RectI, RgbaBuffer, box_blur_region, crop_rgba, format_hex, freeform_mask_crop,
