@@ -671,7 +671,7 @@ impl EditorWindow {
         hint_lbl.set_margin_end(16);
 
         let zoom_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        let zoom_out = icon_button(Icon::Minus, "Zoom out (Ctrl+scroll)");
+        let zoom_out = icon_button(Icon::Minus, "Zoom out (Pinch or Ctrl+scroll)");
         zoom_out.add_css_class("sv-btn");
         zoom_out.add_css_class("small");
         let zoom_btn = gtk::Button::with_label("100%");
@@ -679,7 +679,7 @@ impl EditorWindow {
         zoom_btn.add_css_class("small");
         zoom_btn.add_css_class("text");
         zoom_btn.set_tooltip_text(Some("Switch between filling the window and true size (Ctrl+0)"));
-        let zoom_in = icon_button(Icon::Plus, "Zoom in (Ctrl+scroll)");
+        let zoom_in = icon_button(Icon::Plus, "Zoom in (Pinch or Ctrl+scroll)");
         zoom_in.add_css_class("sv-btn");
         zoom_in.add_css_class("small");
         zoom_box.append(&zoom_out);
@@ -4242,7 +4242,7 @@ fn build_settings_popover(
         ("Undo / redo", "Ctrl+Z / Ctrl+Y"),
         ("Copy / save", "Ctrl+C / Ctrl+S"),
         ("Crop", "Ctrl+R"),
-        ("Zoom", "Ctrl+scroll"),
+        ("Zoom", "Pinch or Ctrl+scroll"),
         ("Straight lines, squares", "hold Shift"),
     ]
     .into_iter()

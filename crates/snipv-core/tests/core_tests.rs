@@ -542,4 +542,21 @@ fn lanczos3_downscale_preserves_solid_colors_sharp_edges_and_alpha() {
             assert_eq!(p[2], 0, "unexpected dark/blue bleed at x={x}: {p:?}");
         }
     }
+
+    // Dark-mode 1px light stroke downscaled 2:1 in linear light preserves stroke luminance
+    // (brighter than broken sRGB averaging ~180 vs ~128) and avoids halo ringing on background.
+    let mut stroke = RgbaBuffer::new_empty(100, 20);
+    for y in 0..20 {
+        for x in 0..100 {
+            stroke.set_pixel(x, y, [24, 24, 24, 255]);
+        }
+        stroke.set_pixel(50, y, [245, 245, 245, 255]);
+    }
+    let stroke_down = resample_rgba_lanczos3(&stroke, 50, 10).unwrap();
+    assert_eq!(stroke_down.pixel(10, 5), [24, 24, 24, 255]);
+    let stroke_peak = (0..50).map(|x| stroke_down.pixel(x, 5)[0]).max().unwrap();
+    assert!(
+        stroke_peak >= 140,
+        "linear-light stroke peak too dim/muddy: {stroke_peak}"
+    );
 }

@@ -371,18 +371,41 @@ pub fn format_hex(r: u8, g: u8, b: u8) -> String {
 }
 
 #[inline]
-fn lanczos3_weight(dist: f64, inv_radius: f64) -> f64 {
-    let ax = dist.abs();
-    if ax < 1e-9 {
-        return 1.0;
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let s = v as f32 * (1.0 / 255.0);
+    if s <= 0.04045 {
+        s * (1.0 / 12.92)
+    } else {
+        ((s + 0.055) * (1.0 / 1.055)).powf(2.4)
     }
-    let t = ax * 3.0 * inv_radius;
-    if t >= 3.0 {
+}
+
+#[inline]
+fn linear_to_srgb_u8(lin: f32) -> u8 {
+    let l = lin.clamp(0.0, 1.0);
+    let s = if l <= 0.003_130_8 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Mitchell-Netravali cubic filter (`B = 1/3, C = 1/3`): crisp downscaled text without
+/// Lanczos-3 dark/bright halo ringing.
+#[inline]
+fn mitchell_weight(dist: f64, inv_radius: f64) -> f64 {
+    let t = dist.abs() * 2.0 * inv_radius;
+    if t >= 2.0 {
         return 0.0;
     }
-    let pi_t = std::f64::consts::PI * t;
-    let pi_t_3 = pi_t / 3.0;
-    (pi_t.sin() / pi_t) * (pi_t_3.sin() / pi_t_3)
+    let t2 = t * t;
+    let t3 = t2 * t;
+    if t < 1.0 {
+        (7.0 * t3 - 12.0 * t2 + (16.0 / 3.0)) / 6.0
+    } else {
+        ((-7.0 / 3.0) * t3 + 12.0 * t2 - 20.0 * t + (32.0 / 3.0)) / 6.0
+    }
 }
 
 struct ResampleTap {
@@ -390,9 +413,9 @@ struct ResampleTap {
     weights: Vec<f32>,
 }
 
-fn build_lanczos3_taps(src_len: usize, dst_len: usize) -> Vec<ResampleTap> {
+fn build_mitchell_taps(src_len: usize, dst_len: usize) -> Vec<ResampleTap> {
     let scale = (dst_len as f64 / src_len as f64).min(1.0);
-    let radius = (3.0 / scale).min(32.0);
+    let radius = (2.0 / scale).min(32.0);
     let inv_radius = 1.0 / radius;
     let ratio = src_len as f64 / dst_len as f64;
     let max_idx = (src_len - 1) as isize;
@@ -408,7 +431,7 @@ fn build_lanczos3_taps(src_len: usize, dst_len: usize) -> Vec<ResampleTap> {
         let mut raw = Vec::with_capacity((end - start + 1) as usize);
         let mut sum = 0.0f64;
         for i in start..=end {
-            let w = lanczos3_weight(i as f64 - center, inv_radius);
+            let w = mitchell_weight(i as f64 - center, inv_radius);
             raw.push(w);
             sum += w;
         }
@@ -429,8 +452,8 @@ fn build_lanczos3_taps(src_len: usize, dst_len: usize) -> Vec<ResampleTap> {
     taps
 }
 
-/// Resamples `src` to `dst_w × dst_h` using separable premultiplied-alpha Lanczos-3 filtering
-/// for sharp downscaled display without GPU trilinear mipmap muddiness or dark alpha fringes.
+/// Resamples `src` to `dst_w × dst_h` using separable linear-light premultiplied
+/// Mitchell-Netravali (`B = 1/3, C = 1/3`) filtering for crisp text without halo ringing.
 pub fn resample_rgba_lanczos3(src: &RgbaBuffer, dst_w: u32, dst_h: u32) -> Option<RgbaBuffer> {
     if src.is_empty() || dst_w == 0 || dst_h == 0 {
         return None;
@@ -458,10 +481,10 @@ pub fn resample_rgba_lanczos3(src: &RgbaBuffer, dst_w: u32, dst_h: u32) -> Optio
     let dw = dst_w as usize;
     let dh = dst_h as usize;
 
-    let x_taps = build_lanczos3_taps(sw, dw);
-    let y_taps = build_lanczos3_taps(sh, dh);
+    let x_taps = build_mitchell_taps(sw, dw);
+    let y_taps = build_mitchell_taps(sh, dh);
 
-    // Horizontal pass -> premultiplied [r*a, g*a, b*a, a] in f32 (a in 0..=1, rgb*a in 0..=255).
+    // Horizontal pass -> linear premultiplied [r_lin*a, g_lin*a, b_lin*a, a] in f32.
     let mut horiz = vec![[0.0f32; 4]; dw * sh];
     for y in 0..sh {
         let src_row = y * sw * 4;
@@ -471,16 +494,17 @@ pub fn resample_rgba_lanczos3(src: &RgbaBuffer, dst_w: u32, dst_h: u32) -> Optio
             for (k, &w) in tap.weights.iter().enumerate() {
                 let s_off = src_row + (tap.start + k) * 4;
                 let a = src.data[s_off + 3] as f32 * (1.0 / 255.0);
-                acc[0] += src.data[s_off] as f32 * a * w;
-                acc[1] += src.data[s_off + 1] as f32 * a * w;
-                acc[2] += src.data[s_off + 2] as f32 * a * w;
-                acc[3] += a * w;
+                let aw = a * w;
+                acc[0] += srgb_u8_to_linear(src.data[s_off]) * aw;
+                acc[1] += srgb_u8_to_linear(src.data[s_off + 1]) * aw;
+                acc[2] += srgb_u8_to_linear(src.data[s_off + 2]) * aw;
+                acc[3] += aw;
             }
             horiz[dst_row + dx] = acc;
         }
     }
 
-    // Vertical pass -> un-premultiplied RGBA8.
+    // Vertical pass -> un-premultiplied linear -> sRGB RGBA8.
     let mut out_data = vec![0u8; dst_len];
     for (dy, tap) in y_taps.iter().enumerate() {
         let out_row = dy * dw * 4;
@@ -499,9 +523,9 @@ pub fn resample_rgba_lanczos3(src: &RgbaBuffer, dst_w: u32, dst_h: u32) -> Optio
                 out_data[dst_off..dst_off + 4].fill(0);
             } else {
                 let inv_a = 1.0 / a;
-                out_data[dst_off] = (acc[0] * inv_a).round().clamp(0.0, 255.0) as u8;
-                out_data[dst_off + 1] = (acc[1] * inv_a).round().clamp(0.0, 255.0) as u8;
-                out_data[dst_off + 2] = (acc[2] * inv_a).round().clamp(0.0, 255.0) as u8;
+                out_data[dst_off] = linear_to_srgb_u8(acc[0] * inv_a);
+                out_data[dst_off + 1] = linear_to_srgb_u8(acc[1] * inv_a);
+                out_data[dst_off + 2] = linear_to_srgb_u8(acc[2] * inv_a);
                 out_data[dst_off + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }

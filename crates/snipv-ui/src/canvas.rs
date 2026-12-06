@@ -92,12 +92,20 @@ mod imp {
                 .and_then(|n| n.surface())
                 .map(|surf| surf.scale())
                 .unwrap_or(1.0);
+            let surf_origin = obj
+                .native()
+                .and_then(|native| {
+                    let (tx, ty) = native.surface_transform();
+                    obj.compute_point(&native, &graphene::Point::zero())
+                        .map(|p| (p.x() as f64 + tx, p.y() as f64 + ty))
+                })
+                .unwrap_or((0.0, 0.0));
             if let Ok(mut s) = st.try_borrow_mut() {
                 s.device_scale = ds;
             }
             let pending = {
                 let s = st.borrow();
-                snapshot_canvas(snapshot, &s, w, h)
+                snapshot_canvas(snapshot, &s, w, h, surf_origin)
             };
             if let Some((key, baked)) = pending {
                 obj.schedule_lanczos(key, baked, st);
@@ -616,6 +624,42 @@ impl CanvasState {
         self.pending_text_pt = None;
     }
 
+    pub fn clamp_pan(&mut self, widget_w: f64, widget_h: f64) {
+        let saved = self.pan;
+        self.pan = (0.0, 0.0);
+        let vp = self.viewport(widget_w, widget_h);
+        let draw_w = vp.img_w * vp.scale;
+        let draw_h = vp.img_h * vp.scale;
+        let px = if draw_w <= widget_w {
+            0.0
+        } else {
+            let max_px = (draw_w - widget_w) * 0.5;
+            saved.0.clamp(-max_px, max_px)
+        };
+        let py = if draw_h <= widget_h {
+            0.0
+        } else {
+            let max_py = (draw_h - widget_h) * 0.5;
+            saved.1.clamp(-max_py, max_py)
+        };
+        self.pan = (px, py);
+    }
+
+    pub fn set_zoom_around(
+        &mut self,
+        target_zoom: f64,
+        focal_widget: (f64, f64),
+        widget_w: f64,
+        widget_h: f64,
+    ) {
+        let img_pt = self.viewport(widget_w, widget_h).widget_to_image(focal_widget);
+        self.zoom = target_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.pan = (0.0, 0.0);
+        let (wx_now, wy_now) = self.viewport(widget_w, widget_h).image_to_widget(img_pt);
+        self.pan = (focal_widget.0 - wx_now, focal_widget.1 - wy_now);
+        self.clamp_pan(widget_w, widget_h);
+    }
+
     pub fn is_drawing(&self) -> bool {
         self.session.is_interacting() || !matches!(self.text_drag, TextBoxDrag::None)
     }
@@ -1019,12 +1063,15 @@ impl EditorCanvas {
         };
 
         // Motion tracking (shape, text layer & crop cursors + separate hover_widget for pen/loupe)
+        let last_pointer_widget: Rc<RefCell<Option<(f64, f64)>>> = Rc::new(RefCell::new(None));
         let motion = gtk::EventControllerMotion::new();
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
             let shw = Rc::clone(&sync_hover_widget);
+            let lpw = Rc::clone(&last_pointer_widget);
             motion.connect_motion(move |_, x, y| {
+                *lpw.borrow_mut() = Some((x, y));
                 let (cursor_name, need_canvas_redraw) = {
                     let mut s = st.borrow_mut();
                     let vp = viewport_for(&s, &da_ref);
@@ -1151,7 +1198,9 @@ impl EditorCanvas {
             let da_ref = da.clone();
             let hw = hover_widget.clone();
             let hs = Rc::clone(&hover_state);
+            let lpw = Rc::clone(&last_pointer_widget);
             motion.connect_leave(move |_| {
+                *lpw.borrow_mut() = None;
                 let need_redraw = {
                     let mut s = st.borrow_mut();
                     s.hover_img_pt = None;
@@ -1844,28 +1893,43 @@ impl EditorCanvas {
             let da_ref = da.clone();
             pan_drag.connect_drag_update(move |_, dx, dy| {
                 let orig = *ps.borrow();
-                st.borrow_mut().pan = (orig.0 + dx, orig.1 + dy);
+                let w = da_ref.width().max(1) as f64;
+                let h = da_ref.height().max(1) as f64;
+                let mut s = st.borrow_mut();
+                s.pan = (orig.0 + dx, orig.1 + dy);
+                s.clamp_pan(w, h);
+                drop(s);
                 da_ref.queue_draw();
             });
         }
         da.add_controller(pan_drag);
 
-        // Ctrl+Scroll zoom & plain scroll pan
+        // Ctrl+Scroll zoom & plain scroll pan (handles discrete mouse wheel AND continuous touchpad pixels)
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
             let cb = callbacks.clone();
-            scroll.connect_scroll(move |ctrl, _dx, dy| {
+            let lpw = Rc::clone(&last_pointer_widget);
+            scroll.connect_scroll(move |ctrl, dx, dy| {
                 let mods = ctrl.current_event_state();
+                let unit = ctrl.unit();
+                let w = da_ref.width().max(1) as f64;
+                let h = da_ref.height().max(1) as f64;
                 if mods.contains(gdk::ModifierType::CONTROL_MASK) {
+                    if dy.abs() < 1e-6 {
+                        return glib::Propagation::Stop;
+                    }
+                    let factor = if unit == gdk::ScrollUnit::Surface {
+                        (-dy / 140.0).exp().clamp(0.75, 1.35)
+                    } else {
+                        1.15_f64.powf(-dy).clamp(0.5, 2.0)
+                    };
+                    let focal = (*lpw.borrow()).unwrap_or((w * 0.5, h * 0.5));
                     {
                         let mut s = st.borrow_mut();
-                        let factor = if dy < 0.0 { 1.12 } else { 1.0 / 1.12 };
-                        s.zoom = (s.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-                        if s.zoom <= 1.0 {
-                            s.pan = (0.0, 0.0);
-                        }
+                        let next_z = s.zoom * factor;
+                        s.set_zoom_around(next_z, focal, w, h);
                     }
                     da_ref.queue_draw();
                     (cb.on_state_changed)(false);
@@ -1874,13 +1938,19 @@ impl EditorCanvas {
                 let pan_moved = {
                     let mut s = st.borrow_mut();
                     if s.zoom > 1.0 {
-                        let step = 48.0;
-                        if mods.contains(gdk::ModifierType::SHIFT_MASK) {
-                            s.pan.0 -= dy * step;
+                        if unit == gdk::ScrollUnit::Surface {
+                            s.pan.0 -= dx;
+                            s.pan.1 -= dy;
                         } else {
-                            s.pan.0 -= _dx * step;
-                            s.pan.1 -= dy * step;
+                            let step = 48.0;
+                            if mods.contains(gdk::ModifierType::SHIFT_MASK) {
+                                s.pan.0 -= dy * step;
+                            } else {
+                                s.pan.0 -= dx * step;
+                                s.pan.1 -= dy * step;
+                            }
                         }
+                        s.clamp_pan(w, h);
                         true
                     } else {
                         false
@@ -1894,6 +1964,67 @@ impl EditorCanvas {
             });
         }
         da.add_controller(scroll);
+
+        // Two-finger touchpad / touchscreen pinch-to-zoom anchored at pinch center
+        let pinch_anchor: Rc<RefCell<Option<(f64, (f64, f64), (f64, f64))>>> =
+            Rc::new(RefCell::new(None));
+        let zoom_gesture = gtk::GestureZoom::new();
+        {
+            let st = Rc::clone(&state);
+            let da_ref = da.clone();
+            let pa = Rc::clone(&pinch_anchor);
+            let lpw = Rc::clone(&last_pointer_widget);
+            zoom_gesture.connect_begin(move |g, _| {
+                let s = st.borrow();
+                if s.is_drawing() {
+                    return;
+                }
+                let w = da_ref.width().max(1) as f64;
+                let h = da_ref.height().max(1) as f64;
+                let focal = g
+                    .bounding_box_center()
+                    .or_else(|| *lpw.borrow())
+                    .unwrap_or((w * 0.5, h * 0.5));
+                *pa.borrow_mut() = Some((s.zoom, s.pan, focal));
+            });
+        }
+        {
+            let st = Rc::clone(&state);
+            let da_ref = da.clone();
+            let cb = callbacks.clone();
+            let pa = Rc::clone(&pinch_anchor);
+            zoom_gesture.connect_scale_changed(move |_, scale| {
+                if !scale.is_finite() || scale <= 0.0 {
+                    return;
+                }
+                let Some((z0, p0, focal)) = *pa.borrow() else {
+                    return;
+                };
+                let w = da_ref.width().max(1) as f64;
+                let h = da_ref.height().max(1) as f64;
+                {
+                    let mut s = st.borrow_mut();
+                    s.zoom = z0;
+                    s.pan = p0;
+                    s.set_zoom_around(z0 * scale, focal, w, h);
+                }
+                da_ref.queue_draw();
+                (cb.on_state_changed)(false);
+            });
+        }
+        {
+            let pa = Rc::clone(&pinch_anchor);
+            zoom_gesture.connect_end(move |_, _| {
+                *pa.borrow_mut() = None;
+            });
+        }
+        {
+            let pa = Rc::clone(&pinch_anchor);
+            zoom_gesture.connect_cancel(move |_, _| {
+                *pa.borrow_mut() = None;
+            });
+        }
+        da.add_controller(zoom_gesture);
 
         canvas
     }
@@ -2008,12 +2139,12 @@ impl EditorCanvas {
     }
 
     pub fn zoom_by(&self, factor: f64) {
+        let w = self.da.width().max(1) as f64;
+        let h = self.da.height().max(1) as f64;
         {
             let mut s = self.state.borrow_mut();
-            s.zoom = (s.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-            if s.zoom <= 1.0 {
-                s.pan = (0.0, 0.0);
-            }
+            let next_z = s.zoom * factor;
+            s.set_zoom_around(next_z, (w * 0.5, h * 0.5), w, h);
         }
         self.da.queue_draw();
     }
@@ -2342,23 +2473,36 @@ fn tight_img_widget_rect(
     ))
 }
 
+pub(crate) fn snap_rect_to_surface_pixels(
+    ix: f64,
+    iy: f64,
+    iw: f64,
+    ih: f64,
+    ds: f64,
+    surf_origin: (f64, f64),
+) -> (f64, f64, f64, f64, u32, u32) {
+    let ds = ds.max(0.25);
+    let snapped_ix = ((surf_origin.0 + ix) * ds).round() / ds - surf_origin.0;
+    let snapped_iy = ((surf_origin.1 + iy) * ds).round() / ds - surf_origin.1;
+    let dev_w = (iw * ds).round().clamp(1.0, 16384.0) as u32;
+    let dev_h = (ih * ds).round().clamp(1.0, 16384.0) as u32;
+    let snapped_iw = dev_w as f64 / ds;
+    let snapped_ih = dev_h as f64 / ds;
+    (snapped_ix, snapped_iy, snapped_iw, snapped_ih, dev_w, dev_h)
+}
+
 fn snapshot_canvas(
     snapshot: &gtk::Snapshot,
     s: &CanvasState,
     widget_w: f64,
     widget_h: f64,
+    surf_origin: (f64, f64),
 ) -> Option<(ScaledBaseKey, Rc<RgbaBuffer>)> {
     let vp = s.viewport(widget_w, widget_h);
     let (ix, iy, iw, ih) = vp.image_rect_on_widget();
     let ds = s.device_scale.max(0.25);
-    let px0 = (ix * ds).round();
-    let py0 = (iy * ds).round();
-    let dev_w = (iw * ds).round().clamp(1.0, 16384.0) as u32;
-    let dev_h = (ih * ds).round().clamp(1.0, 16384.0) as u32;
-    let snapped_ix = px0 / ds;
-    let snapped_iy = py0 / ds;
-    let snapped_iw = dev_w as f64 / ds;
-    let snapped_ih = dev_h as f64 / ds;
+    let (snapped_ix, snapped_iy, snapped_iw, snapped_ih, dev_w, dev_h) =
+        snap_rect_to_surface_pixels(ix, iy, iw, ih, ds, surf_origin);
     let img_rect = graphene::Rect::new(
         snapped_ix as f32,
         snapped_iy as f32,
@@ -2414,9 +2558,7 @@ fn snapshot_canvas(
         None
     };
 
-    let patch_filter = if is_exact_native || phys_scale >= 2.0 {
-        gsk::ScalingFilter::Nearest
-    } else if phys_scale >= 0.55 {
+    let patch_filter = if phys_scale >= 0.55 {
         gsk::ScalingFilter::Linear
     } else {
         gsk::ScalingFilter::Trilinear
@@ -2449,9 +2591,9 @@ fn snapshot_canvas(
     let append_base_and_layers = |snap: &gtk::Snapshot| {
         let append_photo_and_drag_patch = |sp: &gtk::Snapshot| {
             if is_exact_native {
-                sp.append_scaled_texture(&baked_tex, gsk::ScalingFilter::Nearest, &img_rect);
+                sp.append_scaled_texture(&baked_tex, gsk::ScalingFilter::Linear, &img_rect);
             } else if let Some(ref sharp_tex) = cached_scaled_tex {
-                sp.append_scaled_texture(sharp_tex, gsk::ScalingFilter::Nearest, &img_rect);
+                sp.append_scaled_texture(sharp_tex, gsk::ScalingFilter::Linear, &img_rect);
             } else {
                 sp.append_scaled_texture(&baked_tex, patch_filter, &img_rect);
             }
@@ -2511,27 +2653,17 @@ fn snapshot_canvas(
         };
 
         if let Some(hl) = &hl_tex {
-            let hl_filter = if hl.width() as u32 == dev_w && hl.height() as u32 == dev_h {
-                gsk::ScalingFilter::Nearest
-            } else {
-                gsk::ScalingFilter::Linear
-            };
             snap.push_blend(gsk::BlendMode::Multiply);
             append_photo_and_drag_patch(snap);
             snap.pop();
-            snap.append_scaled_texture(hl, hl_filter, &img_rect);
+            snap.append_scaled_texture(hl, gsk::ScalingFilter::Linear, &img_rect);
             snap.pop();
         } else {
             append_photo_and_drag_patch(snap);
         }
 
         if let Some(ink) = &ink_tex {
-            let ink_filter = if ink.width() as u32 == dev_w && ink.height() as u32 == dev_h {
-                gsk::ScalingFilter::Nearest
-            } else {
-                gsk::ScalingFilter::Linear
-            };
-            snap.append_scaled_texture(ink, ink_filter, &img_rect);
+            snap.append_scaled_texture(ink, gsk::ScalingFilter::Linear, &img_rect);
         }
     };
 
@@ -2550,7 +2682,7 @@ fn snapshot_canvas(
                 (snapped_ix, snapped_iy, snapped_iw, snapped_ih),
             ) {
                 let cr = snapshot.append_cairo(&crect);
-                cr.translate(ix, iy);
+                cr.translate(snapped_ix, snapped_iy);
                 cr.scale(vp.scale, vp.scale);
                 paint_highlighter_mask(&cr, points, *color, *width);
             }
@@ -2567,7 +2699,7 @@ fn snapshot_canvas(
                     (snapped_ix, snapped_iy, snapped_iw, snapped_ih),
                 ) {
                     let cr = snapshot.append_cairo(&crect);
-                    cr.translate(ix, iy);
+                    cr.translate(snapped_ix, snapped_iy);
                     cr.scale(vp.scale, vp.scale);
                     let _ = paint_annotation(&cr, prev, false, Some(&baked));
                 }
@@ -2584,7 +2716,7 @@ fn snapshot_canvas(
             (snapped_ix, snapped_iy, snapped_iw, snapped_ih),
         ) {
             let cr = snapshot.append_cairo(&crect);
-            cr.translate(ix, iy);
+            cr.translate(snapped_ix, snapped_iy);
             cr.scale(vp.scale, vp.scale);
             draw_live_text_overlay(&cr, edit, vp.scale);
         }
@@ -2592,7 +2724,7 @@ fn snapshot_canvas(
 
     if let Some(ocr) = &s.ocr {
         let cr = snapshot.append_cairo(&img_rect);
-        cr.translate(ix, iy);
+        cr.translate(snapped_ix, snapped_iy);
         cr.scale(vp.scale, vp.scale);
         paint_ocr_overlay(&cr, ocr, vp.scale);
     }
@@ -3414,5 +3546,39 @@ mod perf_tests {
         // Offset is snapped to the 1.25 physical pixel grid.
         assert!(((vp.offset_x * 1.25) - (vp.offset_x * 1.25).round()).abs() < 1e-9);
         assert!(((vp.offset_y * 1.25) - (vp.offset_y * 1.25).round()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn surface_pixel_snap_aligns_nonzero_fractional_origin() {
+        for &(ds, ox, oy) in &[(1.25, 0.0, 41.0), (1.5, 11.5, 43.25), (1.25, 13.3, 57.7)] {
+            let (six, siy, _siw, _sih, dw, dh) =
+                snap_rect_to_surface_pixels(23.2, 19.6, 600.0 / ds, 400.0 / ds, ds, (ox, oy));
+            let px = (ox + six) * ds;
+            let py = (oy + siy) * ds;
+            assert!((px - px.round()).abs() < 1e-9, "unaligned surface x: {px}");
+            assert!((py - py.round()).abs() < 1e-9, "unaligned surface y: {py}");
+            assert_eq!((dw, dh), (600, 400));
+        }
+    }
+
+    #[test]
+    fn zoom_around_focal_point_keeps_image_spot_under_pointer_and_clamps_pan() {
+        let img = RgbaBuffer::new_empty(1600, 900);
+        let mut state = CanvasState::new(SnipDocument::new(img));
+        state.device_scale = 1.25;
+        let (w, h) = (1000.0, 600.0);
+        let focal = (320.0, 210.0);
+        let before_img = state.viewport(w, h).widget_to_image(focal);
+
+        state.set_zoom_around(2.5, focal, w, h);
+        let after_widget = state.viewport(w, h).image_to_widget(before_img);
+        assert!(
+            (after_widget.0 - focal.0).abs() < 2.0 && (after_widget.1 - focal.1).abs() < 2.0,
+            "focal drifted: before={focal:?} after={after_widget:?}"
+        );
+
+        // Zooming back out to <= 1.0 centers and clamps pan to zero.
+        state.set_zoom_around(1.0, focal, w, h);
+        assert_eq!(state.pan, (0.0, 0.0));
     }
 }
