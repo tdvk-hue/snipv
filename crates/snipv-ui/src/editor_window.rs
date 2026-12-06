@@ -62,7 +62,7 @@ fn tool_hint(tool: ToolKind) -> &'static str {
         ToolKind::Rectangle => "Drag to draw a box · hold Shift for a square",
         ToolKind::Ellipse => "Drag to draw an oval · hold Shift for a circle",
         ToolKind::StepNumber => "Click to place numbered steps: 1, 2, 3 …",
-        ToolKind::Text => "Click anywhere to type · Enter to finish · Shift+Enter for new line",
+        ToolKind::Text => "Click to type · Drag border to move · Drag corners to resize · Click outside when done",
         ToolKind::Blur => "Drag over anything you want to hide",
         ToolKind::Pixelate => "Drag over anything you want to hide",
         ToolKind::Eraser => "Click or drag over something you added to remove it",
@@ -2342,9 +2342,13 @@ fn text_controls(
 
     let (cur_size, cur_pill) = {
         let s = canvas.state.borrow();
-        (s.session.font_size.clamp(12.0, 72.0), s.session.text_pill_bg)
+        let (f, p) = match &s.active_text {
+            Some(edit) => (edit.font_size, edit.pill_bg),
+            None => (s.session.font_size, s.session.text_pill_bg),
+        };
+        (f.clamp(12.0, 96.0), p)
     };
-    let size_adj = gtk::Adjustment::new(cur_size, 12.0, 72.0, 2.0, 4.0, 0.0);
+    let size_adj = gtk::Adjustment::new(cur_size, 12.0, 96.0, 2.0, 4.0, 0.0);
     let size_head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let size_lbl = eyebrow("Text size");
     size_lbl.set_hexpand(true);
@@ -2354,6 +2358,8 @@ fn text_controls(
     size_head.append(&size_val);
     vbox.append(&size_head);
 
+    let syncing = Rc::new(Cell::new(false));
+
     let scale = gtk::Scale::new(gtk::Orientation::Horizontal, Some(&size_adj));
     scale.set_draw_value(false);
     scale.set_size_request(232, -1);
@@ -2361,9 +2367,13 @@ fn text_controls(
         let c_ref = Rc::clone(canvas);
         let s_ref = Rc::clone(settings);
         let sv = size_val.clone();
+        let syn = Rc::clone(&syncing);
         size_adj.connect_value_changed(move |adj| {
             let v = adj.value().round();
             sv.set_text(&format!("{} px", v as i32));
+            if syn.get() {
+                return;
+            }
             c_ref.state.borrow_mut().session.font_size = v;
             {
                 let mut s = s_ref.borrow_mut();
@@ -2387,7 +2397,11 @@ fn text_controls(
     {
         let c_ref = Rc::clone(canvas);
         let s_ref = Rc::clone(settings);
+        let syn = Rc::clone(&syncing);
         pill_sw.connect_state_set(move |_, active| {
+            if syn.get() {
+                return glib::Propagation::Proceed;
+            }
             c_ref.state.borrow_mut().session.text_pill_bg = active;
             {
                 let mut s = s_ref.borrow_mut();
@@ -2396,6 +2410,28 @@ fn text_controls(
             }
             c_ref.update_active_text_style();
             glib::Propagation::Proceed
+        });
+    }
+    {
+        let c_ref = Rc::clone(canvas);
+        let adj = size_adj.clone();
+        let sv = size_val.clone();
+        let psw = pill_sw.clone();
+        let syn = Rc::clone(&syncing);
+        pop.connect_map(move |_| {
+            let (f, p) = {
+                let s = c_ref.state.borrow();
+                match &s.active_text {
+                    Some(edit) => (edit.font_size, edit.pill_bg),
+                    None => (s.session.font_size, s.session.text_pill_bg),
+                }
+            };
+            let clamped = f.clamp(12.0, 96.0).round();
+            syn.set(true);
+            adj.set_value(clamped);
+            sv.set_text(&format!("{} px", clamped as i32));
+            psw.set_active(p);
+            syn.set(false);
         });
     }
     pill_row.append(&pill_lbl);

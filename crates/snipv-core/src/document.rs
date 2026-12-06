@@ -271,6 +271,37 @@ impl SnipDocument {
         true
     }
 
+    /// Resizes and repositions a selected text layer as one undo step via `begin_move_selected`.
+    pub fn resize_selected_text(&mut self, new_pos: (f64, f64), new_font_size: f64) -> bool {
+        let Some(idx) = self.selected.filter(|i| *i < self.annotations.len()) else {
+            return false;
+        };
+        let Annotation::Text {
+            pos,
+            font_size,
+            ..
+        } = &self.annotations[idx]
+        else {
+            return false;
+        };
+        if (pos.0 - new_pos.0).abs() < 1e-6 && (pos.1 - new_pos.1).abs() < 1e-6 && (*font_size - new_font_size).abs() < 1e-6 {
+            return false;
+        }
+        match self.move_batch {
+            BatchUndo::Pending => {
+                self.move_batch = BatchUndo::Recorded;
+                self.push_undo();
+            }
+            BatchUndo::Inactive => self.push_undo(),
+            BatchUndo::Recorded => {}
+        }
+        if let Some(Annotation::Text { pos, font_size, .. }) = self.annotations.get_mut(idx) {
+            *pos = new_pos;
+            *font_size = new_font_size;
+        }
+        true
+    }
+
     /// Updates colour, thickness, and/or fill on the currently selected annotation as one undo step.
     pub fn update_selected_style(
         &mut self,
@@ -350,12 +381,29 @@ impl SnipDocument {
         new_font_size: f64,
         new_pill_bg: bool,
     ) -> bool {
+        let Some(Annotation::Text { pos, .. }) = self.annotations.get(idx) else {
+            return false;
+        };
+        let pos = *pos;
+        self.update_text_full(idx, pos, new_text, new_color, new_font_size, new_pill_bg)
+    }
+
+    /// Updates an existing text label's position, text and style in one undo step (deletes if empty).
+    pub fn update_text_full(
+        &mut self,
+        idx: usize,
+        new_pos: (f64, f64),
+        new_text: String,
+        new_color: Color,
+        new_font_size: f64,
+        new_pill_bg: bool,
+    ) -> bool {
         let Some(Annotation::Text {
+            pos,
             text,
             color,
             font_size,
             pill_bg,
-            ..
         }) = self.annotations.get(idx)
         else {
             return false;
@@ -363,10 +411,16 @@ impl SnipDocument {
         if new_text.trim().is_empty() {
             self.push_undo();
             self.annotations.remove(idx);
-            self.selected = None;
+            self.selected = match self.selected {
+                Some(s) if s == idx => None,
+                Some(s) if s > idx => Some(s - 1),
+                other => other,
+            };
             return true;
         }
-        if *text == new_text
+        if (pos.0 - new_pos.0).abs() < 1e-6
+            && (pos.1 - new_pos.1).abs() < 1e-6
+            && *text == new_text
             && *color == new_color
             && (*font_size - new_font_size).abs() < 1e-6
             && *pill_bg == new_pill_bg
@@ -375,13 +429,14 @@ impl SnipDocument {
         }
         self.push_undo();
         if let Some(Annotation::Text {
+            pos,
             text,
             color,
             font_size,
             pill_bg,
-            ..
         }) = self.annotations.get_mut(idx)
         {
+            *pos = new_pos;
             *text = new_text;
             *color = new_color;
             *font_size = new_font_size;

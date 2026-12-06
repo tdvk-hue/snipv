@@ -60,9 +60,10 @@ reasonably possible.
 - Clicking the active tool again opens its options (as in Windows).
 
 **Text labels**
-- Direct-on-canvas live typing (`canvas.rs`, `render.rs`): clicking the picture with the Text tool places a blinking Cairo caret directly on the canvas (no floating Entry box or OK/Cancel buttons), backed by an invisible `gtk::TextView` for keystrokes, IM/dead-key accents, copy/paste, and selection. `Shift+Enter` inserts a new line; `Enter` or clicking elsewhere commits cleanly without spawning another label on empty canvas; `Esc` cancels.
-- Text defaults to clean box-free bold ink with a subtle contrast shadow (`text_pill_bg = false`, `text_font_size = 24.0`). The arrow next to `T` opens `Text colour, size and style` with synced colour swatches, a `Text size` slider (`12–72 px`), and an optional `Background badge` toggle.
-- Text tool: clicking an existing label re-edits it in place (cursor at the end); clicking empty picture starts a new one, never stacking labels. Select tool: click selects/moves, double-click edits.
+- Active / dormant text layers (`canvas.rs`, `render.rs`): clicking empty canvas with the Text tool opens an active layer directly on the picture (thin accent-blue frame with a top move grip and 4 corner resize handles, blinking Cairo caret, invisible `gtk::TextView` for keystrokes/IM/paste). Dragging the border or top grip moves the layer in place; dragging any corner smoothly scales font size (`12–96 px`). Clicking inside sets the caret at the exact clicked character, dragging selects characters, double-click selects a word, triple-click selects all, and `Shift+Enter` adds a line.
+- Clicking outside the box or pressing `Enter` lays the layer dormant (commits text + position + style in one undo step and hides the frame completely); `Esc` cancels in-flight changes. Hovering a dormant layer shows a subtle dashed outline, and clicking it wakes the layer right back up into edit mode.
+- Text defaults to clean box-free bold ink with a subtle contrast shadow (`text_pill_bg = false`, `text_font_size = 24.0`). The arrow next to `T` opens `Text colour, size and style` (synced live with active text) for colour swatches, `Text size` (`12–96 px`), and an optional `Background badge` toggle.
+- Select tool: single-click selects a dormant layer (shows the resize frame + 4 corners to move/resize or `Delete`), double-click wakes it into active text editing.
 
 **Screen recording** (`recorder.rs`, `shell.rs`, bridge)
 - Win+Shift+R starts; Win+Shift+R again stops and saves. The same key, always.

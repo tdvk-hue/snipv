@@ -374,3 +374,49 @@ fn text_style_update_and_multiline_bounds() {
             if (*font_size - 24.0).abs() < 1e-6 && !*pill_bg
     ));
 }
+
+#[test]
+fn text_full_update_moves_resizes_and_undoes_in_one_step() {
+    let mut sess = EditorSession::new(blank_doc(500, 400));
+    sess.doc.push_annotation(Annotation::Text {
+        pos: (50.0, 80.0),
+        text: "hello".into(),
+        color: Color::rgb(0.9, 0.2, 0.2),
+        font_size: 24.0,
+        pill_bg: false,
+    });
+
+    let c2 = Color::rgb(0.2, 0.5, 0.9);
+    assert!(sess.doc.update_text_full(0, (140.0, 160.0), "hello world".into(), c2, 42.0, true));
+    assert!(!sess.doc.update_text_full(0, (140.0, 160.0), "hello world".into(), c2, 42.0, true));
+    assert!(matches!(
+        &sess.doc.annotations[0],
+        Annotation::Text { pos, text, color, font_size, pill_bg }
+            if (*pos == (140.0, 160.0)) && text == "hello world" && *color == c2 && (*font_size - 42.0).abs() < 1e-6 && *pill_bg
+    ));
+
+    // Resizing via Select corner uses one undo step via begin_move_selected/resize_selected_text.
+    assert!(sess.doc.begin_move_selected());
+    assert!(sess.doc.resize_selected_text((130.0, 150.0), 54.0));
+    assert!(sess.doc.resize_selected_text((120.0, 140.0), 60.0));
+    sess.doc.end_move_selected();
+    assert!(matches!(
+        &sess.doc.annotations[0],
+        Annotation::Text { pos, font_size, .. }
+            if *pos == (120.0, 140.0) && (*font_size - 60.0).abs() < 1e-6
+    ));
+
+    assert!(sess.doc.undo());
+    assert!(matches!(
+        &sess.doc.annotations[0],
+        Annotation::Text { pos, font_size, .. }
+            if *pos == (140.0, 160.0) && (*font_size - 42.0).abs() < 1e-6
+    ));
+
+    assert!(sess.doc.undo());
+    assert!(matches!(
+        &sess.doc.annotations[0],
+        Annotation::Text { pos, text, font_size, pill_bg, .. }
+            if *pos == (50.0, 80.0) && text == "hello" && (*font_size - 24.0).abs() < 1e-6 && !*pill_bg
+    ));
+}

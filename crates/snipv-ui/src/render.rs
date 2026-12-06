@@ -1,9 +1,13 @@
 use gtk::prelude::*;
 use gtk::{cairo, gdk, gdk_pixbuf, glib};
 use snipv_core::{
-    Annotation, Color, RgbaBuffer, SnipDocument, box_blur_region, pixelate_region,
+    Annotation, Color, RectF, RgbaBuffer, SnipDocument, box_blur_region, pixelate_region,
 };
 use std::path::Path;
+
+pub const TEXT_PAD_X: f64 = 10.0;
+pub const TEXT_PAD_Y: f64 = 6.0;
+pub const TEXT_LINE_RATIO: f64 = 1.32;
 
 /// Loads any PNG/JPEG file into a tightly packed RGBA8 buffer via GdkPixbuf.
 pub fn load_rgba_from_file(path: &Path) -> Result<RgbaBuffer, String> {
@@ -376,6 +380,142 @@ fn set_color(cr: &cairo::Context, c: Color) {
     cr.set_source_rgba(c.r, c.g, c.b, c.a);
 }
 
+/// Measures the visual bounding rectangle of a text layer using Cairo's real `Sans Bold` metrics.
+pub fn measure_text_box(
+    cr: &cairo::Context,
+    pos: (f64, f64),
+    text: &str,
+    font_size: f64,
+) -> RectF {
+    let _ = cr.save();
+    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(font_size);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let line_h = font_size * TEXT_LINE_RATIO;
+    let mut max_w = 0.0f64;
+    for l in &lines {
+        if let Ok(ext) = cr.text_extents(l) {
+            max_w = max_w.max(ext.x_advance());
+        }
+    }
+    let _ = cr.restore();
+    let content_w = if text.is_empty() {
+        (font_size * 2.2).max(48.0)
+    } else {
+        max_w.max(font_size * 0.8)
+    };
+    let content_h = (lines.len().max(1) as f64) * line_h;
+    RectF {
+        x: pos.0 - TEXT_PAD_X,
+        y: pos.1 - TEXT_PAD_Y,
+        w: content_w + TEXT_PAD_X * 2.0,
+        h: content_h + TEXT_PAD_Y * 2.0,
+    }
+}
+
+/// Measures a text layer's exact box outside a draw callback via a 1×1 scratch Cairo surface.
+pub fn measure_text_box_detached(pos: (f64, f64), text: &str, font_size: f64) -> RectF {
+    if let Ok(surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1) {
+        if let Ok(cr) = cairo::Context::new(&surf) {
+            return measure_text_box(&cr, pos, text, font_size);
+        }
+    }
+    let lines = text.split('\n').count().max(1) as f64;
+    let max_chars = text
+        .split('\n')
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(1) as f64;
+    let content_w = if text.is_empty() {
+        (font_size * 2.2).max(48.0)
+    } else {
+        (max_chars * font_size * 0.60).max(font_size * 0.8)
+    };
+    RectF {
+        x: pos.0 - TEXT_PAD_X,
+        y: pos.1 - TEXT_PAD_Y,
+        w: content_w + TEXT_PAD_X * 2.0,
+        h: lines * font_size * TEXT_LINE_RATIO + TEXT_PAD_Y * 2.0,
+    }
+}
+
+/// Finds the nearest character offset in `text` for an image-space click/drag point.
+pub fn text_char_index_at(
+    pos: (f64, f64),
+    text: &str,
+    font_size: f64,
+    img_pt: (f64, f64),
+) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let line_h = (font_size * TEXT_LINE_RATIO).max(1.0);
+    let line_idx = (((img_pt.1 - pos.1) / line_h).floor() as isize)
+        .clamp(0, lines.len().saturating_sub(1) as isize) as usize;
+
+    let mut line_start_char = 0usize;
+    for l in &lines[..line_idx] {
+        line_start_char += l.chars().count() + 1;
+    }
+    let target_line = lines[line_idx];
+    let target_chars: Vec<char> = target_line.chars().collect();
+    if target_chars.is_empty() {
+        return line_start_char;
+    }
+
+    if let Ok(surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1) {
+        if let Ok(cr) = cairo::Context::new(&surf) {
+            cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+            cr.set_font_size(font_size);
+            let mut best_k = 0usize;
+            let mut best_dist = f64::INFINITY;
+            let mut prefix = String::new();
+            for k in 0..=target_chars.len() {
+                if k > 0 {
+                    prefix.push(target_chars[k - 1]);
+                }
+                let adv = if k == 0 {
+                    0.0
+                } else {
+                    cr.text_extents(&prefix)
+                        .map(|e| e.x_advance())
+                        .unwrap_or((k as f64) * font_size * 0.56)
+                };
+                let d = (pos.0 + adv - img_pt.0).abs();
+                if d < best_dist {
+                    best_dist = d;
+                    best_k = k;
+                }
+            }
+            return line_start_char + best_k;
+        }
+    }
+
+    let approx = ((img_pt.0 - pos.0) / (font_size * 0.56)).round().max(0.0) as usize;
+    line_start_char + approx.min(target_chars.len())
+}
+
+/// Returns `(start, end)` character bounds of the word (or whitespace run) at `char_idx`.
+pub fn word_bounds_at(text: &str, char_idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = char_idx.min(chars.len() - 1);
+    let is_word = |c: char| !c.is_whitespace();
+    let target_kind = is_word(chars[idx]);
+    let mut start = idx;
+    while start > 0 && is_word(chars[start - 1]) == target_kind {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && is_word(chars[end]) == target_kind {
+        end += 1;
+    }
+    (start, end)
+}
+
 /// Renders text directly on the picture (or inside an optional badge if `pill_bg` is true).
 /// Shared between live on-canvas typing and committed `Annotation::Text` so there is zero jump.
 pub fn paint_text(
@@ -393,7 +533,7 @@ pub fn paint_text(
     cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
     cr.set_font_size(font_size);
     let lines: Vec<&str> = text.split('\n').collect();
-    let line_h = font_size * 1.32;
+    let line_h = font_size * TEXT_LINE_RATIO;
     let mut max_w = 0.0f64;
     for l in &lines {
         if let Ok(ext) = cr.text_extents(l) {
@@ -403,8 +543,8 @@ pub fn paint_text(
     let total_h = (lines.len().max(1) as f64) * line_h;
     let lum = 0.299 * color.r + 0.587 * color.g + 0.114 * color.b;
     if pill_bg {
-        let pad_x = 10.0;
-        let pad_y = 5.0;
+        let pad_x = TEXT_PAD_X;
+        let pad_y = TEXT_PAD_Y;
         let bg = if lum > 0.55 {
             Color::rgba(0.05, 0.07, 0.11, 0.78)
         } else {

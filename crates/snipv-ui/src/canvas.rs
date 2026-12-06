@@ -1,12 +1,13 @@
 use crate::render::{
-    BorderStyle, bake_redactions, paint_annotation, paint_border, paint_text,
-    rgba_to_cairo_surface, trace_rounded_rect,
+    BorderStyle, TEXT_PAD_X, TEXT_PAD_Y, bake_redactions, measure_text_box_detached,
+    paint_annotation, paint_border, paint_text, rgba_to_cairo_surface, text_char_index_at,
+    trace_rounded_rect, word_bounds_at,
 };
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use snipv_core::{
     Annotation, Color, CropHandle, EditorSession, OcrDocument, RectF, RectI, RgbaBuffer,
-    SnipDocument, ToolKind, ViewportTransform, box_blur_region, crop_rgba, format_hex,
+    SnipDocument, ToolKind, ViewportTransform, box_blur_region, clamp_safe, crop_rgba, format_hex,
     hit_test_crop_handle, pixelate_region, sample_pixel, tool_edits_shapes,
 };
 use std::cell::{Cell, RefCell};
@@ -58,6 +59,38 @@ pub struct ActiveTextEdit {
     pub caret_visible: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextBoxZone {
+    Outside,
+    Inside,
+    Border,
+    Corner(usize),
+}
+
+#[derive(Clone, Copy)]
+enum TextBoxDrag {
+    None,
+    Moving {
+        start_img_pt: (f64, f64),
+        start_pos: (f64, f64),
+    },
+    Resizing {
+        corner: usize,
+        start_frame: RectF,
+        start_font_size: f64,
+    },
+    Selecting {
+        anchor_char: usize,
+    },
+    SelectResizingText {
+        idx: usize,
+        corner: usize,
+        start_frame: RectF,
+        start_font_size: f64,
+        pushed_undo: bool,
+    },
+}
+
 pub struct CanvasState {
     pub session: EditorSession,
     pub zoom: f64,
@@ -66,6 +99,8 @@ pub struct CanvasState {
     pub border: Option<BorderStyle>,
     pub ocr: Option<OcrOverlayState>,
     pub active_text: Option<ActiveTextEdit>,
+    hovered_text_idx: Option<usize>,
+    text_drag: TextBoxDrag,
     /// Physical pixels per logical pixel (1.25 on a display scaled to 125 %).
     pub device_scale: f64,
     /// Screenshot with blur/pixelate applied, kept between redraws so drawing stays smooth
@@ -110,6 +145,8 @@ impl CanvasState {
             border: None,
             ocr: None,
             active_text: None,
+            hovered_text_idx: None,
+            text_drag: TextBoxDrag::None,
             device_scale: 1.0,
             bake_cache: RefCell::new(None),
         }
@@ -366,7 +403,12 @@ impl EditorCanvas {
             let cb = callbacks.clone();
             Rc::new(move || {
                 sb();
-                let edit = st.borrow_mut().active_text.take();
+                let edit = {
+                    let mut s = st.borrow_mut();
+                    s.text_drag = TextBoxDrag::None;
+                    s.hovered_text_idx = None;
+                    s.active_text.take()
+                };
                 sup.set(true);
                 tb_ref.set_text("");
                 sup.set(false);
@@ -391,8 +433,9 @@ impl EditorCanvas {
                                 true
                             }
                         }
-                        TextEditTarget::Edit(idx) => s.session.doc.update_text_with_style(
+                        TextEditTarget::Edit(idx) => s.session.doc.update_text_full(
                             idx,
+                            edit.pos,
                             edit.text,
                             edit.color,
                             edit.font_size,
@@ -430,7 +473,11 @@ impl EditorCanvas {
                 }
                 if key == gdk::Key::Escape {
                     sb();
-                    st.borrow_mut().active_text = None;
+                    {
+                        let mut s = st.borrow_mut();
+                        s.active_text = None;
+                        s.text_drag = TextBoxDrag::None;
+                    }
                     sup.set(true);
                     tb_ref.set_text("");
                     sup.set(false);
@@ -473,7 +520,7 @@ impl EditorCanvas {
             da.connect_resize(move |_, _, _| (cb.on_state_changed)(false));
         }
 
-        // Motion tracking (for ColorPicker loupe, pen tip, shape & crop cursor hints)
+        // Motion tracking (for ColorPicker loupe, pen tip, shape, text layer & crop cursor hints)
         let motion = gtk::EventControllerMotion::new();
         {
             let st = Rc::clone(&state);
@@ -485,31 +532,104 @@ impl EditorCanvas {
                     let img_pt = vp.widget_to_image((x, y));
                     s.hover_img_pt = Some(img_pt);
 
-                    if s.session.tool == ToolKind::Crop {
-                        let cursor = s.session.crop_rect.map(|crop| {
+                    let prev_hover = s.hovered_text_idx;
+                    let mut next_hover = None;
+
+                    let cursor = if !matches!(s.text_drag, TextBoxDrag::None) {
+                        None
+                    } else if let Some(edit) = &s.active_text {
+                        let frame = measure_text_box_detached(edit.pos, &edit.text, edit.font_size);
+                        let zone = hit_text_frame(frame, img_pt, vp.scale);
+                        Some(match zone {
+                            TextBoxZone::Outside => {
+                                if let Some(idx) = hit_dormant_text(
+                                    &s.session.doc.annotations,
+                                    img_pt,
+                                    4.0 / vp.scale,
+                                ) {
+                                    if !matches!(edit.target, TextEditTarget::Edit(ei) if ei == idx)
+                                    {
+                                        next_hover = Some(idx);
+                                    }
+                                }
+                                if next_hover.is_some() {
+                                    "text"
+                                } else {
+                                    "default"
+                                }
+                            }
+                            _ => cursor_for_text_zone(zone, "text"),
+                        })
+                    } else if s.ocr.is_some() {
+                        None
+                    } else if s.session.tool == ToolKind::Crop {
+                        s.session.crop_rect.map(|crop| {
                             let h = hit_test_crop_handle(crop, img_pt, 10.0 / vp.scale);
                             cursor_for_handle(h)
-                        });
-                        (cursor, false)
+                        })
                     } else if matches!(
                         s.session.tool,
                         ToolKind::ColorPicker | ToolKind::Pen | ToolKind::Highlighter
                     ) {
-                        (None, true)
+                        None
+                    } else if s.session.tool == ToolKind::Text {
+                        next_hover =
+                            hit_dormant_text(&s.session.doc.annotations, img_pt, 4.0 / vp.scale);
+                        Some("text")
+                    } else if s.session.tool == ToolKind::Select {
+                        let corner_cursor = s.session.doc.selected.and_then(|idx| {
+                            match s.session.doc.annotations.get(idx) {
+                                Some(Annotation::Text { pos, text, font_size, .. }) => {
+                                    let frame = measure_text_box_detached(*pos, text, *font_size);
+                                    match hit_text_frame(frame, img_pt, vp.scale) {
+                                        TextBoxZone::Corner(c) => {
+                                            Some(cursor_for_text_zone(TextBoxZone::Corner(c), "grab"))
+                                        }
+                                        TextBoxZone::Border | TextBoxZone::Inside => Some("grab"),
+                                        TextBoxZone::Outside => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        });
+                        if let Some(c) = corner_cursor {
+                            Some(c)
+                        } else {
+                            next_hover =
+                                hit_dormant_text(&s.session.doc.annotations, img_pt, 4.0 / vp.scale);
+                            let over_shape = s
+                                .session
+                                .hit_selected_handle(img_pt, HANDLE_GRAB_PX / vp.scale)
+                                .is_some();
+                            if over_shape {
+                                Some("move")
+                            } else if next_hover.is_some() {
+                                Some("grab")
+                            } else {
+                                Some(cursor_for_tool(ToolKind::Select))
+                            }
+                        }
                     } else if tool_edits_shapes(s.session.tool) {
                         let over = s
                             .session
                             .hit_selected_handle(img_pt, HANDLE_GRAB_PX / vp.scale)
                             .is_some();
-                        let c = if over {
+                        Some(if over {
                             "move"
                         } else {
                             cursor_for_tool(s.session.tool)
-                        };
-                        (Some(c), false)
+                        })
                     } else {
-                        (None, false)
-                    }
+                        None
+                    };
+
+                    s.hovered_text_idx = next_hover;
+                    let need_redraw = prev_hover != next_hover
+                        || matches!(
+                            s.session.tool,
+                            ToolKind::ColorPicker | ToolKind::Pen | ToolKind::Highlighter
+                        );
+                    (cursor, need_redraw)
                 };
                 if let Some(name) = cursor_name {
                     da_ref.set_cursor_from_name(Some(name));
@@ -523,7 +643,11 @@ impl EditorCanvas {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
             motion.connect_leave(move |_| {
-                st.borrow_mut().hover_img_pt = None;
+                {
+                    let mut s = st.borrow_mut();
+                    s.hover_img_pt = None;
+                    s.hovered_text_idx = None;
+                }
                 da_ref.queue_draw();
             });
         }
@@ -557,19 +681,110 @@ impl EditorCanvas {
             let cb = callbacks.clone();
 
             drag.connect_drag_begin(move |g, x, y| {
-                // Commit any active live text before handling the new click.
-                let was_editing = st.borrow().active_text.is_some();
-                if was_editing {
-                    commit_fn();
-                }
-                da_ref.grab_focus();
                 *w_start.borrow_mut() = (x, y);
                 let shift = g
                     .current_event_state()
                     .contains(gdk::ModifierType::SHIFT_MASK);
                 let n_press = *cc.borrow();
 
-                let (res, is_select_tool, color_picker_override, text_edit_init, ocr_handled) = {
+                // First: if an active text layer is open, check its corners, border/grip, or interior.
+                let mut was_editing = false;
+                let active_outcome: Option<(TextBeginAction, Option<&'static str>)> = {
+                    let mut s = st.borrow_mut();
+                    if s.active_text.is_some() {
+                        let vp = viewport_for(&s, &da_ref);
+                        let img_pt = vp.widget_to_image((x, y));
+                        let clamped = s.session.clamp_pt(img_pt);
+                        let (pos, text, font_size) = {
+                            let edit = s.active_text.as_ref().unwrap();
+                            (edit.pos, edit.text.clone(), edit.font_size)
+                        };
+                        let frame = measure_text_box_detached(pos, &text, font_size);
+                        match hit_text_frame(frame, img_pt, vp.scale) {
+                            TextBoxZone::Corner(c) => {
+                                s.text_drag = TextBoxDrag::Resizing {
+                                    corner: c,
+                                    start_frame: frame,
+                                    start_font_size: font_size,
+                                };
+                                Some((
+                                    TextBeginAction::None,
+                                    Some(cursor_for_text_zone(TextBoxZone::Corner(c), "text")),
+                                ))
+                            }
+                            TextBoxZone::Border => {
+                                s.text_drag = TextBoxDrag::Moving {
+                                    start_img_pt: clamped,
+                                    start_pos: pos,
+                                };
+                                Some((TextBeginAction::None, Some("grabbing")))
+                            }
+                            TextBoxZone::Inside => {
+                                let char_idx = text_char_index_at(pos, &text, font_size, img_pt);
+                                if let Some(edit) = s.active_text.as_mut() {
+                                    edit.caret_visible = true;
+                                }
+                                let action = if n_press >= 3 {
+                                    s.text_drag = TextBoxDrag::None;
+                                    TextBeginAction::SelectRange(0, text.chars().count())
+                                } else if n_press == 2 {
+                                    s.text_drag = TextBoxDrag::None;
+                                    let (a, b) = word_bounds_at(&text, char_idx);
+                                    TextBeginAction::SelectRange(a, b)
+                                } else if shift {
+                                    s.text_drag = TextBoxDrag::None;
+                                    TextBeginAction::ExtendTo(char_idx)
+                                } else {
+                                    s.text_drag = TextBoxDrag::Selecting {
+                                        anchor_char: char_idx,
+                                    };
+                                    TextBeginAction::MoveCaret { pos_char: char_idx }
+                                };
+                                Some((action, Some("text")))
+                            }
+                            TextBoxZone::Outside => {
+                                was_editing = true;
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some((action, cursor_opt)) = active_outcome {
+                    if let Some(c) = cursor_opt {
+                        da_ref.set_cursor_from_name(Some(c));
+                    }
+                    match action {
+                        TextBeginAction::None => {}
+                        TextBeginAction::MoveCaret { pos_char } => {
+                            let iter = tb_ref.iter_at_offset(pos_char as i32);
+                            tb_ref.place_cursor(&iter);
+                        }
+                        TextBeginAction::SelectRange(a, b) => {
+                            let ia = tb_ref.iter_at_offset(a as i32);
+                            let ib = tb_ref.iter_at_offset(b as i32);
+                            tb_ref.select_range(&ia, &ib);
+                        }
+                        TextBeginAction::ExtendTo(pos_char) => {
+                            let b = tb_ref.iter_at_mark(&tb_ref.selection_bound());
+                            let ia = tb_ref.iter_at_offset(pos_char as i32);
+                            tb_ref.select_range(&ia, &b);
+                        }
+                    }
+                    tv_ref.grab_focus();
+                    sb();
+                    da_ref.queue_draw();
+                    return;
+                }
+
+                if was_editing {
+                    commit_fn();
+                }
+                da_ref.grab_focus();
+
+                let (res, is_select_tool, color_picker_override, text_edit_init, new_cursor, ocr_handled) = {
                     let mut s = st.borrow_mut();
                     let vp = viewport_for(&s, &da_ref);
                     let img_pt = vp.widget_to_image((x, y));
@@ -587,8 +802,148 @@ impl EditorCanvas {
                             false,
                             None,
                             None,
+                            None,
                             true,
                         )
+                    } else if s.session.tool == ToolKind::Select {
+                        let select_corner = s.session.doc.selected.and_then(|idx| {
+                            if let Some(Annotation::Text { pos, text, font_size, .. }) =
+                                s.session.doc.annotations.get(idx)
+                            {
+                                let frame = measure_text_box_detached(*pos, text, *font_size);
+                                if let TextBoxZone::Corner(c) =
+                                    hit_text_frame(frame, img_pt, vp.scale)
+                                {
+                                    return Some((idx, c, frame, *font_size));
+                                }
+                            }
+                            None
+                        });
+                        if let Some((idx, corner, start_frame, start_font_size)) = select_corner {
+                            s.text_drag = TextBoxDrag::SelectResizingText {
+                                idx,
+                                corner,
+                                start_frame,
+                                start_font_size,
+                                pushed_undo: false,
+                            };
+                            (
+                                snipv_core::PointerEventResult::default(),
+                                false,
+                                None,
+                                None,
+                                Some(cursor_for_text_zone(TextBoxZone::Corner(corner), "grab")),
+                                false,
+                            )
+                        } else if n_press >= 2 {
+                            if let Some(idx) =
+                                hit_dormant_text(&s.session.doc.annotations, img_pt, 6.0 / vp.scale)
+                            {
+                                let wake = wake_dormant_text(&mut s, idx, img_pt, &vp);
+                                (
+                                    snipv_core::PointerEventResult {
+                                        needs_redraw: true,
+                                        ..Default::default()
+                                    },
+                                    false,
+                                    None,
+                                    wake,
+                                    Some("text"),
+                                    false,
+                                )
+                            } else {
+                                let hit_tol = 8.0 / vp.scale;
+                                let res = s.session.pointer_down(
+                                    img_pt,
+                                    shift,
+                                    HANDLE_GRAB_PX / vp.scale,
+                                    hit_tol,
+                                    n_press,
+                                );
+                                (res, true, None, None, None, false)
+                            }
+                        } else {
+                            let hit_tol = 8.0 / vp.scale;
+                            let res = s.session.pointer_down(
+                                img_pt,
+                                shift,
+                                HANDLE_GRAB_PX / vp.scale,
+                                hit_tol,
+                                n_press,
+                            );
+                            (res, true, None, None, None, false)
+                        }
+                    } else if s.session.tool == ToolKind::Text {
+                        if let Some(idx) =
+                            hit_dormant_text(&s.session.doc.annotations, img_pt, 4.0 / vp.scale)
+                        {
+                            let wake = wake_dormant_text(&mut s, idx, img_pt, &vp);
+                            (
+                                snipv_core::PointerEventResult {
+                                    needs_redraw: true,
+                                    ..Default::default()
+                                },
+                                false,
+                                None,
+                                wake,
+                                Some("text"),
+                                false,
+                            )
+                        } else if was_editing {
+                            // Clicking empty space lays the active text layer dormant without starting another.
+                            (
+                                snipv_core::PointerEventResult {
+                                    needs_redraw: true,
+                                    ..Default::default()
+                                },
+                                false,
+                                None,
+                                None,
+                                Some("text"),
+                                false,
+                            )
+                        } else {
+                            let f = s.session.font_size;
+                            let c = s.session.pen_color;
+                            let p = s.session.text_pill_bg;
+                            let pos = (
+                                clamp_safe(
+                                    clamped.0,
+                                    0.0,
+                                    (s.session.doc.width() as f64 - 8.0).max(0.0),
+                                ),
+                                clamp_safe(
+                                    (clamped.1 - f * 0.45).max(0.0),
+                                    0.0,
+                                    (s.session.doc.height() as f64 - 8.0).max(0.0),
+                                ),
+                            );
+                            let wpos = vp.image_to_widget(pos);
+                            s.hovered_text_idx = None;
+                            s.text_drag = TextBoxDrag::None;
+                            s.active_text = Some(ActiveTextEdit {
+                                target: TextEditTarget::New,
+                                pos,
+                                color: c,
+                                font_size: f,
+                                pill_bg: p,
+                                text: String::new(),
+                                cursor_char: 0,
+                                selection: None,
+                                caret_visible: true,
+                            });
+                            (
+                                snipv_core::PointerEventResult {
+                                    needs_redraw: true,
+                                    ..Default::default()
+                                },
+                                false,
+                                None,
+                                Some((String::new(), 0usize, wpos)),
+                                Some("text"),
+                                false,
+                            )
+                        }
                     } else {
                         let handle_tol = if s.session.tool == ToolKind::Crop {
                             12.0 / vp.scale
@@ -599,15 +954,6 @@ impl EditorCanvas {
                         let mut res = s
                             .session
                             .pointer_down(img_pt, shift, handle_tol, hit_tol, n_press);
-                        // If the user clicked on empty space just to finish typing, stop cleanly
-                        // instead of immediately opening a new empty cursor there.
-                        if was_editing
-                            && s.session.tool == ToolKind::Text
-                            && res.edit_text_at.is_none()
-                        {
-                            res.open_text_at = None;
-                        }
-                        // For ColorPicker privacy, sample from the baked (blurred/pixelated) buffer
                         let mut picked = None;
                         if s.session.tool == ToolKind::ColorPicker
                             && s.session.doc.width() > 0
@@ -624,56 +970,7 @@ impl EditorCanvas {
                             }
                             res.picked_color = None;
                         }
-
-                        let init_edit = if let Some((idx, pos, existing)) = res.edit_text_at.take() {
-                            let (c, f, p) = match s.session.doc.annotations.get(idx) {
-                                Some(Annotation::Text { color, font_size, pill_bg, .. }) => {
-                                    (*color, *font_size, *pill_bg)
-                                }
-                                _ => (s.session.pen_color, s.session.font_size, s.session.text_pill_bg),
-                            };
-                            s.session.pen_color = c;
-                            s.session.font_size = f;
-                            s.session.text_pill_bg = p;
-                            let char_len = existing.chars().count();
-                            let wpos = vp.image_to_widget(pos);
-                            s.active_text = Some(ActiveTextEdit {
-                                target: TextEditTarget::Edit(idx),
-                                pos,
-                                color: c,
-                                font_size: f,
-                                pill_bg: p,
-                                text: existing.clone(),
-                                cursor_char: char_len,
-                                selection: None,
-                                caret_visible: true,
-                            });
-                            res.needs_redraw = true;
-                            Some((existing, wpos))
-                        } else if let Some(pt) = res.open_text_at.take() {
-                            let f = s.session.font_size;
-                            let c = s.session.pen_color;
-                            let p = s.session.text_pill_bg;
-                            let pos = (pt.0, (pt.1 - f * 0.45).max(0.0));
-                            let wpos = vp.image_to_widget(pos);
-                            s.active_text = Some(ActiveTextEdit {
-                                target: TextEditTarget::New,
-                                pos,
-                                color: c,
-                                font_size: f,
-                                pill_bg: p,
-                                text: String::new(),
-                                cursor_char: 0,
-                                selection: None,
-                                caret_visible: true,
-                            });
-                            res.needs_redraw = true;
-                            Some((String::new(), wpos))
-                        } else {
-                            None
-                        };
-
-                        (res, s.session.tool == ToolKind::Select, picked, init_edit, false)
+                        (res, false, picked, None, None, false)
                     }
                 };
 
@@ -682,13 +979,15 @@ impl EditorCanvas {
                     (cb.on_state_changed)(false);
                     return;
                 }
-
+                if let Some(c) = new_cursor {
+                    da_ref.set_cursor_from_name(Some(c));
+                }
                 if let Some(hex) = color_picker_override {
                     (cb.on_color_picked)(hex);
                 } else if let Some(hex) = res.picked_color {
                     (cb.on_color_picked)(hex);
                 }
-                if let Some((initial, wpos)) = text_edit_init {
+                if let Some((initial, cursor_char, wpos)) = text_edit_init {
                     tv_ref.set_margin_start(
                         (wpos.0 as i32).clamp(4, (da_ref.width() - 8).max(4)),
                     );
@@ -697,8 +996,8 @@ impl EditorCanvas {
                     );
                     sup.set(true);
                     tb_ref.set_text(&initial);
-                    let end = tb_ref.end_iter();
-                    tb_ref.place_cursor(&end);
+                    let iter = tb_ref.iter_at_offset(cursor_char as i32);
+                    tb_ref.place_cursor(&iter);
                     sup.set(false);
                     tv_ref.set_visible(true);
                     tv_ref.grab_focus();
@@ -715,6 +1014,8 @@ impl EditorCanvas {
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
+            let tv_ref = text_view.clone();
+            let tb_ref = text_buf.clone();
             let w_start = Rc::clone(&drag_start_widget);
             let cb = callbacks.clone();
 
@@ -726,66 +1027,237 @@ impl EditorCanvas {
                     let s = *w_start.borrow();
                     (s.0 + dx, s.1 + dy)
                 };
-                let (res, ocr_updated) = {
+                enum DragUpdateOutcome {
+                    TextMargins((f64, f64)),
+                    TextSelectChars(usize, usize),
+                    SelectResizedText,
+                    Ocr,
+                    Core(snipv_core::PointerEventResult),
+                }
+                let outcome = {
                     let mut s = st.borrow_mut();
                     let vp = viewport_for(&s, &da_ref);
                     let img_pt = vp.widget_to_image((wx, wy));
                     let clamped = s.session.clamp_pt(img_pt);
                     s.hover_img_pt = Some(clamped);
-                    if let Some(ocr) = s.ocr.as_mut() {
-                        if let Some(orig) = ocr.drag_origin {
-                            let r = RectF::from_points(orig.0, orig.1, clamped.0, clamped.1);
-                            ocr.drag_rect = Some(r);
-                            ocr.selected = ocr.doc.words_in_rect(r);
+                    let doc_w = s.session.doc.width() as f64;
+                    let doc_h = s.session.doc.height() as f64;
+
+                    match s.text_drag {
+                        TextBoxDrag::Moving {
+                            start_img_pt,
+                            start_pos,
+                        } => {
+                            let new_pos = (
+                                clamp_safe(
+                                    start_pos.0 + (clamped.0 - start_img_pt.0),
+                                    0.0,
+                                    (doc_w - 8.0).max(0.0),
+                                ),
+                                clamp_safe(
+                                    start_pos.1 + (clamped.1 - start_img_pt.1),
+                                    0.0,
+                                    (doc_h - 8.0).max(0.0),
+                                ),
+                            );
+                            if let Some(edit) = s.active_text.as_mut() {
+                                edit.pos = new_pos;
+                            }
+                            DragUpdateOutcome::TextMargins(vp.image_to_widget(new_pos))
                         }
-                        (snipv_core::PointerEventResult::default(), true)
-                    } else {
-                        let hit_tol = 8.0 / vp.scale;
-                        (s.session.pointer_move(img_pt, shift, hit_tol), false)
+                        TextBoxDrag::Resizing {
+                            corner,
+                            start_frame,
+                            start_font_size,
+                        } => {
+                            let cur_text = s
+                                .active_text
+                                .as_ref()
+                                .map(|e| e.text.clone())
+                                .unwrap_or_default();
+                            let (new_pos, new_font) = resize_text_from_corner(
+                                corner,
+                                start_frame,
+                                start_font_size,
+                                &cur_text,
+                                clamped,
+                                doc_w,
+                                doc_h,
+                            );
+                            if let Some(edit) = s.active_text.as_mut() {
+                                edit.pos = new_pos;
+                                edit.font_size = new_font;
+                            }
+                            s.session.font_size = new_font;
+                            DragUpdateOutcome::TextMargins(vp.image_to_widget(new_pos))
+                        }
+                        TextBoxDrag::Selecting { anchor_char } => {
+                            let cur = s
+                                .active_text
+                                .as_ref()
+                                .map(|e| text_char_index_at(e.pos, &e.text, e.font_size, img_pt))
+                                .unwrap_or(anchor_char);
+                            DragUpdateOutcome::TextSelectChars(anchor_char, cur)
+                        }
+                        TextBoxDrag::SelectResizingText {
+                            idx,
+                            corner,
+                            start_frame,
+                            start_font_size,
+                            mut pushed_undo,
+                        } => {
+                            let text_str = match s.session.doc.annotations.get(idx) {
+                                Some(Annotation::Text { text, .. }) => Some(text.clone()),
+                                _ => None,
+                            };
+                            if let Some(text) = text_str {
+                                let (new_pos, new_font) = resize_text_from_corner(
+                                    corner,
+                                    start_frame,
+                                    start_font_size,
+                                    &text,
+                                    clamped,
+                                    doc_w,
+                                    doc_h,
+                                );
+                                if !pushed_undo {
+                                    s.session.doc.begin_move_selected();
+                                    pushed_undo = true;
+                                }
+                                let _ = s.session.doc.resize_selected_text(new_pos, new_font);
+                                s.text_drag = TextBoxDrag::SelectResizingText {
+                                    idx,
+                                    corner,
+                                    start_frame,
+                                    start_font_size,
+                                    pushed_undo,
+                                };
+                            }
+                            DragUpdateOutcome::SelectResizedText
+                        }
+                        TextBoxDrag::None => {
+                            if let Some(ocr) = s.ocr.as_mut() {
+                                if let Some(orig) = ocr.drag_origin {
+                                    let r = RectF::from_points(orig.0, orig.1, clamped.0, clamped.1);
+                                    ocr.drag_rect = Some(r);
+                                    ocr.selected = ocr.doc.words_in_rect(r);
+                                }
+                                DragUpdateOutcome::Ocr
+                            } else {
+                                let hit_tol = 8.0 / vp.scale;
+                                DragUpdateOutcome::Core(s.session.pointer_move(img_pt, shift, hit_tol))
+                            }
+                        }
                     }
                 };
-                if ocr_updated {
-                    da_ref.queue_draw();
-                    (cb.on_state_changed)(false);
-                    return;
-                }
-                if res.needs_redraw {
-                    da_ref.queue_draw();
-                }
-                if let Some(crop) = res.crop_changed {
-                    (cb.on_crop_changed)(Some(crop));
-                }
-                if res.modified {
-                    (cb.on_state_changed)(true);
+                match outcome {
+                    DragUpdateOutcome::TextMargins(wpos) => {
+                        tv_ref.set_margin_start(
+                            (wpos.0 as i32).clamp(4, (da_ref.width() - 8).max(4)),
+                        );
+                        tv_ref.set_margin_top(
+                            (wpos.1 as i32).clamp(4, (da_ref.height() - 8).max(4)),
+                        );
+                        da_ref.queue_draw();
+                    }
+                    DragUpdateOutcome::TextSelectChars(a, b) => {
+                        let ia = tb_ref.iter_at_offset(a as i32);
+                        let ib = tb_ref.iter_at_offset(b as i32);
+                        tb_ref.select_range(&ib, &ia);
+                    }
+                    DragUpdateOutcome::SelectResizedText => {
+                        da_ref.queue_draw();
+                    }
+                    DragUpdateOutcome::Ocr => {
+                        da_ref.queue_draw();
+                        (cb.on_state_changed)(false);
+                    }
+                    DragUpdateOutcome::Core(res) => {
+                        if res.needs_redraw {
+                            da_ref.queue_draw();
+                        }
+                        if let Some(crop) = res.crop_changed {
+                            (cb.on_crop_changed)(Some(crop));
+                        }
+                        if res.modified {
+                            (cb.on_state_changed)(true);
+                        }
+                    }
                 }
             });
         }
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
+            let tv_ref = text_view.clone();
             let cb = callbacks.clone();
 
             drag.connect_drag_end(move |_, _, _| {
-                let (res, ocr_done) = {
+                enum DragEndOutcome {
+                    ActiveTextEnded(Option<&'static str>),
+                    SelectResizeEnded(bool, Option<&'static str>),
+                    Ocr,
+                    Core(snipv_core::PointerEventResult),
+                }
+                let outcome = {
                     let mut s = st.borrow_mut();
-                    if let Some(ocr) = s.ocr.as_mut() {
-                        ocr.drag_origin = None;
-                        ocr.drag_rect = None;
-                        (snipv_core::PointerEventResult::default(), true)
-                    } else {
-                        (s.session.pointer_up(), false)
+                    let finished = std::mem::replace(&mut s.text_drag, TextBoxDrag::None);
+                    match finished {
+                        TextBoxDrag::Moving { .. }
+                        | TextBoxDrag::Resizing { .. }
+                        | TextBoxDrag::Selecting { .. } => {
+                            let cursor = s.active_text.as_ref().zip(s.hover_img_pt).map(|(edit, pt)| {
+                                let vp = viewport_for(&s, &da_ref);
+                                let frame =
+                                    measure_text_box_detached(edit.pos, &edit.text, edit.font_size);
+                                cursor_for_text_zone(hit_text_frame(frame, pt, vp.scale), "text")
+                            });
+                            DragEndOutcome::ActiveTextEnded(cursor)
+                        }
+                        TextBoxDrag::SelectResizingText { pushed_undo, .. } => {
+                            s.session.doc.end_move_selected();
+                            DragEndOutcome::SelectResizeEnded(pushed_undo, Some("default"))
+                        }
+                        TextBoxDrag::None => {
+                            if let Some(ocr) = s.ocr.as_mut() {
+                                ocr.drag_origin = None;
+                                ocr.drag_rect = None;
+                                DragEndOutcome::Ocr
+                            } else {
+                                DragEndOutcome::Core(s.session.pointer_up())
+                            }
+                        }
                     }
                 };
-                if ocr_done {
-                    da_ref.queue_draw();
-                    (cb.on_state_changed)(false);
-                    return;
-                }
-                if res.needs_redraw {
-                    da_ref.queue_draw();
-                }
-                if res.modified {
-                    (cb.on_state_changed)(true);
+                match outcome {
+                    DragEndOutcome::ActiveTextEnded(c) => {
+                        if let Some(name) = c {
+                            da_ref.set_cursor_from_name(Some(name));
+                        }
+                        tv_ref.grab_focus();
+                        da_ref.queue_draw();
+                    }
+                    DragEndOutcome::SelectResizeEnded(modified, c) => {
+                        if let Some(name) = c {
+                            da_ref.set_cursor_from_name(Some(name));
+                        }
+                        da_ref.queue_draw();
+                        if modified {
+                            (cb.on_state_changed)(true);
+                        }
+                    }
+                    DragEndOutcome::Ocr => {
+                        da_ref.queue_draw();
+                        (cb.on_state_changed)(false);
+                    }
+                    DragEndOutcome::Core(res) => {
+                        if res.needs_redraw {
+                            da_ref.queue_draw();
+                        }
+                        if res.modified {
+                            (cb.on_state_changed)(true);
+                        }
+                    }
                 }
             });
         }
@@ -1029,7 +1501,8 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
             }
             let show_sel = s.session.tool == ToolKind::Select
                 && s.session.doc.selected == Some(idx)
-                && ann.handles().is_empty();
+                && ann.handles().is_empty()
+                && !matches!(ann, Annotation::Text { .. });
             let _ = paint_annotation(cr, ann, show_sel, Some(baked));
         }
         if let Some(prev) = &s.session.preview {
@@ -1099,6 +1572,35 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
         cr.set_line_width(2.0);
         cr.set_source_rgba(0.15, 0.39, 0.92, 1.0);
         let _ = cr.stroke();
+    }
+
+    // Active / selected / hovered text layer frame & handles (widget coordinates)
+    if let Some(edit) = &s.active_text {
+        let frame = measure_text_box_detached(edit.pos, &edit.text, edit.font_size);
+        draw_text_frame_widget(cr, &vp, frame, true, true);
+    } else if s.session.tool == ToolKind::Select {
+        if let Some(idx) = s.session.doc.selected {
+            if let Some(Annotation::Text { pos, text, font_size, .. }) =
+                s.session.doc.annotations.get(idx)
+            {
+                let frame = measure_text_box_detached(*pos, text, *font_size);
+                draw_text_frame_widget(cr, &vp, frame, true, false);
+            }
+        }
+    }
+    if let Some(hidx) = s.hovered_text_idx {
+        let editing_this =
+            matches!(&s.active_text, Some(edit) if edit.target == TextEditTarget::Edit(hidx));
+        let selected_this =
+            s.session.tool == ToolKind::Select && s.session.doc.selected == Some(hidx);
+        if !editing_this && !selected_this {
+            if let Some(Annotation::Text { pos, text, font_size, .. }) =
+                s.session.doc.annotations.get(hidx)
+            {
+                let frame = measure_text_box_detached(*pos, text, *font_size);
+                draw_text_hover_outline(cr, &vp, frame);
+            }
+        }
     }
 
     // Pen / highlighter tip
@@ -1331,5 +1833,235 @@ fn draw_live_text_overlay(cr: &cairo::Context, edit: &ActiveTextEdit, vp_scale: 
             offset = line_end + 1;
         }
     }
+    let _ = cr.restore();
+}
+
+enum TextBeginAction {
+    None,
+    MoveCaret {
+        pos_char: usize,
+    },
+    SelectRange(usize, usize),
+    ExtendTo(usize),
+}
+
+fn wake_dormant_text(
+    s: &mut CanvasState,
+    idx: usize,
+    img_pt: (f64, f64),
+    vp: &ViewportTransform,
+) -> Option<(String, usize, (f64, f64))> {
+    let Some(Annotation::Text {
+        pos,
+        text,
+        color,
+        font_size,
+        pill_bg,
+    }) = s.session.doc.annotations.get(idx).cloned()
+    else {
+        return None;
+    };
+    let cursor_char = text_char_index_at(pos, &text, font_size, img_pt);
+    s.session.doc.selected = Some(idx);
+    s.session.pen_color = color;
+    s.session.font_size = font_size;
+    s.session.text_pill_bg = pill_bg;
+    s.hovered_text_idx = None;
+    s.text_drag = TextBoxDrag::Selecting {
+        anchor_char: cursor_char,
+    };
+    let wpos = vp.image_to_widget(pos);
+    s.active_text = Some(ActiveTextEdit {
+        target: TextEditTarget::Edit(idx),
+        pos,
+        color,
+        font_size,
+        pill_bg,
+        text: text.clone(),
+        cursor_char,
+        selection: None,
+        caret_visible: true,
+    });
+    Some((text, cursor_char, wpos))
+}
+
+fn hit_dormant_text(annotations: &[Annotation], img_pt: (f64, f64), pad: f64) -> Option<usize> {
+    annotations.iter().rposition(|a| {
+        if let Annotation::Text { pos, text, font_size, .. } = a {
+            let r = measure_text_box_detached(*pos, text, *font_size);
+            img_pt.0 >= r.x - pad
+                && img_pt.0 <= r.x + r.w + pad
+                && img_pt.1 >= r.y - pad
+                && img_pt.1 <= r.y + r.h + pad
+        } else {
+            false
+        }
+    })
+}
+
+fn hit_text_frame(frame: RectF, img_pt: (f64, f64), vp_scale: f64) -> TextBoxZone {
+    let scale = vp_scale.max(0.25);
+    let corner_tol = 11.0 / scale;
+    let corners = [
+        (frame.x, frame.y),
+        (frame.x + frame.w, frame.y),
+        (frame.x + frame.w, frame.y + frame.h),
+        (frame.x, frame.y + frame.h),
+    ];
+    let mut best_corner: Option<(usize, f64)> = None;
+    for (i, &(cx, cy)) in corners.iter().enumerate() {
+        let d = (img_pt.0 - cx).hypot(img_pt.1 - cy);
+        if d <= corner_tol && best_corner.is_none_or(|(_, bd)| d < bd) {
+            best_corner = Some((i, d));
+        }
+    }
+    if let Some((i, _)) = best_corner {
+        return TextBoxZone::Corner(i);
+    }
+
+    // Centered top move grip pill sits at (frame.x + frame.w / 2, frame.y).
+    let grip_x = frame.x + frame.w * 0.5;
+    let grip_y = frame.y;
+    if (img_pt.0 - grip_x).abs() <= 18.0 / scale && (img_pt.1 - grip_y).abs() <= 9.0 / scale {
+        return TextBoxZone::Border;
+    }
+
+    let outer = 8.0 / scale;
+    let in_outer = img_pt.0 >= frame.x - outer
+        && img_pt.0 <= frame.x + frame.w + outer
+        && img_pt.1 >= frame.y - outer
+        && img_pt.1 <= frame.y + frame.h + outer;
+    if !in_outer {
+        return TextBoxZone::Outside;
+    }
+
+    let inset = (5.0 / scale).min(frame.w * 0.22).min(frame.h * 0.22);
+    let in_inner = img_pt.0 >= frame.x + inset
+        && img_pt.0 <= frame.x + frame.w - inset
+        && img_pt.1 >= frame.y + inset
+        && img_pt.1 <= frame.y + frame.h - inset;
+    if in_inner {
+        TextBoxZone::Inside
+    } else {
+        TextBoxZone::Border
+    }
+}
+
+fn cursor_for_text_zone(zone: TextBoxZone, inside_cursor: &'static str) -> &'static str {
+    match zone {
+        TextBoxZone::Corner(0 | 2) => "nwse-resize",
+        TextBoxZone::Corner(_) => "nesw-resize",
+        TextBoxZone::Border => "grab",
+        TextBoxZone::Inside | TextBoxZone::Outside => inside_cursor,
+    }
+}
+
+fn resize_text_from_corner(
+    corner: usize,
+    start_frame: RectF,
+    start_font_size: f64,
+    text: &str,
+    img_pt: (f64, f64),
+    doc_w: f64,
+    doc_h: f64,
+) -> ((f64, f64), f64) {
+    let anchor = match corner {
+        0 => (start_frame.x + start_frame.w, start_frame.y + start_frame.h),
+        1 => (start_frame.x, start_frame.y + start_frame.h),
+        2 => (start_frame.x, start_frame.y),
+        _ => (start_frame.x + start_frame.w, start_frame.y),
+    };
+    let sx = match corner {
+        0 | 3 => (anchor.0 - img_pt.0) / start_frame.w.max(1.0),
+        _ => (img_pt.0 - anchor.0) / start_frame.w.max(1.0),
+    };
+    let sy = match corner {
+        0 | 1 => (anchor.1 - img_pt.1) / start_frame.h.max(1.0),
+        _ => (img_pt.1 - anchor.1) / start_frame.h.max(1.0),
+    };
+    let ratio = sx.max(sy).clamp(0.25, 6.0);
+    let new_font = (start_font_size * ratio).clamp(12.0, 96.0).round();
+    let new_box = measure_text_box_detached((0.0, 0.0), text, new_font);
+    let frame_x = match corner {
+        0 | 3 => anchor.0 - new_box.w,
+        _ => anchor.0,
+    };
+    let frame_y = match corner {
+        0 | 1 => anchor.1 - new_box.h,
+        _ => anchor.1,
+    };
+    let pos_x = clamp_safe(frame_x + TEXT_PAD_X, 0.0, (doc_w - 8.0).max(0.0));
+    let pos_y = clamp_safe(frame_y + TEXT_PAD_Y, 0.0, (doc_h - 8.0).max(0.0));
+    ((pos_x, pos_y), new_font)
+}
+
+fn draw_text_frame_widget(
+    cr: &cairo::Context,
+    vp: &ViewportTransform,
+    frame: RectF,
+    show_corners: bool,
+    show_top_grip: bool,
+) {
+    let (wx0, wy0) = vp.image_to_widget((frame.x, frame.y));
+    let (wx1, wy1) = vp.image_to_widget((frame.x + frame.w, frame.y + frame.h));
+    let ww = (wx1 - wx0).max(16.0);
+    let wh = (wy1 - wy0).max(16.0);
+
+    let _ = cr.save();
+    // Contrast halo so frame stays sharp on both bright white and dark captures
+    trace_rounded_rect(cr, wx0, wy0, ww, wh, 5.0);
+    cr.set_line_width(3.0);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.28);
+    let _ = cr.stroke();
+
+    trace_rounded_rect(cr, wx0, wy0, ww, wh, 5.0);
+    cr.set_line_width(1.5);
+    cr.set_source_rgba(0.23, 0.51, 0.96, 0.95);
+    let _ = cr.stroke();
+
+    if show_top_grip {
+        let gw = 24.0;
+        let gh = 6.0;
+        let gx = wx0 + ww * 0.5 - gw * 0.5;
+        let gy = wy0 - gh * 0.5;
+        trace_rounded_rect(cr, gx, gy, gw, gh, 3.0);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.98);
+        let _ = cr.fill_preserve();
+        cr.set_line_width(1.6);
+        cr.set_source_rgba(0.15, 0.39, 0.92, 1.0);
+        let _ = cr.stroke();
+    }
+
+    if show_corners {
+        for (hx, hy) in [(wx0, wy0), (wx0 + ww, wy0), (wx0 + ww, wy0 + wh), (wx0, wy0 + wh)] {
+            cr.arc(hx, hy, 5.0, 0.0, std::f64::consts::TAU);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+            let _ = cr.fill_preserve();
+            cr.set_line_width(2.0);
+            cr.set_source_rgba(0.15, 0.39, 0.92, 1.0);
+            let _ = cr.stroke();
+        }
+    }
+    let _ = cr.restore();
+}
+
+fn draw_text_hover_outline(cr: &cairo::Context, vp: &ViewportTransform, frame: RectF) {
+    let (wx0, wy0) = vp.image_to_widget((frame.x, frame.y));
+    let (wx1, wy1) = vp.image_to_widget((frame.x + frame.w, frame.y + frame.h));
+    let ww = (wx1 - wx0).max(16.0);
+    let wh = (wy1 - wy0).max(16.0);
+
+    let _ = cr.save();
+    cr.set_dash(&[4.0, 4.0], 0.0);
+    trace_rounded_rect(cr, wx0, wy0, ww, wh, 5.0);
+    cr.set_line_width(2.2);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.22);
+    let _ = cr.stroke();
+
+    trace_rounded_rect(cr, wx0, wy0, ww, wh, 5.0);
+    cr.set_line_width(1.2);
+    cr.set_source_rgba(0.23, 0.51, 0.96, 0.60);
+    let _ = cr.stroke();
+    cr.set_dash(&[], 0.0);
     let _ = cr.restore();
 }
