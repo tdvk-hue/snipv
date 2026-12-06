@@ -57,7 +57,7 @@ reasonably possible.
 - If the screen cannot be grabbed (bridge not loaded yet), show the notice picture or keep the current picture. Never show, copy or save a fake screenshot.
 
 **Drawing**
-- Pen colour + thickness are shared by pen, shapes and text; the Pen and Shapes menus edit the same values and stay in sync (`InkShared`).
+- Pen colour + thickness are shared by pen, shapes and text; the Pen and Shapes menus edit the same values and stay in sync (`InkShared`). Arrows keep their own dedicated size (`arrow_width`, default `8 px`, `2–36 px`) editable via the Arrow split button `▾` dropdown in the Shapes sub-toolbar (4 visual presets + continuous slider).
 - Shapes, blur and pixelate areas get grab-handles right after drawing; grabbing a handle adjusts instead of drawing a new shape, and clicking elsewhere without dragging (or pressing Enter / Esc) finishes adjusting and hides the handles.
 - Highlighter defaults to straight lines (`highlighter_straight = true`): drags snap cleanly flat within ±12° horizontal/vertical so highlighting text never wobbles (`constrain_straight_highlighter`); the Highlighter `▾` menu toggles between `Straight lines` and freehand (`Shift` always draws a straight 15°-snapped line).
 - Shift: straight pen/highlighter stroke, 15° steps for lines/arrows, square/circle for boxes/ovals.
@@ -114,7 +114,7 @@ reasonably possible.
 - Colours come from the `--sv-*` tokens at the top of `theme.rs`. No hard-coded colours in widgets; every token has a dark and a light value.
 - Two-tier Windows 11 top chrome (`editor_window.rs`): slim drag-able title bar (`AppLogo` + `"Snippit"` + Minimize / Maximize / Close) above an airy Windows-ordered toolbar (`+ New`, Photo/Video switch, Capture Area `▾`, Timer `▾` · `Pen`, `Highlighter`, `Eraser`, `Shapes`, `Select`, `Text`, `Blur/Pixelate`, `Crop`, `Picker`, `Text actions`, `Undo`, `Redo` · `Save`, `Copy`, `»` overflow, `...`).
 - Self-measuring `ResponsiveBar` adapts smoothly across 4 tiers (`Wide` -> `Medium` icon-only Copy -> `Narrow` with Area/Timer/Picker/Text Actions in `»` -> `Compact` down to `480 px` minimum window width with zero clipping; `hhomogeneous = false` on `body_stack` keeps Home/Video pages from bloating minimum size).
-- Clicking `Shapes` activates/toggles the floating Shapes sub-toolbar (Arrow, Line, Box, Oval, Step, Outline `▾`, Fill `▾`) below the toolbar.
+- Clicking `Shapes` activates/toggles the floating Shapes sub-toolbar (Arrow `▾`, Line, Box, Oval, Step, Outline `▾`, Fill `▾`) below the toolbar.
 - Plain launcher start opens the compact Windows-style Home launch window (`show_home`, `560×280`) while `Win+Shift+S` and `snipv --capture` launch capture immediately.
 - Buttons are icon-only with a tooltip that names the shortcut. Text only where the action is the main one (New, Copy in Wide mode, Crop, Cancel, Outline, Fill).
 - The bottom bar shows: picture size · one plain sentence about the active tool · zoom. While cropping, the crop size and Cancel / Crop take the sentence's place. No shortcut lists there (they live under ⋯).
@@ -183,7 +183,7 @@ GTK_A11Y=none dbus-run-session -- bash -c '
   target/release/snipv --render-preview /tmp/out.png --dark --tool a --menu shapes
 '
 ```
-`--menu` takes `pen | highlighter | shapes | hide | eraser | more`; `--tool` takes `v | a | h | b | t`.
+`--menu` takes `pen | highlighter | shapes | arrow | hide | eraser | more`; `--tool` takes `v | a | h | b | t`.
 The video review screen is checked with level 2 (it needs a real video).
 
 ## Windows 11 Snipping Tool parity

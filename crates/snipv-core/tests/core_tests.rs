@@ -429,3 +429,56 @@ fn all_eight_crop_handles_and_move_work_and_clamp() {
     let min_s = apply_crop_drag(crop, CropHandle::S, 0, -500, 800, 600);
     assert_eq!(min_s, RectI::new(100, 100, 400, MIN_CROP_SIZE));
 }
+
+#[test]
+fn thick_arrow_bounding_box_and_hit_test_cover_head_wings() {
+    use snipv_core::arrow_head_len;
+
+    for width in [22.0, 36.0] {
+        let start = (100.0, 200.0);
+        let end = (400.0, 200.0);
+        let ann = Annotation::Arrow {
+            start,
+            end,
+            color: Color::rgb(1.0, 0.0, 0.0),
+            width,
+        };
+        let bb = ann.bounding_box();
+        let head_len = arrow_head_len(width, 300.0);
+        let head_half_w = head_len * 0.52;
+        let wing_top = (end.0 - head_len, end.1 - head_half_w);
+        let wing_bot = (end.0 - head_len, end.1 + head_half_w);
+
+        assert!(
+            bb.x <= wing_top.0
+                && bb.right() >= wing_top.0
+                && bb.y <= wing_top.1
+                && bb.bottom() >= wing_bot.1,
+            "bounding box {bb:?} must contain wings {wing_top:?} / {wing_bot:?} for width {width}"
+        );
+
+        // Wing tip is well off the center shaft line (head_half_w > width * 0.5),
+        // yet clicking the arrowhead wing must hit the arrow.
+        assert!(
+            ann.hit_test((end.0 - head_len * 0.9, end.1 - head_half_w * 0.8), 2.0),
+            "hit_test should hit arrowhead top wing for width {width}"
+        );
+        assert!(
+            ann.hit_test((end.0 - head_len * 0.9, end.1 + head_half_w * 0.8), 2.0),
+            "hit_test should hit arrowhead bottom wing for width {width}"
+        );
+    }
+
+    // Zero-length and short arrows must never panic during bounding_box or hit_test.
+    for end in [(100.0, 200.0), (102.0, 200.0)] {
+        let short = Annotation::Arrow {
+            start: (100.0, 200.0),
+            end,
+            color: Color::rgb(1.0, 0.0, 0.0),
+            width: 36.0,
+        };
+        let bb = short.bounding_box();
+        assert!(bb.w.is_finite() && bb.h.is_finite());
+        let _ = short.hit_test((101.0, 200.0), 4.0);
+    }
+}

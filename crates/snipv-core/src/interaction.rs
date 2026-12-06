@@ -5,6 +5,7 @@ use crate::geometry::{
     hit_test_crop_handle,
 };
 use crate::pixel_ops::{RectI, format_hex, sample_pixel};
+use crate::settings::DEFAULT_ARROW_WIDTH;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DragState {
@@ -36,6 +37,7 @@ pub struct EditorSession {
     pub tool_before_crop: ToolKind,
     pub pen_color: Color,
     pub pen_width: f64,
+    pub arrow_width: f64,
     pub shape_fill: Option<Color>,
     pub highlighter_color: Color,
     pub highlighter_width: f64,
@@ -61,6 +63,7 @@ impl EditorSession {
             tool_before_crop: ToolKind::Pen,
             pen_color: Color::rgb(0.937, 0.267, 0.267),
             pen_width: 4.0,
+            arrow_width: DEFAULT_ARROW_WIDTH,
             shape_fill: None,
             highlighter_color: Color::rgba(1.0, 0.92, 0.23, 0.48),
             highlighter_width: 24.0,
@@ -365,7 +368,7 @@ impl EditorSession {
                     start: clamped,
                     end: clamped,
                     color: self.pen_color,
-                    width: self.pen_width,
+                    width: self.arrow_width,
                 });
                 out.needs_redraw = true;
             }

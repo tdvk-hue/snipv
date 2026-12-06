@@ -476,3 +476,31 @@ fn active_redaction_drag_index_tracks_blur_and_pixelate_drags() {
     assert!(sess.pointer_up().modified);
     assert_eq!(sess.active_redaction_drag_index(), None);
 }
+
+#[test]
+fn arrow_uses_arrow_width_independently_of_pen_width() {
+    let mut sess = EditorSession::new(blank_doc(500, 400));
+    sess.pen_width = 3.0;
+    sess.arrow_width = 14.0;
+    sess.set_tool(ToolKind::Arrow);
+
+    sess.pointer_down((40.0, 80.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((240.0, 80.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+
+    match &sess.doc.annotations[0] {
+        Annotation::Arrow { width, .. } => assert_eq!(*width, 14.0),
+        other => panic!("expected Arrow, got {other:?}"),
+    }
+
+    // Pen still uses pen_width unchanged.
+    sess.set_tool(ToolKind::Pen);
+    sess.pointer_down((40.0, 140.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((180.0, 140.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+
+    match &sess.doc.annotations[1] {
+        Annotation::Pen { width, .. } => assert_eq!(*width, 3.0),
+        other => panic!("expected Pen, got {other:?}"),
+    }
+}

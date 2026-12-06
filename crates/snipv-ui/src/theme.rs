@@ -239,6 +239,18 @@ button.sv-btn.text {
 .sv-split.active > button.sv-btn,
 .sv-split.active > menubutton.sv-btn > button { color: var(--sv-active-fg); }
 
+.sv-split.small { border-radius: 7px; }
+.sv-split.small > button.sv-btn {
+  min-width: 26px;
+  min-height: 26px;
+  border-radius: 7px 0 0 7px;
+}
+.sv-split.small > menubutton.sv-btn > button {
+  min-width: 14px;
+  min-height: 26px;
+  border-radius: 0 7px 7px 0;
+}
+
 /* Filled buttons */
 button.sv-primary, button.sv-secondary {
   min-height: 34px;

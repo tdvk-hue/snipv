@@ -1,5 +1,7 @@
-use crate::canvas::{CanvasCallbacks, EditorCanvas, OcrOverlayState};
-use crate::icons::{Icon, IconView, icon, icon_button, icon_label_button};
+use crate::canvas::{CanvasCallbacks, CanvasState, EditorCanvas, OcrOverlayState};
+use crate::icons::{
+    Icon, IconView, arrow_size_preview, icon, icon_button, icon_label_button,
+};
 use crate::recorder::VideoReviewBox;
 use crate::render::{
     BorderStyle, export_document_png_bytes, generate_sample_desktop_rgba, load_rgba_from_file,
@@ -14,8 +16,9 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, gio, glib};
 use snipv_core::{
-    Annotation, CaptureKind, CaptureMode, Color, HIGHLIGHTER_PALETTE, OcrDocument, PEN_PALETTE,
-    RectF, RectI, RgbaBuffer, SnipDocument, SnipSettings, ThemeMode, ToolKind, parse_tesseract_tsv,
+    ARROW_SIZE_PRESETS, Annotation, CaptureKind, CaptureMode, Color, DEFAULT_ARROW_WIDTH,
+    HIGHLIGHTER_PALETTE, MAX_ARROW_WIDTH, MIN_ARROW_WIDTH, OcrDocument, PEN_PALETTE, RectF, RectI,
+    RgbaBuffer, SnipDocument, SnipSettings, ThemeMode, ToolKind, parse_tesseract_tsv,
     sample_ocr_document,
 };
 use std::cell::{Cell, RefCell};
@@ -238,6 +241,7 @@ pub struct EditorWindow {
     pub pen_menu: gtk::MenuButton,
     pub hl_menu: gtk::MenuButton,
     pub shapes_menu: gtk::MenuButton,
+    pub arrow_menu_btn: gtk::MenuButton,
     pub redact_menu: gtk::MenuButton,
     pub eraser_menu: gtk::MenuButton,
     pub settings_menu: gtk::MenuButton,
@@ -462,6 +466,7 @@ impl EditorWindow {
             let mut cs = canvas.state.borrow_mut();
             cs.session.pen_color = s.pen_color();
             cs.session.pen_width = s.pen_width;
+            cs.session.arrow_width = s.arrow_width;
             cs.session.shape_fill = s.shape_fill();
             cs.session.highlighter_color = s.highlighter_color();
             cs.session.highlighter_width = s.highlighter_width;
@@ -523,7 +528,7 @@ impl EditorWindow {
             editor_weak: &editor_weak,
         });
 
-        let (shapes_bar, outline_dot, fill_dot) = build_shapes_subbar(
+        let (shapes_bar, outline_dot, fill_dot, arrow_menu_btn) = build_shapes_subbar(
             &canvas,
             &settings,
             &pen_shared,
@@ -684,6 +689,7 @@ impl EditorWindow {
             pen_menu: tb.pen_menu,
             hl_menu: tb.hl_menu,
             shapes_menu: tb.shapes_menu,
+            arrow_menu_btn,
             redact_menu: tb.redact_menu,
             eraser_menu: tb.eraser_menu,
             settings_menu: tb.settings_menu,
@@ -2740,15 +2746,51 @@ fn build_shapes_subbar(
     pen_shared: &InkShared,
     tool_marks: &Rc<RefCell<Vec<(Vec<ToolKind>, gtk::Widget)>>>,
     editor_weak: &EditorWeak,
-) -> (gtk::Box, gtk::Box, gtk::Box) {
+) -> (gtk::Box, gtk::Box, gtk::Box, gtk::MenuButton) {
     let pill = gtk::Box::new(gtk::Orientation::Horizontal, 3);
     pill.add_css_class("shapes-subbar");
     pill.set_halign(gtk::Align::Center);
     pill.set_valign(gtk::Align::Start);
     pill.set_visible(false);
 
+    // Arrow gets a split button [ ↗ | ▾ ] with a size dropdown menu matching the main toolbar.
+    let arrow_pop = new_popover(false);
+    arrow_pop.set_child(Some(&arrow_size_controls(
+        canvas,
+        settings,
+        editor_weak,
+        &arrow_pop,
+    )));
+    let arrow_menu_btn = arrow_menu("Arrow size", &arrow_pop);
+    arrow_menu_btn.add_css_class("small");
+    let arrow_btn = icon_button(Icon::Arrow, "Arrow (A)");
+    arrow_btn.add_css_class("sv-btn");
+    arrow_btn.add_css_class("small");
+    {
+        let ew = Rc::clone(editor_weak);
+        let am = arrow_menu_btn.clone();
+        arrow_btn.connect_clicked(move |_| {
+            with_editor(&ew, |ed| {
+                let is_arrow = ed.canvas.state.borrow().session.tool == ToolKind::Arrow;
+                if is_arrow {
+                    am.popup();
+                } else {
+                    ed.select_tool(ToolKind::Arrow);
+                }
+            });
+        });
+    }
+    let arrow_split = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    arrow_split.add_css_class("sv-split");
+    arrow_split.add_css_class("small");
+    arrow_split.append(&arrow_btn);
+    arrow_split.append(&arrow_menu_btn);
+    tool_marks
+        .borrow_mut()
+        .push((vec![ToolKind::Arrow], arrow_split.clone().upcast()));
+    pill.append(&arrow_split);
+
     for (tk, ic, tip) in [
-        (ToolKind::Arrow, Icon::Arrow, "Arrow (A)"),
         (ToolKind::Line, Icon::Line, "Line (L)"),
         (ToolKind::Rectangle, Icon::Rect, "Rectangle (R)"),
         (ToolKind::Ellipse, Icon::Ellipse, "Oval (O)"),
@@ -2813,7 +2855,206 @@ fn build_shapes_subbar(
     fill_mb.set_popover(Some(&fill_pop));
     pill.append(&fill_mb);
 
-    (pill, outline_dot, fill_dot)
+    (pill, outline_dot, fill_dot, arrow_menu_btn)
+}
+
+fn active_arrow_width_for_ui(cs: &CanvasState) -> f64 {
+    let raw = if cs.session.has_visible_selection() {
+        match cs
+            .session
+            .doc
+            .selected
+            .and_then(|i| cs.session.doc.annotations.get(i))
+        {
+            Some(Annotation::Arrow { width, .. }) => *width,
+            _ => cs.session.arrow_width,
+        }
+    } else {
+        cs.session.arrow_width
+    };
+    if raw.is_finite() {
+        snipv_core::clamp_safe(raw, MIN_ARROW_WIDTH, MAX_ARROW_WIDTH)
+    } else {
+        DEFAULT_ARROW_WIDTH
+    }
+}
+
+fn apply_arrow_width(cs: &mut CanvasState, width: f64) -> bool {
+    cs.session.arrow_width = width;
+    if cs.session.has_visible_selection()
+        && matches!(
+            cs.session
+                .doc
+                .selected
+                .and_then(|i| cs.session.doc.annotations.get(i)),
+            Some(Annotation::Arrow { .. })
+        )
+    {
+        cs.session.doc.update_selected_style(None, Some(width), None)
+    } else {
+        false
+    }
+}
+
+fn sync_arrow_preset_buttons(presets: &Rc<RefCell<Vec<(f64, gtk::Button)>>>, width: f64) {
+    for (preset_w, btn) in presets.borrow().iter() {
+        if (*preset_w - width).abs() < 0.5 {
+            btn.add_css_class("active");
+        } else {
+            btn.remove_css_class("active");
+        }
+    }
+}
+
+fn arrow_size_controls(
+    canvas: &Rc<EditorCanvas>,
+    settings: &Rc<RefCell<SnipSettings>>,
+    editor_weak: &EditorWeak,
+    pop: &gtk::Popover,
+) -> gtk::Box {
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
+
+    let title = eyebrow("Arrow size");
+    title.set_margin_start(9);
+    title.set_margin_end(9);
+    title.set_margin_top(4);
+    title.set_margin_bottom(2);
+    vbox.append(&title);
+
+    let initial_w = active_arrow_width_for_ui(&canvas.state.borrow());
+    let presets: Rc<RefCell<Vec<(f64, gtk::Button)>>> = Rc::default();
+    let syncing = Rc::new(Cell::new(false));
+    let size_adj = gtk::Adjustment::new(initial_w, MIN_ARROW_WIDTH, MAX_ARROW_WIDTH, 1.0, 2.0, 0.0);
+    let size_val = gtk::Label::new(Some(&format!("{} px", initial_w.round() as i32)));
+    size_val.add_css_class("pref-value");
+
+    for &(label, w) in ARROW_SIZE_PRESETS {
+        let btn = gtk::Button::new();
+        btn.add_css_class("sv-menu-item");
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        row.append(&arrow_size_preview(w));
+        let lbl = gtk::Label::new(Some(label));
+        lbl.set_halign(gtk::Align::Start);
+        lbl.set_hexpand(true);
+        row.append(&lbl);
+        let px_lbl = gtk::Label::new(Some(&format!("{} px", w.round() as i32)));
+        px_lbl.add_css_class("pref-value");
+        px_lbl.set_margin_start(14);
+        row.append(&px_lbl);
+        btn.set_child(Some(&row));
+
+        if (w - initial_w).abs() < 0.5 {
+            btn.add_css_class("active");
+        }
+
+        let c_ref = Rc::clone(canvas);
+        let s_ref = Rc::clone(settings);
+        let ew = Rc::clone(editor_weak);
+        let p_ref = pop.clone();
+        let presets_c = Rc::clone(&presets);
+        let adj_c = size_adj.clone();
+        let sv_c = size_val.clone();
+        let syn_c = Rc::clone(&syncing);
+        btn.connect_clicked(move |_| {
+            let modified = apply_arrow_width(&mut c_ref.state.borrow_mut(), w);
+            {
+                let mut s = s_ref.borrow_mut();
+                s.arrow_width = w;
+                let _ = s.save();
+            }
+            syn_c.set(true);
+            adj_c.set_value(w);
+            sv_c.set_text(&format!("{} px", w.round() as i32));
+            sync_arrow_preset_buttons(&presets_c, w);
+            syn_c.set(false);
+
+            c_ref.queue_draw();
+            p_ref.popdown();
+            with_editor(&ew, |ed| {
+                let is_arrow = ed.canvas.state.borrow().session.tool == ToolKind::Arrow;
+                if !is_arrow {
+                    ed.select_tool(ToolKind::Arrow);
+                }
+                if modified {
+                    ed.sync_status();
+                    ed.schedule_auto_copy();
+                }
+            });
+        });
+
+        presets.borrow_mut().push((w, btn.clone()));
+        vbox.append(&btn);
+    }
+
+    let rule = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    rule.add_css_class("sv-rule");
+    vbox.append(&rule);
+
+    let footer = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    footer.set_margin_top(4);
+    footer.set_margin_bottom(6);
+    footer.set_margin_start(9);
+    footer.set_margin_end(9);
+
+    let size_head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let size_lbl = eyebrow("Size");
+    size_lbl.set_hexpand(true);
+    size_head.append(&size_lbl);
+    size_head.append(&size_val);
+    footer.append(&size_head);
+
+    let scale = gtk::Scale::new(gtk::Orientation::Horizontal, Some(&size_adj));
+    scale.set_draw_value(false);
+    scale.set_size_request(210, -1);
+    {
+        let c_ref = Rc::clone(canvas);
+        let s_ref = Rc::clone(settings);
+        let ew = Rc::clone(editor_weak);
+        let presets_c = Rc::clone(&presets);
+        let sv_c = size_val.clone();
+        let syn_c = Rc::clone(&syncing);
+        size_adj.connect_value_changed(move |adj| {
+            let v = snipv_core::clamp_safe(adj.value().round(), MIN_ARROW_WIDTH, MAX_ARROW_WIDTH);
+            sv_c.set_text(&format!("{} px", v as i32));
+            sync_arrow_preset_buttons(&presets_c, v);
+            if syn_c.get() {
+                return;
+            }
+            let modified = apply_arrow_width(&mut c_ref.state.borrow_mut(), v);
+            {
+                let mut s = s_ref.borrow_mut();
+                s.arrow_width = v;
+                let _ = s.save();
+            }
+            c_ref.queue_draw();
+            if modified {
+                with_editor(&ew, |ed| {
+                    ed.sync_status();
+                    ed.schedule_auto_copy();
+                });
+            }
+        });
+    }
+    footer.append(&scale);
+    vbox.append(&footer);
+
+    {
+        let c_ref = Rc::clone(canvas);
+        let presets_c = Rc::clone(&presets);
+        let adj_c = size_adj;
+        let sv_c = size_val;
+        let syn_c = syncing;
+        pop.connect_map(move |_| {
+            let w = active_arrow_width_for_ui(&c_ref.state.borrow());
+            syn_c.set(true);
+            adj_c.set_value(w);
+            sv_c.set_text(&format!("{} px", w.round() as i32));
+            sync_arrow_preset_buttons(&presets_c, w);
+            syn_c.set(false);
+        });
+    }
+
+    vbox
 }
 
 fn build_capture_area_menu(

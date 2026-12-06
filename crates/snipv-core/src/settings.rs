@@ -20,6 +20,16 @@ impl Default for ThemeMode {
 
 pub const CURRENT_SETTINGS_VERSION: u32 = 2;
 
+pub const DEFAULT_ARROW_WIDTH: f64 = 8.0;
+pub const MIN_ARROW_WIDTH: f64 = 2.0;
+pub const MAX_ARROW_WIDTH: f64 = 36.0;
+pub const ARROW_SIZE_PRESETS: &[(&str, f64)] = &[
+    ("Thin", 4.0),
+    ("Medium", 8.0),
+    ("Large", 14.0),
+    ("Extra large", 22.0),
+];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnipSettings {
@@ -35,6 +45,8 @@ pub struct SnipSettings {
     pub delay_secs: u32,
     pub pen_color_hex: String,
     pub pen_width: f64,
+    #[serde(default = "default_arrow_width")]
+    pub arrow_width: f64,
     pub text_font_size: f64,
     pub text_pill_bg: bool,
     pub shape_fill_hex: Option<String>,
@@ -70,6 +82,7 @@ impl Default for SnipSettings {
             delay_secs: 0,
             pen_color_hex: "#EF4444".to_string(),
             pen_width: 4.0,
+            arrow_width: DEFAULT_ARROW_WIDTH,
             text_font_size: 24.0,
             text_pill_bg: false,
             shape_fill_hex: None,
@@ -114,6 +127,44 @@ impl SnipSettings {
         }
     }
 
+    fn clamp_fields(&mut self) {
+        self.glass_opacity = if self.glass_opacity.is_finite() {
+            self.glass_opacity.clamp(0.45, 0.98)
+        } else {
+            0.78
+        };
+        self.pen_width = if self.pen_width.is_finite() {
+            self.pen_width.clamp(1.0, 64.0)
+        } else {
+            4.0
+        };
+        self.arrow_width = if self.arrow_width.is_finite() {
+            self.arrow_width.clamp(MIN_ARROW_WIDTH, MAX_ARROW_WIDTH)
+        } else {
+            DEFAULT_ARROW_WIDTH
+        };
+        self.text_font_size = if self.text_font_size.is_finite() {
+            self.text_font_size.clamp(10.0, 96.0)
+        } else {
+            24.0
+        };
+        self.highlighter_width = if self.highlighter_width.is_finite() {
+            self.highlighter_width.clamp(2.0, 96.0)
+        } else {
+            24.0
+        };
+        self.blur_radius = self.blur_radius.clamp(2, 64);
+        self.pixelate_block_size = self.pixelate_block_size.clamp(2, 128);
+        self.snip_border_width = self.snip_border_width.clamp(1, 32);
+        self.delay_secs = self.delay_secs.min(60);
+        if self.save_dir.as_os_str().is_empty() {
+            self.save_dir = default_pictures_dir();
+        }
+        if self.video_save_dir.as_os_str().is_empty() {
+            self.video_save_dir = default_videos_dir();
+        }
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -121,36 +172,7 @@ impl SnipSettings {
         };
         let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
         let migrated = s.migrate_if_needed();
-        s.glass_opacity = if s.glass_opacity.is_finite() {
-            s.glass_opacity.clamp(0.45, 0.98)
-        } else {
-            0.78
-        };
-        s.pen_width = if s.pen_width.is_finite() {
-            s.pen_width.clamp(1.0, 64.0)
-        } else {
-            4.0
-        };
-        s.text_font_size = if s.text_font_size.is_finite() {
-            s.text_font_size.clamp(10.0, 96.0)
-        } else {
-            24.0
-        };
-        s.highlighter_width = if s.highlighter_width.is_finite() {
-            s.highlighter_width.clamp(2.0, 96.0)
-        } else {
-            24.0
-        };
-        s.blur_radius = s.blur_radius.clamp(2, 64);
-        s.pixelate_block_size = s.pixelate_block_size.clamp(2, 128);
-        s.snip_border_width = s.snip_border_width.clamp(1, 32);
-        s.delay_secs = s.delay_secs.min(60);
-        if s.save_dir.as_os_str().is_empty() {
-            s.save_dir = default_pictures_dir();
-        }
-        if s.video_save_dir.as_os_str().is_empty() {
-            s.video_save_dir = default_videos_dir();
-        }
+        s.clamp_fields();
         if migrated {
             let _ = s.save();
         }
@@ -202,6 +224,10 @@ impl SnipSettings {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_arrow_width() -> f64 {
+    DEFAULT_ARROW_WIDTH
 }
 
 fn default_pictures_dir() -> PathBuf {
@@ -256,5 +282,36 @@ mod tests {
             serde_json::from_str(r#"{"settings_version":2,"auto_copy_on_edit":true}"#).unwrap();
         assert!(!v2_on.migrate_if_needed());
         assert!(v2_on.auto_copy_on_edit);
+    }
+
+    #[test]
+    fn arrow_width_defaults_round_trips_and_clamps() {
+        let def = SnipSettings::default();
+        assert_eq!(def.arrow_width, DEFAULT_ARROW_WIDTH);
+        assert_eq!(def.arrow_width, 8.0);
+
+        let empty: SnipSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.arrow_width, 8.0);
+
+        let mut custom = empty.clone();
+        custom.arrow_width = 22.0;
+        let json = serde_json::to_string(&custom).unwrap();
+        let parsed: SnipSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.arrow_width, 22.0);
+
+        let mut too_small = empty.clone();
+        too_small.arrow_width = 0.25;
+        too_small.clamp_fields();
+        assert_eq!(too_small.arrow_width, MIN_ARROW_WIDTH);
+
+        let mut too_large = empty.clone();
+        too_large.arrow_width = 999.0;
+        too_large.clamp_fields();
+        assert_eq!(too_large.arrow_width, MAX_ARROW_WIDTH);
+
+        let mut nan = empty;
+        nan.arrow_width = f64::NAN;
+        nan.clamp_fields();
+        assert_eq!(nan.arrow_width, DEFAULT_ARROW_WIDTH);
     }
 }

@@ -221,10 +221,21 @@ impl Annotation {
                     h: (max_y - min_y) + width,
                 }
             }
-            Annotation::Line { start, end, width, .. }
-            | Annotation::Arrow { start, end, width, .. } => {
+            Annotation::Line { start, end, width, .. } => {
                 let r = RectF::from_points(start.0, start.1, end.0, end.1);
                 let pad = (*width).max(12.0);
+                RectF {
+                    x: r.x - pad,
+                    y: r.y - pad,
+                    w: r.w + pad * 2.0,
+                    h: r.h + pad * 2.0,
+                }
+            }
+            Annotation::Arrow { start, end, width, .. } => {
+                let r = RectF::from_points(start.0, start.1, end.0, end.1);
+                let len = dist(*start, *end);
+                let head_half_w = crate::geometry::arrow_head_len(*width, len) * 0.52;
+                let pad = head_half_w.max(*width * 0.5).max(12.0) + 2.0;
                 RectF {
                     x: r.x - pad,
                     y: r.y - pad,
@@ -281,9 +292,31 @@ impl Annotation {
                     .windows(2)
                     .any(|w| point_to_segment_dist(pt, w[0], w[1]) <= tol)
             }
-            Annotation::Line { start, end, width, .. }
-            | Annotation::Arrow { start, end, width, .. } => {
+            Annotation::Line { start, end, width, .. } => {
                 point_to_segment_dist(pt, *start, *end) <= tolerance + width * 0.5
+            }
+            Annotation::Arrow { start, end, width, .. } => {
+                if point_to_segment_dist(pt, *start, *end) <= tolerance + width * 0.5 {
+                    return true;
+                }
+                let dx = end.0 - start.0;
+                let dy = end.1 - start.1;
+                let len = (dx * dx + dy * dy).sqrt();
+                if len <= 1.0 {
+                    return false;
+                }
+                let ux = dx / len;
+                let uy = dy / len;
+                let head_len = crate::geometry::arrow_head_len(*width, len);
+                let head_half_w = head_len * 0.52;
+                let base = (end.0 - ux * head_len, end.1 - uy * head_len);
+                let v0 = *end;
+                let v1 = (base.0 - uy * head_half_w, base.1 + ux * head_half_w);
+                let v2 = (base.0 + uy * head_half_w, base.1 - ux * head_half_w);
+                point_in_triangle(pt, v0, v1, v2)
+                    || point_to_segment_dist(pt, v0, v1) <= tolerance
+                    || point_to_segment_dist(pt, v1, v2) <= tolerance
+                    || point_to_segment_dist(pt, v2, v0) <= tolerance
             }
             Annotation::Rectangle { rect, width, fill, .. } => {
                 if fill.is_some() {
@@ -481,4 +514,17 @@ fn point_to_segment_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     let t = (((p.0 - a.0) * abx + (p.1 - a.1) * aby) / len_sq).clamp(0.0, 1.0);
     let proj = (a.0 + t * abx, a.1 + t * aby);
     dist(p, proj)
+}
+
+fn sign(p1: (f64, f64), p2: (f64, f64), p3: (f64, f64)) -> f64 {
+    (p1.0 - p3.0) * (p2.1 - p3.1) - (p2.0 - p3.0) * (p1.1 - p3.1)
+}
+
+fn point_in_triangle(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
+    let d1 = sign(p, a, b);
+    let d2 = sign(p, b, c);
+    let d3 = sign(p, c, a);
+    let has_neg = (d1 < 0.0) || (d2 < 0.0) || (d3 < 0.0);
+    let has_pos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0);
+    !(has_neg && has_pos)
 }

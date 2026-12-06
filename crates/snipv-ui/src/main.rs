@@ -693,6 +693,7 @@ fn render_preview_png(
             Some("pen") => Some(ed.pen_menu.clone()),
             Some("highlighter") => Some(ed.hl_menu.clone()),
             Some("shapes") => Some(ed.shapes_menu.clone()),
+            Some("arrow") => Some(ed.arrow_menu_btn.clone()),
             Some("hide") => Some(ed.redact_menu.clone()),
             Some("eraser") => Some(ed.eraser_menu.clone()),
             Some("more") => Some(ed.settings_menu.clone()),

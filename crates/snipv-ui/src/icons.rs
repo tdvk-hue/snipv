@@ -684,3 +684,60 @@ fn draw_icon_accented(cr: &cairo::Context, kind: Icon, accent: Option<Color>) {
         }
     }
 }
+
+/// Crisp horizontal arrow preview (`44 × 20`) scaled smoothly for the Arrow size dropdown.
+pub fn arrow_size_preview(width_px: f64) -> gtk::DrawingArea {
+    let da = gtk::DrawingArea::new();
+    da.set_content_width(44);
+    da.set_content_height(20);
+    da.set_halign(gtk::Align::Center);
+    da.set_valign(gtk::Align::Center);
+    da.set_can_target(false);
+    da.add_css_class("sv-icon");
+
+    let w = if width_px.is_finite() {
+        snipv_core::clamp_safe(
+            width_px,
+            snipv_core::MIN_ARROW_WIDTH,
+            snipv_core::MAX_ARROW_WIDTH,
+        )
+    } else {
+        snipv_core::DEFAULT_ARROW_WIDTH
+    };
+    let stroke = snipv_core::clamp_safe(0.45 + w * 0.265, 1.2, 7.5);
+    let head_len = snipv_core::clamp_safe(4.2 + w * 0.48, 5.2, 16.0);
+    let head_half_w = head_len * 0.52;
+
+    da.set_draw_func(move |da, cr, width, height| {
+        let fg = da.color();
+        cr.set_source_rgba(
+            fg.red() as f64,
+            fg.green() as f64,
+            fg.blue() as f64,
+            fg.alpha() as f64,
+        );
+        cr.save().ok();
+        let sx = width as f64 / 44.0;
+        let sy = height as f64 / 20.0;
+        cr.scale(sx, sy);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_join(cairo::LineJoin::Round);
+        cr.set_line_width(stroke);
+
+        let end_x = 40.0;
+        let cy = 10.0;
+        let shaft_end_x = end_x - head_len * 0.65;
+        cr.move_to(4.0, cy);
+        cr.line_to(shaft_end_x, cy);
+        let _ = cr.stroke();
+
+        let base_x = end_x - head_len;
+        cr.move_to(end_x, cy);
+        cr.line_to(base_x, cy - head_half_w);
+        cr.line_to(base_x, cy + head_half_w);
+        cr.close_path();
+        let _ = cr.fill();
+        cr.restore().ok();
+    });
+    da
+}

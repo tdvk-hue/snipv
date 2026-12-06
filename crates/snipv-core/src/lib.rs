@@ -27,4 +27,7 @@ pub use recording::{
     ffmpeg_mux_args, ffmpeg_mux_tracks, ffmpeg_trim_args, format_mmss, format_mmss_tenths,
     safe_ffmpeg_path, stage_rect_to_logical, unique_file_name,
 };
-pub use settings::{SnipSettings, ThemeMode};
+pub use settings::{
+    ARROW_SIZE_PRESETS, DEFAULT_ARROW_WIDTH, MAX_ARROW_WIDTH, MIN_ARROW_WIDTH, SnipSettings,
+    ThemeMode,
+};
