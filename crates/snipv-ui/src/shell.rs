@@ -107,6 +107,31 @@ impl ShellBridge {
         .is_ok()
     }
 
+    /// Asks the Shell to grab the full stage immediately (used when "Full screen" mode is
+    /// chosen in the editor's area selector before clicking + New).
+    pub fn capture_stage(&self) -> Option<String> {
+        let bus = self
+            .bus
+            .clone()
+            .or_else(|| gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok())?;
+        let reply = bus
+            .call_sync(
+                Some(BUS),
+                PATH,
+                BUS,
+                "CaptureStage",
+                None,
+                None,
+                gio::DBusCallFlags::NO_AUTO_START,
+                3000,
+                gio::Cancellable::NONE,
+            )
+            .ok()?;
+        let (png_path, _scale, _wins): (String, f64, Vec<(i32, i32, i32, i32, String, String)>) =
+            reply.get()?;
+        Some(png_path)
+    }
+
     /// Tells the Shell bridge which part of the screen is about to be recorded (logical
     /// pixels; `None` = whole screen) so it can park the recording bar outside that area.
     pub fn set_recording_area(&self, area: Option<RecordArea>) {
@@ -234,6 +259,25 @@ pub fn runtime_dir() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
     base.join("snipv")
+}
+
+/// Keeps the GNOME extension's capture-mode key in sync when the user changes it in the
+/// editor toolbar, without ever panicking if the schema isn't installed in a test sandbox.
+pub fn sync_capture_mode_gsettings(mode: snipv_core::CaptureMode) {
+    let Some(val) = (match mode {
+        snipv_core::CaptureMode::Rectangle => Some("rectangle"),
+        snipv_core::CaptureMode::Window => Some("window"),
+        snipv_core::CaptureMode::Freeform => Some("freeform"),
+        snipv_core::CaptureMode::Fullscreen => None,
+    }) else {
+        return;
+    };
+    if let Some(src) = gio::SettingsSchemaSource::default() {
+        if src.lookup("org.gnome.shell.extensions.snipv", true).is_some() {
+            let s = gio::Settings::new("org.gnome.shell.extensions.snipv");
+            let _ = s.set_string("capture-mode", val);
+        }
+    }
 }
 
 pub struct GlassTracker {

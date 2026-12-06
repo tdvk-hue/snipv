@@ -14,10 +14,10 @@ use recorder::{
     start_recording,
 };
 use render::{generate_setup_notice_rgba, load_rgba_from_file};
-use shell::ShellBridge;
+use shell::{ShellBridge, sync_capture_mode_gsettings};
 use snipv_core::{
-    CaptureKind, RecordArea, RecordingAudio, RectI, SnipDocument, SnipSettings, ToolKind,
-    freeform_mask_crop, stage_rect_to_logical,
+    CaptureKind, CaptureMode, RecordArea, RecordingAudio, RectI, SnipDocument, SnipSettings,
+    ToolKind, freeform_mask_crop, stage_rect_to_logical,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -34,13 +34,14 @@ fn main() -> glib::ExitCode {
 
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
         let Some(out_path) = args.get(pos + 1).cloned() else {
-            eprintln!("usage: --render-preview <png-path> [--dark|--light] [--crop|--text-actions|--recording-bar]");
+            eprintln!("usage: --render-preview <png-path> [--dark|--light] [--home|--crop|--text-actions|--recording-bar]");
             return glib::ExitCode::FAILURE;
         };
         let is_dark = !args.iter().any(|a| a == "--light");
         let overlay_mode = args.iter().any(|a| a == "--overlay");
         let video_overlay_mode = args.iter().any(|a| a == "--video-overlay");
         let recording_bar_mode = args.iter().any(|a| a == "--recording-bar");
+        let home_mode = args.iter().any(|a| a == "--home");
         let crop_mode = args.iter().any(|a| a == "--crop");
         let text_actions_mode = args.iter().any(|a| a == "--text-actions");
         // `--menu pen|highlighter|shapes|hide|eraser|more` also opens that menu in the picture
@@ -61,6 +62,7 @@ fn main() -> glib::ExitCode {
             overlay_mode,
             video_overlay_mode,
             recording_bar_mode,
+            home_mode,
             crop_mode,
             text_actions_mode,
             menu,
@@ -69,11 +71,8 @@ fn main() -> glib::ExitCode {
     }
 
     let background = args.iter().any(|a| a == "--background");
-    // A plain start (no arguments, or just `--capture`) only needs to poke the running copy.
-    // Everything else (`--open`, `--capture-video`, `--shell-…`) carries information and is
-    // forwarded whole by GApplication below.
-    let plain_start = args.iter().all(|a| a == "--capture");
-    if !background && plain_start && activate_running(APP_ID) {
+    // A plain launch (no arguments) opens the compact Home window (like Windows Snipping Tool).
+    if !background && args.is_empty() && activate_running(APP_ID) {
         return glib::ExitCode::SUCCESS;
     }
 
@@ -99,7 +98,7 @@ fn main() -> glib::ExitCode {
         let st = Rc::clone(&state);
         app.connect_activate(move |_| {
             if let Some(ui) = st.borrow().as_ref() {
-                ui.start_capture(false, CaptureKind::Photo);
+                ui.show_home_or_present();
             }
         });
     }
@@ -154,10 +153,14 @@ fn main() -> glib::ExitCode {
                     ui.capture_cancelled();
                     return glib::ExitCode::SUCCESS;
                 }
-                if cmd_args.iter().any(|a| a == "--capture-video") {
-                    ui.start_capture(false, CaptureKind::Video);
+                if cmd_args.iter().any(|a| a == "--home") {
+                    ui.show_home_or_present();
+                } else if cmd_args.iter().any(|a| a == "--capture-video") {
+                    ui.start_capture(false, CaptureKind::Video, None);
+                } else if cmd_args.iter().any(|a| a == "--capture") {
+                    ui.start_capture(false, CaptureKind::Photo, None);
                 } else if !cmd_args.iter().any(|a| a == "--background") {
-                    ui.start_capture(false, CaptureKind::Photo);
+                    ui.show_home_or_present();
                 }
             }
             glib::ExitCode::SUCCESS
@@ -319,14 +322,28 @@ impl SnipVApp {
             Rc::clone(&self.settings),
             self.dyn_css.clone(),
             initial_doc,
-            Rc::new(move || {
+            Rc::new(move |kind, mode| {
                 if let Some(me) = weak_self.upgrade() {
-                    me.start_capture(true, CaptureKind::Photo);
+                    me.start_capture(true, kind, Some(mode));
                 }
             }),
         );
         *self.editor.borrow_mut() = Some(Rc::clone(&ed));
         ed
+    }
+
+    fn show_home_or_present(self: &Rc<Self>) {
+        if let Some(ed) = self.editor.borrow().as_ref() {
+            if !ed.is_home() {
+                ed.present();
+            } else {
+                ed.show_home();
+            }
+            return;
+        }
+        let blank = snipv_core::RgbaBuffer::new_empty(64, 36);
+        let ed = self.ensure_editor(SnipDocument::new(blank));
+        ed.show_home();
     }
 
     /// Tells the user something in plain words: as a toast when the editor is on screen,
@@ -368,7 +385,15 @@ impl SnipVApp {
     ///
     /// `use_delay`: true for the editor's New button (honours the chosen delay, so a menu can
     /// be opened first); false for a hotkey or command, which is always instant.
-    fn start_capture(self: &Rc<Self>, use_delay: bool, kind: CaptureKind) {
+    fn start_capture(
+        self: &Rc<Self>,
+        use_delay: bool,
+        kind: CaptureKind,
+        explicit_mode: Option<CaptureMode>,
+    ) {
+        if let Some(mode) = explicit_mode {
+            sync_capture_mode_gsettings(mode);
+        }
         // Win+Shift+R while recording = stop and save (the same key starts and stops).
         if kind == CaptureKind::Video {
             let running = self.recording.borrow().clone();
@@ -399,6 +424,12 @@ impl SnipVApp {
         let run = move || {
             if me.capture_delay_gen.get() != seq {
                 return;
+            }
+            if kind == CaptureKind::Photo && explicit_mode == Some(CaptureMode::Fullscreen) {
+                if let Some(png) = me.shell.capture_stage() {
+                    me.snip_from_shell(&png, None);
+                    return;
+                }
             }
             let kind_name = if kind == CaptureKind::Video { "video" } else { "photo" };
             if me.shell.begin_capture(kind_name) {
@@ -530,6 +561,7 @@ fn render_preview_png(
     overlay_mode: bool,
     video_overlay_mode: bool,
     recording_bar_mode: bool,
+    home_mode: bool,
     crop_mode: bool,
     text_actions_mode: bool,
     menu: Option<String>,
@@ -551,6 +583,8 @@ fn render_preview_png(
 
     let (win_w, win_h) = if recording_bar_mode {
         (460, 120)
+    } else if home_mode {
+        (600, 320)
     } else {
         (EDITOR_W + 48, EDITOR_H + 48)
     };
@@ -584,34 +618,38 @@ fn render_preview_png(
             settings,
             dyn_css,
             doc,
-            Rc::new(|| {}),
+            Rc::new(|_, _| {}),
         );
-        if crop_mode {
-            ed.select_tool(ToolKind::Crop);
-            if let Some(cr) = crop_rect {
-                ed.set_crop_rect(cr);
+        if home_mode {
+            ed.show_home();
+        } else {
+            if crop_mode {
+                ed.select_tool(ToolKind::Crop);
+                if let Some(cr) = crop_rect {
+                    ed.set_crop_rect(cr);
+                }
             }
-        }
-        if text_actions_mode {
-            ed.show_sample_text_actions();
-        }
-        match tool.as_deref() {
-            Some("v") => {
-                ed.select_tool(ToolKind::Select);
-                // Show the arrow selected, with its grab-handles
-                let mut s = ed.canvas.state.borrow_mut();
-                s.session.doc.selected = s
-                    .session
-                    .doc
-                    .annotations
-                    .iter()
-                    .position(|a| matches!(a, snipv_core::Annotation::Arrow { .. }));
+            if text_actions_mode {
+                ed.show_sample_text_actions();
             }
-            Some("a") => ed.select_tool(ToolKind::Arrow),
-            Some("h") => ed.select_tool(ToolKind::Highlighter),
-            Some("b") => ed.select_tool(ToolKind::Blur),
-            Some("t") => ed.select_tool(ToolKind::Text),
-            _ => {}
+            match tool.as_deref() {
+                Some("v") => {
+                    ed.select_tool(ToolKind::Select);
+                    // Show the arrow selected, with its grab-handles
+                    let mut s = ed.canvas.state.borrow_mut();
+                    s.session.doc.selected = s
+                        .session
+                        .doc
+                        .annotations
+                        .iter()
+                        .position(|a| matches!(a, snipv_core::Annotation::Arrow { .. }));
+                }
+                Some("a") => ed.select_tool(ToolKind::Arrow),
+                Some("h") => ed.select_tool(ToolKind::Highlighter),
+                Some("b") => ed.select_tool(ToolKind::Blur),
+                Some("t") => ed.select_tool(ToolKind::Text),
+                _ => {}
+            }
         }
         menu_button = match menu.as_deref() {
             Some("pen") => Some(ed.pen_menu.clone()),
@@ -624,7 +662,11 @@ fn render_preview_png(
         };
         ed.win.set_child(gtk::Widget::NONE);
         ed.frame.add_css_class("preview-shadow");
-        ed.frame.set_size_request(EDITOR_W, EDITOR_H);
+        if home_mode {
+            ed.frame.set_size_request(552, 272);
+        } else {
+            ed.frame.set_size_request(EDITOR_W, EDITOR_H);
+        }
         ed.frame.set_margin_top(24);
         ed.frame.set_margin_bottom(24);
         ed.frame.set_margin_start(24);

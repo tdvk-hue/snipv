@@ -20,12 +20,13 @@ reasonably possible.
 | Shell bridge | `extension/snipv@thomasdavik` | The only JavaScript, because GNOME Shell extensions must be JS. Hotkeys (`Win+Shift+S` and `Win+Shift+R`), **the capture screen itself (`overlay.js` + `stylesheet.css`)**, glass blur, clipboard, and placing the recording bar. It holds exactly what only the compositor can do; what happens with a snip or recording is the Rust app's job. Never move app logic here. Note: on Wayland a window is announced before it has an app id or title, so the bridge identifies windows when those arrive (`_trackWindow`). |
 | Test tool | `tools/headless` | Invisible GNOME Shell + real pointer/keyboard driver that aims by name + scenarios. See "Checking your work". |
 | README pictures | `docs/screenshots` | The only PNGs in Git (`.gitignore` exception). Taken by the test tool; refresh them from `_work/headless/` after a visible change. |
+| App icon | `assets/icons/local.snipv.ui.svg` | Custom scalable vector app icon (layered light tile, rounded red-orange dashed frame, metallic scissor blades, sky-blue handles), installed to `hicolor/scalable/apps/` via `install.sh`. |
 
 ### `snipv-ui` files
-- `main.rs` — start-up, single-instance handling, `start_capture(use_delay, kind)`, `--open` (pictures and videos), `--capture-video`, and the headless `--render-preview` screenshot mode.
+- `main.rs` — start-up, single-instance handling (plain launch opens the compact Windows-style Home window; `--capture` / hotkey captures straight away), `start_capture(use_delay, kind, explicit_mode)`, `--open` (pictures and videos), `--capture-video`, `--home`, and headless `--render-preview`.
 - (The capture screen is **not** in the app: see `extension/.../overlay.js` and the "Capture" rules below.)
 - `recorder.rs` — screen recording controller (`org.gnome.Shell.Screencast` D-Bus + `pw-record` PipeWire audio + `ffmpeg` muxing), the floating recording bar, and `VideoReviewBox` (`gtk::Video`, one trim track with two handles, Save trimmed copy, Save as GIF, Copy, Show in folder, Share).
-- `editor_window.rs` — the editor: toolbar, photo/video `gtk::Stack`, menus, shortcuts, undo/redo policy (`step_history`), copy/save/open/share/print, Text actions OCR overlay, toasts, status bar.
+- `editor_window.rs` — slim Windows-style title bar (`AppLogo` + Min/Max/Close), custom `ResponsiveBar` widget (self-measuring 4-tier overflow down to `480 px` with `»` menu), Windows-ordered toolbar (`+ New`, Photo/Video toggle, Capture Area `▾`, Timer `▾`; Pen/Highlighter/Eraser/Shapes | Select/Text/Hide | Crop/Picker/Text Actions | Undo/Redo; floppy-disk Save, Copy, `...`), floating Shapes sub-toolbar, Home/Photo/Video `gtk::Stack` (`hhomogeneous = false`), shortcuts, undo/redo (`step_history`), copy/save/open/share/print, OCR overlay, toasts, and status bar.
 - `canvas.rs` — the drawing area: delegates pointer/drag/crop/undo to `EditorSession`, renders annotations/selection handles/crop frame/live OCR word highlights cleanly without holding `RefCell` borrows across GTK calls.
 - `render.rs` — turns a document into pixels (screen, clipboard, file, print, optional snip border) and loads pictures.
 - `icons.rs` — Snippit's own icon set, drawn with Cairo.
@@ -107,10 +108,13 @@ reasonably possible.
 - 100 % zoom means one screenshot pixel = one physical pixel, also at 125 % display scaling.
 
 ## Design rules
-- Icons come from `icons.rs` only. No emoji, no Unicode symbols, no theme icons in buttons. New icon = new `Icon` variant drawn on the 20 × 20 grid, 1.5 stroke, round caps.
+- Icons come from `icons.rs` only (20 × 20 Cairo grid, 1.5 stroke, round caps; Pen nib & Highlighter chisel tip show live active ink colour; Save uses a classic floppy disk) plus `assets/icons/local.snipv.ui.svg` for the desktop/dock icon and matching `AppLogo` in the title bar.
 - Colours come from the `--sv-*` tokens at the top of `theme.rs`. No hard-coded colours in widgets; every token has a dark and a light value.
-- One top bar: the toolbar is the title bar (drag to move). Left: New + delay. Centre: tools in Windows order (pen, highlighter, eraser, shapes, … crop) then undo/redo. Right: Copy, Save, ⋯, close.
-- Buttons are icon-only with a tooltip that names the shortcut. Text only where the action is the main one (New, Copy, Crop, Cancel).
+- Two-tier Windows 11 top chrome (`editor_window.rs`): slim drag-able title bar (`AppLogo` + `"Snippit"` + Minimize / Maximize / Close) above an airy Windows-ordered toolbar (`+ New`, Photo/Video switch, Capture Area `▾`, Timer `▾` · `Pen`, `Highlighter`, `Eraser`, `Shapes`, `Select`, `Text`, `Blur/Pixelate`, `Crop`, `Picker`, `Text actions`, `Undo`, `Redo` · `Save`, `Copy`, `»` overflow, `...`).
+- Self-measuring `ResponsiveBar` adapts smoothly across 4 tiers (`Wide` -> `Medium` icon-only Copy -> `Narrow` with Area/Timer/Picker/Text Actions in `»` -> `Compact` down to `480 px` minimum window width with zero clipping; `hhomogeneous = false` on `body_stack` keeps Home/Video pages from bloating minimum size).
+- Clicking `Shapes` activates/toggles the floating Shapes sub-toolbar (Arrow, Line, Box, Oval, Step, Outline `▾`, Fill `▾`) below the toolbar.
+- Plain launcher start opens the compact Windows-style Home launch window (`show_home`, `560×280`) while `Win+Shift+S` and `snipv --capture` launch capture immediately.
+- Buttons are icon-only with a tooltip that names the shortcut. Text only where the action is the main one (New, Copy in Wide mode, Crop, Cancel, Outline, Fill).
 - The bottom bar shows: picture size · one plain sentence about the active tool · zoom. While cropping, the crop size and Cancel / Crop take the sentence's place. No shortcut lists there (they live under ⋯).
 - Wording is plain and friendly, sentence case, no jargon ("picture", not "buffer"; "Crop", not "Apply crop operation").
 - Destructive actions say how to get back ("Ctrl+Z brings it back").
@@ -137,6 +141,7 @@ tools/headless/run.sh python3 tools/headless/scenario_draw_crop_undo.py
 tools/headless/run.sh python3 tools/headless/scenario_crop_fills.py
 tools/headless/run.sh python3 tools/headless/scenario_capture_layer.py
 tools/headless/run.sh python3 tools/headless/scenario_window_fit.py
+tools/headless/run.sh python3 tools/headless/scenario_ui_responsive.py     # THEME=light|dark
 tools/headless/run.sh python3 tools/headless/scenario_menus_text.py
 tools/headless/run.sh python3 tools/headless/scenario_record_trim.py        # THEME=light|dark
 tools/headless/run.sh python3 tools/headless/scenario_fullscreen_record.py

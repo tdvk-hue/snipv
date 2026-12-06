@@ -13,6 +13,18 @@ use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    AppLogo,
+    WinMinimize,
+    WinMaximize,
+    WinRestore,
+    Camera,
+    Video,
+    CaptureRect,
+    CaptureWindow,
+    CaptureFull,
+    CaptureFreeform,
+    Shapes,
+    Overflow,
     Plus,
     Minus,
     Cursor,
@@ -62,9 +74,13 @@ pub struct IconView {
 impl IconView {
     pub fn new(kind: Icon) -> Self {
         let (w, h) = if kind == Icon::Chevron { (10, 20) } else { (20, 20) };
+        Self::new_sized(kind, w, h)
+    }
+
+    pub fn new_sized(kind: Icon, width: i32, height: i32) -> Self {
         let da = gtk::DrawingArea::new();
-        da.set_content_width(w);
-        da.set_content_height(h);
+        da.set_content_width(width);
+        da.set_content_height(height);
         da.set_halign(gtk::Align::Center);
         da.set_valign(gtk::Align::Center);
         da.set_can_target(false);
@@ -88,11 +104,11 @@ impl IconView {
                 let _ = cr.save();
                 cr.scale(w as f64 / grid_w, h as f64 / 20.0);
                 if let Some(c) = accent.get() {
-                    // Tool glyph sits slightly higher, with the current ink colour underneath.
+                    // Tool glyph sits slightly higher, with the current ink colour on nib + bar.
                     let _ = cr.save();
                     cr.translate(1.6, 0.0);
                     cr.scale(0.84, 0.84);
-                    draw_icon(cr, k);
+                    draw_icon_accented(cr, k, Some(c));
                     let _ = cr.restore();
                     rounded(cr, 3.0, 16.6, 14.0, 2.8, 1.4);
                     cr.set_source_rgba(c.r, c.g, c.b, 1.0);
@@ -189,12 +205,129 @@ fn dot(cr: &cairo::Context, x: f64, y: f64, r: f64) {
 
 /// Draws `kind` in the current source colour on a 20 × 20 grid (10 × 20 for the chevron).
 pub fn draw_icon(cr: &cairo::Context, kind: Icon) {
+    draw_icon_accented(cr, kind, None);
+}
+
+fn draw_icon_accented(cr: &cairo::Context, kind: Icon, accent: Option<Color>) {
     cr.set_line_width(1.5);
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
     cr.new_path();
 
     match kind {
+        Icon::AppLogo => {
+            let _ = cr.save();
+            // Back subtle tile
+            rounded(cr, 4.2, 4.2, 13.6, 13.6, 2.6);
+            cr.set_source_rgba(0.86, 0.89, 0.93, 0.95);
+            let _ = cr.fill();
+            // Front light tile
+            rounded(cr, 1.0, 1.0, 13.8, 13.8, 2.6);
+            cr.set_source_rgba(0.97, 0.98, 0.99, 1.0);
+            let _ = cr.fill_preserve();
+            cr.set_line_width(0.6);
+            cr.set_source_rgba(0.65, 0.70, 0.78, 0.7);
+            let _ = cr.stroke();
+            // Red-orange dashed selection corners
+            cr.set_source_rgba(0.93, 0.25, 0.08, 1.0);
+            cr.set_line_width(1.5);
+            poly(cr, &[(3.2, 5.4), (3.2, 3.2), (5.4, 3.2)], false);
+            poly(cr, &[(7.8, 3.2), (10.2, 3.2)], false);
+            poly(cr, &[(3.2, 7.6), (3.2, 10.2), (5.2, 10.2)], false);
+            let _ = cr.stroke();
+            // Steel scissor blades
+            cr.set_source_rgba(0.55, 0.60, 0.68, 1.0);
+            cr.set_line_width(2.0);
+            poly(cr, &[(11.4, 4.8), (11.4, 13.4)], false);
+            poly(cr, &[(5.2, 10.6), (13.6, 10.6)], false);
+            let _ = cr.stroke();
+            // Sky-blue finger loops
+            cr.set_source_rgba(0.14, 0.62, 0.95, 1.0);
+            cr.set_line_width(1.7);
+            dot(cr, 16.0, 10.6, 2.1);
+            dot(cr, 11.4, 15.8, 2.1);
+            let _ = cr.stroke();
+            let _ = cr.restore();
+        }
+        Icon::WinMinimize => {
+            poly(cr, &[(5.0, 10.5), (15.0, 10.5)], false);
+            let _ = cr.stroke();
+        }
+        Icon::WinMaximize => {
+            rounded(cr, 5.0, 5.0, 10.0, 10.0, 1.5);
+            let _ = cr.stroke();
+        }
+        Icon::WinRestore => {
+            rounded(cr, 4.5, 6.8, 8.6, 8.6, 1.3);
+            let _ = cr.stroke();
+            poly(cr, &[(7.2, 6.8), (7.2, 4.5), (15.5, 4.5), (15.5, 12.8), (13.1, 12.8)], false);
+            let _ = cr.stroke();
+        }
+        Icon::Camera => {
+            poly(
+                cr,
+                &[
+                    (3.2, 6.6),
+                    (6.6, 6.6),
+                    (7.8, 4.4),
+                    (12.2, 4.4),
+                    (13.4, 6.6),
+                    (16.8, 6.6),
+                    (16.8, 15.6),
+                    (3.2, 15.6),
+                ],
+                true,
+            );
+            let _ = cr.stroke();
+            dot(cr, 10.0, 11.0, 2.7);
+            let _ = cr.stroke();
+        }
+        Icon::Video => {
+            rounded(cr, 3.0, 5.8, 9.6, 8.4, 1.8);
+            let _ = cr.stroke();
+            poly(cr, &[(12.8, 8.4), (17.0, 6.0), (17.0, 14.0), (12.8, 11.6)], true);
+            let _ = cr.stroke();
+        }
+        Icon::CaptureRect => {
+            rounded(cr, 3.2, 4.8, 13.6, 10.4, 2.0);
+            cr.set_dash(&[2.1, 2.5], 0.0);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+        }
+        Icon::CaptureWindow => {
+            rounded(cr, 3.2, 4.2, 13.6, 11.6, 2.2);
+            poly(cr, &[(3.4, 7.8), (16.6, 7.8)], false);
+            let _ = cr.stroke();
+        }
+        Icon::CaptureFull => {
+            poly(cr, &[(3.8, 7.4), (3.8, 3.8), (7.4, 3.8)], false);
+            poly(cr, &[(12.6, 3.8), (16.2, 3.8), (16.2, 7.4)], false);
+            poly(cr, &[(16.2, 12.6), (16.2, 16.2), (12.6, 16.2)], false);
+            poly(cr, &[(7.4, 16.2), (3.8, 16.2), (3.8, 12.6)], false);
+            let _ = cr.stroke();
+        }
+        Icon::CaptureFreeform => {
+            cr.move_to(10.2, 3.6);
+            cr.curve_to(14.8, 3.4, 17.4, 6.6, 16.4, 9.8);
+            cr.curve_to(15.4, 13.0, 11.6, 12.4, 9.8, 14.6);
+            cr.curve_to(8.0, 16.8, 3.6, 16.0, 3.6, 11.4);
+            cr.curve_to(3.6, 7.2, 5.8, 3.8, 10.2, 3.6);
+            cr.close_path();
+            cr.set_dash(&[2.1, 2.5], 0.0);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+        }
+        Icon::Shapes => {
+            dot(cr, 7.8, 7.8, 4.4);
+            let _ = cr.stroke();
+            rounded(cr, 8.4, 8.4, 8.2, 8.2, 1.4);
+            let _ = cr.stroke();
+        }
+        Icon::Overflow => {
+            poly(cr, &[(5.6, 6.2), (9.4, 10.0), (5.6, 13.8)], false);
+            poly(cr, &[(10.6, 6.2), (14.4, 10.0), (10.6, 13.8)], false);
+            let _ = cr.stroke();
+        }
         Icon::Plus => {
             poly(cr, &[(10.0, 4.5), (10.0, 15.5)], false);
             poly(cr, &[(4.5, 10.0), (15.5, 10.0)], false);
@@ -221,6 +354,13 @@ pub fn draw_icon(cr: &cairo::Context, kind: Icon) {
             let _ = cr.stroke();
         }
         Icon::Pen => {
+            if let Some(c) = accent {
+                let _ = cr.save();
+                cr.set_source_rgba(c.r, c.g, c.b, 1.0);
+                poly(cr, &[(3.8, 16.2), (4.7, 12.5), (7.5, 15.3)], true);
+                let _ = cr.fill();
+                let _ = cr.restore();
+            }
             poly(
                 cr,
                 &[(3.8, 16.2), (4.7, 12.5), (13.4, 3.8), (16.2, 6.6), (7.5, 15.3)],
@@ -231,6 +371,17 @@ pub fn draw_icon(cr: &cairo::Context, kind: Icon) {
         }
         Icon::Highlighter => {
             // Chunky marker: wide barrel, narrow neck, flat chisel tip
+            if let Some(c) = accent {
+                let _ = cr.save();
+                cr.set_source_rgba(c.r, c.g, c.b, 1.0);
+                poly(cr, &[(5.4, 12.8), (2.8, 16.6), (6.2, 16.6), (7.2, 14.6)], true);
+                let _ = cr.fill();
+                let _ = cr.restore();
+            } else {
+                poly(cr, &[(5.4, 12.8), (2.8, 16.6), (6.2, 16.6), (7.2, 14.6)], true);
+                let _ = cr.fill_preserve();
+                let _ = cr.stroke();
+            }
             poly(
                 cr,
                 &[(11.0, 2.8), (17.2, 9.0), (12.2, 14.0), (6.0, 7.8)],
@@ -238,9 +389,10 @@ pub fn draw_icon(cr: &cairo::Context, kind: Icon) {
             );
             poly(cr, &[(7.4, 9.2), (4.6, 12.0), (8.0, 15.4), (10.8, 12.6)], false);
             let _ = cr.stroke();
-            poly(cr, &[(5.4, 12.8), (2.8, 16.6), (6.2, 16.6), (7.2, 14.6)], true);
-            let _ = cr.fill_preserve();
-            let _ = cr.stroke();
+            if accent.is_some() {
+                poly(cr, &[(5.4, 12.8), (2.8, 16.6), (6.2, 16.6), (7.2, 14.6)], true);
+                let _ = cr.stroke();
+            }
         }
         Icon::Eraser => {
             poly(
@@ -370,9 +522,21 @@ pub fn draw_icon(cr: &cairo::Context, kind: Icon) {
             let _ = cr.stroke();
         }
         Icon::Save => {
-            poly(cr, &[(10.0, 3.4), (10.0, 12.2)], false);
-            poly(cr, &[(6.4, 8.8), (10.0, 12.4), (13.6, 8.8)], false);
-            poly(cr, &[(4.0, 13.6), (4.0, 16.4), (16.0, 16.4), (16.0, 13.6)], false);
+            // Classic floppy disk (matches Windows Snipping Tool)
+            poly(
+                cr,
+                &[
+                    (4.0, 4.0),
+                    (13.4, 4.0),
+                    (16.0, 6.6),
+                    (16.0, 16.0),
+                    (4.0, 16.0),
+                ],
+                true,
+            );
+            poly(cr, &[(7.0, 4.0), (7.0, 7.6), (12.8, 7.6), (12.8, 4.0)], false);
+            poly(cr, &[(11.0, 5.0), (11.0, 6.6)], false);
+            poly(cr, &[(6.4, 16.0), (6.4, 11.2), (13.6, 11.2), (13.6, 16.0)], false);
             let _ = cr.stroke();
         }
         Icon::More => {

@@ -10,6 +10,7 @@ gnome-extensions disable "$UUID" 2>/dev/null || true
 rm -rf "$EXT" \
     "$BIN" \
     "$HOME/.local/bin/snippit" \
+    "$HOME/.local/share/icons/hicolor/scalable/apps/local.snipv.ui.svg" \
     "$HOME/.local/share/dbus-1/services/local.snipv.ui.service" \
     "$HOME/.config/autostart/snipv-ui.desktop" \
     "$HOME/.local/share/applications/local.snipv.ui.desktop"

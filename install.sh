@@ -41,10 +41,13 @@ echo "== Building release binary"
 cargo build --release --offline --workspace
 
 echo "== Installing Snippit binary and desktop/D-Bus entries"
-mkdir -p "$BIN_DIR" "$HOME/.local/share/dbus-1/services" "$HOME/.config/autostart" "$HOME/.local/share/applications"
+ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
+mkdir -p "$BIN_DIR" "$ICON_DIR" "$HOME/.local/share/dbus-1/services" "$HOME/.config/autostart" "$HOME/.local/share/applications"
 install -m 755 target/release/snipv "$BIN_DIR/snipv.new"
 mv -f "$BIN_DIR/snipv.new" "$BIN_DIR/snipv"
 ln -sf "$BIN_DIR/snipv" "$BIN_DIR/snippit"
+install -m 644 assets/icons/local.snipv.ui.svg "$ICON_DIR/local.snipv.ui.svg"
+gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 
 cat > "$HOME/.local/share/dbus-1/services/local.snipv.ui.service" <<SVC
 [D-BUS Service]
@@ -66,12 +69,17 @@ cat > "$HOME/.local/share/applications/local.snipv.ui.desktop" <<DESK
 Type=Application
 Name=Snippit
 Comment=Windows-style Snipping Tool and editor (Super+Shift+S / Super+Shift+R)
-Exec=$BIN_DIR/snipv --capture
-Icon=applets-screenshooter
+Exec=$BIN_DIR/snipv
+Icon=local.snipv.ui
 DBusActivatable=true
 StartupNotify=true
 Categories=Utility;Graphics;
 Keywords=snippit;screenshot;snip;snipping;record;annotate;blur;crop;win+shift+s;
+Actions=capture;
+
+[Desktop Action capture]
+Name=Take a new snip
+Exec=$BIN_DIR/snipv --capture
 DESK
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 

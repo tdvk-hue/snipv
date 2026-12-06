@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <filter id="cardShadow" x="-10%" y="-10%" width="128%" height="128%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#1E293B" flood-opacity="0.16"/>
+    </filter>
+    <filter id="scissorShadow" x="-15%" y="-15%" width="135%" height="135%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.22"/>
+    </filter>
+    <linearGradient id="backTile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F2F4F8"/>
+      <stop offset="100%" stop-color="#E1E6EE"/>
+    </linearGradient>
+    <linearGradient id="frontTile" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FCFDFE"/>
+      <stop offset="55%" stop-color="#EFF2F7"/>
+      <stop offset="100%" stop-color="#E3E8F0"/>
+    </linearGradient>
+    <linearGradient id="bladeLight" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#D7DCE4"/>
+      <stop offset="100%" stop-color="#A4AEB9"/>
+    </linearGradient>
+    <linearGradient id="bladeDark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#9BA5B3"/>
+      <stop offset="100%" stop-color="#6E7785"/>
+    </linearGradient>
+    <linearGradient id="handleBlue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#48C6FF"/>
+      <stop offset="100%" stop-color="#1791E5"/>
+    </linearGradient>
+    <linearGradient id="pinGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#9BA5B4"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Back offset tile -->
+  <rect x="92" y="92" width="360" height="360" rx="64" fill="url(#backTile)" stroke="#D4DBE5" stroke-width="2" filter="url(#cardShadow)"/>
+
+  <!-- Main front tile -->
+  <rect x="16" y="16" width="368" height="368" rx="66" fill="url(#frontTile)" stroke="#D4DBE6" stroke-width="2" filter="url(#cardShadow)"/>
+  <rect x="18" y="18" width="364" height="364" rx="64" fill="none" stroke="#FFFFFF" stroke-opacity="0.88" stroke-width="2.5"/>
+
+  <!-- Bold red-orange rounded-cap dashed snip frame -->
+  <g fill="none" stroke="#EE3F14" stroke-width="26" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 70 110 L 70 92 Q 70 70 92 70 L 110 70"/>
+    <line x1="154" y1="70" x2="184" y2="70"/>
+    <path d="M 228 70 L 240 70 Q 260 70 260 90 L 260 100"/>
+    <line x1="70" y1="154" x2="70" y2="184"/>
+    <path d="M 70 228 L 70 242 Q 70 262 90 262 L 106 262"/>
+  </g>
+
+  <!-- Scissor group positioned cleanly with full margin -->
+  <g filter="url(#scissorShadow)">
+    <!-- Vertical blade (upper) -->
+    <path d="M 262 114 L 278 114 C 306 114 316 138 316 168 L 316 350 L 262 350 Z" fill="url(#bladeLight)"/>
+    <!-- Bottom sky-blue handle: clean circle ring joined smoothly to vertical stem at x=262..316 -->
+    <path fill-rule="evenodd" d="
+      M 262 344 L 316 344 L 316 426
+      A 64 64 0 1 1 254 364
+      L 262 364 Z
+      M 254 402 A 28 28 0 1 0 254.01 402 Z
+    " fill="url(#handleBlue)"/>
+
+    <!-- Horizontal blade (crossing on top) -->
+    <path d="M 114 252 L 348 252 L 348 306 L 166 306 C 136 306 114 292 114 266 Z" fill="url(#bladeDark)"/>
+    <path d="M 118 252 L 348 252 L 348 266 L 118 266 Z" fill="#B2BBC8" fill-opacity="0.38"/>
+
+    <!-- Right sky-blue handle: clean circle ring joined smoothly to horizontal stem at y=252..306 -->
+    <path fill-rule="evenodd" d="
+      M 342 252 L 372 252
+      L 372 246
+      A 64 64 0 1 1 428 306
+      L 342 306 Z
+      M 426 244 A 28 28 0 1 0 426.01 244 Z
+    " fill="url(#handleBlue)"/>
+
+    <!-- Center pivot screw -->
+    <circle cx="289" cy="279" r="13.5" fill="url(#pinGrad)" stroke="#6D7684" stroke-opacity="0.45" stroke-width="2"/>
+  </g>
+</svg>
