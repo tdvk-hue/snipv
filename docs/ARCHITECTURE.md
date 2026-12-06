@@ -56,6 +56,7 @@ reasonably possible.
 **Drawing**
 - Pen colour + thickness are shared by pen, shapes and text; the Pen and Shapes menus edit the same values and stay in sync (`InkShared`).
 - Shapes, blur and pixelate areas get grab-handles right after drawing; grabbing a handle adjusts instead of drawing a new shape, and clicking elsewhere without dragging (or pressing Enter / Esc) finishes adjusting and hides the handles.
+- Highlighter defaults to straight lines (`highlighter_straight = true`): drags snap cleanly flat within ±12° horizontal/vertical so highlighting text never wobbles (`constrain_straight_highlighter`); the Highlighter `▾` menu toggles between `Straight lines` and freehand (`Shift` always draws a straight 15°-snapped line).
 - Shift: straight pen/highlighter stroke, 15° steps for lines/arrows, square/circle for boxes/ovals.
 - Clicking the active tool again opens its options (as in Windows).
 
@@ -98,8 +99,12 @@ reasonably possible.
 - The zoom number (or Ctrl+0) switches between "fill" and true size. Copy and save always use the true-size picture.
 
 **Sharpness and speed**
+- **Per frame, never do work proportional to the full image size. Anything that depends on the full image is cached and rebuilt only when its inputs change.**
+- **Hover never repaints the whole canvas.** The pen tip and ColorPicker loupe render in their own small `hover_widget` overlay (`EditorCanvas`), never calling `da.queue_draw()`.
+- Custom GSK widget (`CanvasView` implementing `WidgetImpl::snapshot`): uploads `baked` as a GPU `gdk::Texture` (`ScalingFilter::Trilinear`, or `Nearest` past 4×), draws drop shadows with GPU `append_outset_shadow`, skips the checkerboard under opaque screenshots (using GPU `push_repeat` when transparent), caches committed annotations into GPU `ink_tex`/`hl_tex` (composited with GPU `BlendMode::Multiply`), and only paints the active in-progress stroke/handles inside tight widget bounds.
+- Redactions during a drag: `active_redaction_drag_index()` keeps the cached background without the dragged blur/pixelate box intact and blurs only that box (`live_redaction_patch`), re-baking the full image once on pointer release.
+- Auto-copy and status exports never run mid-drag (`is_drawing()`).
 - 100 % zoom means one screenshot pixel = one physical pixel, also at 125 % display scaling.
-- The screenshot with blur/pixelate applied is cached (`CanvasState::baked`); only the area being dragged is recomputed live. Never re-process the whole picture per mouse move.
 
 ## Design rules
 - Icons come from `icons.rs` only. No emoji, no Unicode symbols, no theme icons in buttons. New icon = new `Icon` variant drawn on the 20 × 20 grid, 1.5 stroke, round caps.
@@ -117,6 +122,7 @@ Three levels. Use all three for anything that touches behaviour.
 **1. Unit tests** — logic lives in `snipv-core`, so most behaviour is testable without a screen.
 ```
 cargo test --workspace --offline
+cargo test --workspace --release --offline -- --nocapture   # enforces < 8 ms 4K frame-time guardrail
 cargo build --release --offline
 ```
 

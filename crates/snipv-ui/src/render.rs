@@ -84,6 +84,53 @@ pub fn rgba_to_gdk_texture(buf: &RgbaBuffer) -> gdk::Texture {
     .into()
 }
 
+pub fn cairo_surface_to_memory_texture(surf: &mut cairo::ImageSurface) -> Option<gdk::Texture> {
+    let w = surf.width();
+    let h = surf.height();
+    let stride = surf.stride().max(0) as usize;
+    if w < 1 || h < 1 || stride < (w as usize) * 4 {
+        return None;
+    }
+    surf.flush();
+    let data = surf.data().ok()?;
+    let bytes = glib::Bytes::from(&*data);
+    Some(
+        gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::B8g8r8a8Premultiplied, &bytes, stride)
+            .upcast(),
+    )
+}
+
+pub fn buffer_has_transparency(buf: &RgbaBuffer) -> bool {
+    buf.data.chunks_exact(4).any(|px| px[3] < 255)
+}
+
+pub fn is_light_bg_highlighter(base: Option<&RgbaBuffer>, points: &[(f64, f64)]) -> bool {
+    base.is_none_or(|b| average_stroke_luminance(b, points) > 0.45)
+}
+
+/// Paints a light-background highlighter using `Operator::Over` (meant for a GSK `Multiply` blend node).
+pub fn paint_highlighter_mask(
+    cr: &cairo::Context,
+    points: &[(f64, f64)],
+    color: Color,
+    width: f64,
+) {
+    let _ = cr.save();
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.set_line_width(width);
+    cr.set_operator(cairo::Operator::Over);
+    let rgb = Color::rgb(
+        1.0 - (1.0 - color.r) * color.a,
+        1.0 - (1.0 - color.g) * color.a,
+        1.0 - (1.0 - color.b) * color.a,
+    );
+    set_color(cr, rgb);
+    trace_smooth_stroke(cr, points);
+    let _ = cr.stroke();
+    let _ = cr.restore();
+}
+
 /// Builds a working base buffer with all active Blur/Pixelate annotations baked in.
 pub fn bake_redactions(
     base: &RgbaBuffer,

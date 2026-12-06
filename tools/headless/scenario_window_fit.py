@@ -59,7 +59,7 @@ maximize(False); un = state(); say('unmaximized', un); shot('w09-unmaximized')
 
 # Near the bottom-right corner: growing back on undo must not push it off the screen
 snip(); crop([(0.0, 0.0, 0.5, 0.5)], 'w10-small-before-move')
-move_win(980, 640); wait(0.4)   # small window is fully on screen here; the full-size one would not be
+move_win(960, 640); wait(0.4)   # small window is fully on screen here; the full-size one would not be
 key('ctrl', 'z'); wait(1.0); e = state(); say('grown near edge', e); shot('w11-grown-near-edge')
 check('window still fully on screen after growing', onscreen(e), e)
 

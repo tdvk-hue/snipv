@@ -420,3 +420,59 @@ fn text_full_update_moves_resizes_and_undoes_in_one_step() {
             if *pos == (50.0, 80.0) && text == "hello" && (*font_size - 24.0).abs() < 1e-6 && !*pill_bg
     ));
 }
+
+#[test]
+fn straight_highlighter_snaps_near_horizontal_and_allows_freehand_mode() {
+    let mut sess = EditorSession::new(blank_doc(600, 400));
+    assert!(sess.highlighter_straight);
+    sess.set_tool(ToolKind::Highlighter);
+
+    // Slight vertical hand wobble -> snaps cleanly flat along y = 100.
+    sess.pointer_down((40.0, 100.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((240.0, 112.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert!(matches!(
+        &sess.doc.annotations[0],
+        Annotation::Highlighter { points, .. }
+            if points.len() == 2 && points[0] == (40.0, 100.0) && points[1] == (240.0, 100.0)
+    ));
+
+    // Slight horizontal wobble on vertical highlight -> snaps cleanly to x = 300.
+    sess.pointer_down((300.0, 40.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((308.0, 260.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert!(matches!(
+        &sess.doc.annotations[1],
+        Annotation::Highlighter { points, .. }
+            if points.len() == 2 && points[1] == (300.0, 260.0)
+    ));
+
+    // Freehand toggle off -> collects curved path when Shift is not held.
+    sess.highlighter_straight = false;
+    sess.pointer_down((20.0, 300.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((60.0, 306.0), false, 8.0);
+    sess.pointer_move((100.0, 314.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert!(matches!(
+        &sess.doc.annotations[2],
+        Annotation::Highlighter { points, .. } if points.len() == 3
+    ));
+}
+
+#[test]
+fn active_redaction_drag_index_tracks_blur_and_pixelate_drags() {
+    let mut sess = EditorSession::new(blank_doc(500, 400));
+    sess.set_tool(ToolKind::Blur);
+    sess.pointer_down((40.0, 40.0), false, 11.0, 8.0, 1);
+    sess.pointer_move((160.0, 120.0), false, 8.0);
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.active_redaction_drag_index(), None);
+
+    // Grabbing bottom-right handle puts the blur box into partial-redaction drag mode.
+    sess.pointer_down((160.0, 120.0), false, 11.0, 8.0, 1);
+    assert_eq!(sess.active_redaction_drag_index(), Some(0));
+    sess.pointer_move((200.0, 150.0), false, 8.0);
+    assert_eq!(sess.active_redaction_drag_index(), Some(0));
+    assert!(sess.pointer_up().modified);
+    assert_eq!(sess.active_redaction_drag_index(), None);
+}

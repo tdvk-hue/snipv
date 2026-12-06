@@ -52,11 +52,17 @@ fn tool_icon(tool: ToolKind) -> Icon {
 }
 
 /// One short, friendly line telling the user what the current tool does.
-fn tool_hint(tool: ToolKind) -> &'static str {
+fn tool_hint(tool: ToolKind, hl_straight: bool) -> &'static str {
     match tool {
         ToolKind::Select => "Click something you added to select it · drag to move · Delete removes it",
         ToolKind::Pen => "Draw on the picture",
-        ToolKind::Highlighter => "Drag across text to highlight it",
+        ToolKind::Highlighter => {
+            if hl_straight {
+                "Drag across text for a neat straight highlight · open ▾ for freehand"
+            } else {
+                "Drag to highlight freehand · hold Shift for a straight line"
+            }
+        }
         ToolKind::Arrow => "Drag to draw an arrow · hold Shift to keep it straight",
         ToolKind::Line => "Drag to draw a line · hold Shift to keep it straight",
         ToolKind::Rectangle => "Drag to draw a box · hold Shift for a square",
@@ -289,6 +295,7 @@ impl EditorWindow {
             cs.session.shape_fill = s.shape_fill();
             cs.session.highlighter_color = s.highlighter_color();
             cs.session.highlighter_width = s.highlighter_width;
+            cs.session.highlighter_straight = s.highlighter_straight;
             cs.session.font_size = s.text_font_size;
             cs.session.text_pill_bg = s.text_pill_bg;
             cs.session.blur_radius = s.blur_radius;
@@ -1120,7 +1127,18 @@ impl EditorWindow {
                 widget.remove_css_class("active");
             }
         }
-        self.hint_lbl.set_text(tool_hint(tool));
+        let hl_straight = self.canvas.state.borrow().session.highlighter_straight;
+        self.hint_lbl.set_text(tool_hint(tool, hl_straight));
+    }
+
+    pub fn refresh_highlighter_hint(&self) {
+        let (tool, hl_straight) = {
+            let s = self.canvas.state.borrow();
+            (s.session.tool, s.session.highlighter_straight)
+        };
+        if tool == ToolKind::Highlighter {
+            self.hint_lbl.set_text(tool_hint(tool, hl_straight));
+        }
     }
 
     pub fn last_shape(&self) -> ToolKind {
@@ -1274,7 +1292,7 @@ impl EditorWindow {
     /// Keeps the clipboard up to date after edits, but waits until the user pauses so the
     /// work never interrupts drawing.
     pub fn schedule_auto_copy(&self) {
-        if !self.settings.borrow().auto_copy_on_edit {
+        if !self.settings.borrow().auto_copy_on_edit || self.canvas.state.borrow().is_drawing() {
             return;
         }
         if let Some(id) = self.copy_debounce.borrow_mut().take() {
@@ -1822,7 +1840,7 @@ fn build_toolbar(p: ToolbarParts) -> Toolbar {
     // Highlighter
     let hl_shared = InkShared::new(InkKind::Highlighter, p.canvas, p.settings);
     let hl_pop = new_popover(true);
-    hl_pop.set_child(Some(&ink_controls(
+    let hl_box = ink_controls(
         InkKind::Highlighter,
         &hl_shared,
         p.canvas,
@@ -1830,7 +1848,35 @@ fn build_toolbar(p: ToolbarParts) -> Toolbar {
         ew,
         &hl_pop,
         Some(ToolKind::Highlighter),
-    )));
+    );
+    let straight_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    straight_row.set_margin_top(2);
+    let straight_lbl = gtk::Label::new(Some("Straight lines"));
+    straight_lbl.add_css_class("sv-pref-title");
+    straight_lbl.set_halign(gtk::Align::Start);
+    straight_lbl.set_hexpand(true);
+    let straight_sw = gtk::Switch::new();
+    straight_sw.set_active(p.canvas.state.borrow().session.highlighter_straight);
+    straight_sw.set_valign(gtk::Align::Center);
+    {
+        let c_ref = Rc::clone(p.canvas);
+        let s_ref = Rc::clone(p.settings);
+        let ew_c = Rc::clone(ew);
+        straight_sw.connect_state_set(move |_, active| {
+            c_ref.state.borrow_mut().session.highlighter_straight = active;
+            {
+                let mut s = s_ref.borrow_mut();
+                s.highlighter_straight = active;
+                let _ = s.save();
+            }
+            with_editor(&ew_c, |ed| ed.refresh_highlighter_hint());
+            glib::Propagation::Proceed
+        });
+    }
+    straight_row.append(&straight_lbl);
+    straight_row.append(&straight_sw);
+    hl_box.append(&straight_row);
+    hl_pop.set_child(Some(&hl_box));
     let hl_menu = arrow_menu("Highlighter colour and thickness", &hl_pop);
     let hl_btn = tool_button(
         p.hl_icon,

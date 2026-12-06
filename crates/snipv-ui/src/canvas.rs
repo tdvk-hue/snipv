@@ -1,22 +1,118 @@
 use crate::render::{
-    BorderStyle, TEXT_PAD_X, TEXT_PAD_Y, bake_redactions, measure_text_box_detached,
-    paint_annotation, paint_border, paint_text, rgba_to_cairo_surface, text_char_index_at,
-    trace_rounded_rect, word_bounds_at,
+    BorderStyle, TEXT_PAD_X, TEXT_PAD_Y, bake_redactions, buffer_has_transparency,
+    cairo_surface_to_memory_texture, is_light_bg_highlighter, measure_text_box_detached,
+    paint_annotation, paint_border, paint_highlighter_mask, paint_text, rgba_to_cairo_surface,
+    rgba_to_gdk_texture, text_char_index_at, trace_rounded_rect, word_bounds_at,
 };
 use gtk::prelude::*;
-use gtk::{cairo, gdk, glib};
+use gtk::subclass::prelude::*;
+use gtk::{cairo, gdk, glib, graphene, gsk};
 use snipv_core::{
     Annotation, Color, CropHandle, EditorSession, OcrDocument, RectF, RectI, RgbaBuffer,
     SnipDocument, ToolKind, ViewportTransform, box_blur_region, clamp_safe, crop_rgba, format_hex,
     hit_test_crop_handle, pixelate_region, sample_pixel, tool_edits_shapes,
 };
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 pub const CANVAS_PADDING: f64 = 28.0;
 /// How far a small picture may be enlarged to fill the window.
 pub const FILL_MAX_UPSCALE: f64 = 4.0;
 const HANDLE_GRAB_PX: f64 = 11.0;
+const OVERLAY_PAD_PX: f64 = 24.0;
+
+#[derive(Clone)]
+enum HoverOverlayState {
+    Hidden,
+    PenTip {
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        color: Color,
+        alpha: f64,
+    },
+    Loupe {
+        r: u8,
+        g: u8,
+        b: u8,
+        hex: String,
+    },
+}
+
+mod imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct CanvasView {
+        pub state: OnceCell<Rc<RefCell<CanvasState>>>,
+        pub on_resize: OnceCell<Rc<dyn Fn()>>,
+        last_alloc: Cell<(i32, i32)>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for CanvasView {
+        const NAME: &'static str = "SnipvCanvasView";
+        type Type = super::CanvasView;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for CanvasView {}
+
+    impl WidgetImpl for CanvasView {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let w = obj.width() as f64;
+            let h = obj.height() as f64;
+            if w < 1.0 || h < 1.0 {
+                return;
+            }
+            let Some(st) = self.state.get() else {
+                return;
+            };
+            let ds = obj
+                .native()
+                .and_then(|n| n.surface())
+                .map(|surf| surf.scale())
+                .unwrap_or(1.0);
+            if let Ok(mut s) = st.try_borrow_mut() {
+                s.device_scale = ds;
+            }
+            let s = st.borrow();
+            snapshot_canvas(snapshot, &s, w, h);
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.parent_size_allocate(width, height, baseline);
+            let prev = self.last_alloc.replace((width, height));
+            if prev != (width, height) {
+                if let Some(cb) = self.on_resize.get() {
+                    let cb = Rc::clone(cb);
+                    glib::idle_add_local_once(move || cb());
+                }
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct CanvasView(ObjectSubclass<imp::CanvasView>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl CanvasView {
+    pub fn new(state: Rc<RefCell<CanvasState>>, on_resize: Rc<dyn Fn()>) -> Self {
+        let obj: Self = glib::Object::new();
+        let imp = obj.imp();
+        let _ = imp.state.set(state);
+        let _ = imp.on_resize.set(on_resize);
+        obj.set_hexpand(true);
+        obj.set_vexpand(true);
+        obj.set_focusable(true);
+        obj.set_cursor_from_name(Some("crosshair"));
+        obj
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OcrOverlayState {
@@ -106,6 +202,11 @@ pub struct CanvasState {
     /// Screenshot with blur/pixelate applied, kept between redraws so drawing stays smooth
     /// even on a 4K capture.
     bake_cache: RefCell<Option<BakeCache>>,
+    /// Cached GPU textures of committed annotations & borders (rebuilt only when ink changes).
+    ann_cache: RefCell<Option<AnnLayerCache>>,
+    /// Cached viewport-sized Cairo frame (used by CPU fallback & release 4K frame-time guardrail).
+    #[cfg(test)]
+    vp_cairo_cache: RefCell<Option<ViewportCairoCache>>,
 }
 
 /// One blur/pixelate area: (is_pixelate, x, y, w, h, strength).
@@ -113,15 +214,85 @@ type RedactionKey = (bool, i32, i32, i32, i32, u32);
 
 struct BakeCache {
     base_rev: u64,
+    exclude_idx: Option<usize>,
     redactions: Vec<RedactionKey>,
+    has_transparency: bool,
     baked: Rc<RgbaBuffer>,
+    texture: RefCell<Option<gdk::Texture>>,
+    surface: RefCell<Option<cairo::ImageSurface>>,
+}
+
+impl BakeCache {
+    fn gdk_texture(&self) -> gdk::Texture {
+        let mut t = self.texture.borrow_mut();
+        if let Some(tex) = t.as_ref() {
+            return tex.clone();
+        }
+        let tex = rgba_to_gdk_texture(&self.baked);
+        *t = Some(tex.clone());
+        tex
+    }
+
+    fn cairo_surface(&self) -> Option<cairo::ImageSurface> {
+        let mut s = self.surface.borrow_mut();
+        if let Some(surf) = s.as_ref() {
+            return Some(surf.clone());
+        }
+        let surf = rgba_to_cairo_surface(&self.baked).ok()?;
+        *s = Some(surf.clone());
+        Some(surf)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct AnnLayerKey {
+    base_rev: u64,
+    exclude_idx: Option<usize>,
+    annotations_rev: u64,
+    annotations_len: usize,
+    active_edit_idx: Option<usize>,
+    selected_non_text: Option<usize>,
+    border: Option<(u32, [u8; 4])>,
+    dev_w: i32,
+    dev_h: i32,
+}
+
+struct AnnLayerCache {
+    key: AnnLayerKey,
+    ink_tex: Option<gdk::Texture>,
+    hl_tex: Option<gdk::Texture>,
+}
+
+#[cfg(test)]
+#[derive(Clone, PartialEq)]
+struct ViewportCairoKey {
+    base_rev: u64,
+    exclude_idx: Option<usize>,
+    annotations_rev: u64,
+    annotations_len: usize,
+    active_edit_idx: Option<usize>,
+    selected_non_text: Option<usize>,
+    border: Option<(u32, [u8; 4])>,
+    dev_w: i32,
+    dev_h: i32,
+    scale_bits: u64,
+    ix_bits: u64,
+    iy_bits: u64,
+    ds_bits: u64,
+}
+
+#[cfg(test)]
+struct ViewportCairoCache {
+    key: ViewportCairoKey,
     surface: cairo::ImageSurface,
 }
 
-fn redaction_keys(annotations: &[Annotation]) -> Vec<RedactionKey> {
+fn redaction_keys_excluding(annotations: &[Annotation], exclude_idx: Option<usize>) -> Vec<RedactionKey> {
     annotations
         .iter()
-        .filter_map(|a| match a {
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != exclude_idx)
+        .filter_map(|(_, a)| match a {
             Annotation::Blur { rect, radius } => {
                 let r = rect.to_rect_i();
                 Some((false, r.x, r.y, r.w, r.h, *radius))
@@ -133,6 +304,25 @@ fn redaction_keys(annotations: &[Annotation]) -> Vec<RedactionKey> {
             _ => None,
         })
         .collect()
+}
+
+fn bake_excluding(base: &RgbaBuffer, annotations: &[Annotation], exclude_idx: Option<usize>) -> RgbaBuffer {
+    let mut out = base.clone();
+    for (i, ann) in annotations.iter().enumerate() {
+        if Some(i) == exclude_idx {
+            continue;
+        }
+        match ann {
+            Annotation::Blur { rect, radius } => {
+                box_blur_region(&mut out, rect.to_rect_i(), *radius);
+            }
+            Annotation::Pixelate { rect, block_size } => {
+                pixelate_region(&mut out, rect.to_rect_i(), *block_size);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 impl CanvasState {
@@ -149,32 +339,70 @@ impl CanvasState {
             text_drag: TextBoxDrag::None,
             device_scale: 1.0,
             bake_cache: RefCell::new(None),
+            ann_cache: RefCell::new(None),
+            #[cfg(test)]
+            vp_cairo_cache: RefCell::new(None),
         }
     }
 
-    /// Returns the screenshot with all committed blur/pixelate areas applied, reusing the
-    /// previous result unless the picture or those areas actually changed.
     pub fn baked(&self) -> Option<(Rc<RgbaBuffer>, cairo::ImageSurface)> {
-        let keys = redaction_keys(&self.session.doc.annotations);
+        self.baked_for(None).and_then(|(b, s, _, _)| Some((b, s?)))
+    }
+
+    fn baked_for(
+        &self,
+        exclude_idx: Option<usize>,
+    ) -> Option<(Rc<RgbaBuffer>, Option<cairo::ImageSurface>, Option<gdk::Texture>, bool)> {
+        self.baked_internal(exclude_idx, false)
+    }
+
+    fn baked_for_gsk(
+        &self,
+        exclude_idx: Option<usize>,
+    ) -> (Rc<RgbaBuffer>, gdk::Texture, bool) {
+        let (b, _, t, tr) = self
+            .baked_internal(exclude_idx, true)
+            .expect("GSK baked cache");
+        (b, t.expect("GSK texture"), tr)
+    }
+
+    fn baked_internal(
+        &self,
+        exclude_idx: Option<usize>,
+        want_texture: bool,
+    ) -> Option<(Rc<RgbaBuffer>, Option<cairo::ImageSurface>, Option<gdk::Texture>, bool)> {
+        let keys = redaction_keys_excluding(&self.session.doc.annotations, exclude_idx);
         let mut cache = self.bake_cache.borrow_mut();
         if let Some(c) = cache.as_ref() {
-            if c.base_rev == self.session.doc.base_rev() && c.redactions == keys {
-                return Some((Rc::clone(&c.baked), c.surface.clone()));
+            if c.base_rev == self.session.doc.base_rev()
+                && c.exclude_idx == exclude_idx
+                && c.redactions == keys
+            {
+                let surf = if want_texture { None } else { c.cairo_surface() };
+                let tex = if want_texture { Some(c.gdk_texture()) } else { None };
+                return Some((Rc::clone(&c.baked), surf, tex, c.has_transparency));
             }
         }
-        let baked = Rc::new(bake_redactions(
-            &self.session.doc.base,
-            &self.session.doc.annotations,
-            None,
-        ));
-        let surface = rgba_to_cairo_surface(&baked).ok()?;
-        *cache = Some(BakeCache {
+        let has_transparency = buffer_has_transparency(&self.session.doc.base);
+        let baked_buf = if exclude_idx.is_none() {
+            bake_redactions(&self.session.doc.base, &self.session.doc.annotations, None)
+        } else {
+            bake_excluding(&self.session.doc.base, &self.session.doc.annotations, exclude_idx)
+        };
+        let baked = Rc::new(baked_buf);
+        let entry = BakeCache {
             base_rev: self.session.doc.base_rev(),
+            exclude_idx,
             redactions: keys,
+            has_transparency,
             baked: Rc::clone(&baked),
-            surface: surface.clone(),
-        });
-        Some((baked, surface))
+            texture: RefCell::new(None),
+            surface: RefCell::new(None),
+        };
+        let surf = if want_texture { None } else { entry.cairo_surface() };
+        let tex = if want_texture { Some(entry.gdk_texture()) } else { None };
+        *cache = Some(entry);
+        Some((baked, surf, tex, has_transparency))
     }
 
     pub fn viewport(&self, widget_w: f64, widget_h: f64) -> ViewportTransform {
@@ -240,7 +468,7 @@ impl CanvasState {
     }
 
     pub fn is_drawing(&self) -> bool {
-        self.session.is_interacting()
+        self.session.is_interacting() || !matches!(self.text_drag, TextBoxDrag::None)
     }
 
     pub fn apply_active_crop(&mut self) -> bool {
@@ -261,10 +489,12 @@ pub struct CanvasCallbacks {
 
 pub struct EditorCanvas {
     pub overlay: gtk::Overlay,
-    pub da: gtk::DrawingArea,
+    pub da: CanvasView,
     pub state: Rc<RefCell<CanvasState>>,
     commit_text_fn: Rc<dyn Fn()>,
     text_view: gtk::TextView,
+    hover_widget: gtk::DrawingArea,
+    hover_state: Rc<RefCell<HoverOverlayState>>,
 }
 
 impl EditorCanvas {
@@ -275,12 +505,28 @@ impl EditorCanvas {
         overlay.set_hexpand(true);
         overlay.set_vexpand(true);
 
-        let da = gtk::DrawingArea::new();
-        da.set_hexpand(true);
-        da.set_vexpand(true);
-        da.set_focusable(true);
-        da.set_cursor_from_name(Some("crosshair"));
+        let da = CanvasView::new(Rc::clone(&state), {
+            let cb = callbacks.clone();
+            Rc::new(move || (cb.on_state_changed)(false))
+        });
         overlay.set_child(Some(&da));
+
+        // Tiny overlay widget for hover pen-tip & ColorPicker loupe: repainting it never
+        // invalidates or repaints the main canvas.
+        let hover_state = Rc::new(RefCell::new(HoverOverlayState::Hidden));
+        let hover_widget = gtk::DrawingArea::new();
+        hover_widget.set_can_target(false);
+        hover_widget.set_focusable(false);
+        hover_widget.set_halign(gtk::Align::Start);
+        hover_widget.set_valign(gtk::Align::Start);
+        hover_widget.set_visible(false);
+        {
+            let hs = Rc::clone(&hover_state);
+            hover_widget.set_draw_func(move |_, cr, _, _| {
+                paint_hover_widget(cr, &hs.borrow());
+            });
+        }
+        overlay.add_overlay(&hover_widget);
 
         // Hidden single-widget IME / multi-line keyboard engine; all visuals (text,
         // selection highlight, blinking caret) are painted directly onto the picture.
@@ -497,36 +743,131 @@ impl EditorCanvas {
             state: Rc::clone(&state),
             commit_text_fn: Rc::clone(&commit_text_fn),
             text_view: text_view.clone(),
+            hover_widget: hover_widget.clone(),
+            hover_state: Rc::clone(&hover_state),
         });
 
-        // Draw callback
-        {
+        let sync_hover_widget = {
             let st = Rc::clone(&state);
-            da.set_draw_func(move |da, cr, w, h| {
-                let ds = da
-                    .native()
-                    .and_then(|n| n.surface())
-                    .map(|surf| surf.scale())
-                    .unwrap_or(1.0);
-                if let Ok(mut s) = st.try_borrow_mut() {
-                    s.device_scale = ds;
+            let da_ref = da.clone();
+            let hw = hover_widget.clone();
+            let hs = Rc::clone(&hover_state);
+            Rc::new(move |wx: f64, wy: f64| {
+                enum HoverReq {
+                    Hide,
+                    Show {
+                        mx: i32,
+                        my: i32,
+                        w: i32,
+                        h: i32,
+                        state: HoverOverlayState,
+                    },
                 }
-                let s = st.borrow();
-                draw_canvas(cr, &s, w as f64, h as f64);
-            });
-        }
-        {
-            let cb = callbacks.clone();
-            da.connect_resize(move |_, _, _| (cb.on_state_changed)(false));
-        }
+                let req = {
+                    let s = st.borrow();
+                    let widget_w = da_ref.width() as f64;
+                    let widget_h = da_ref.height() as f64;
+                    let vp = s.viewport(widget_w, widget_h);
+                    if s.active_text.is_some() || s.ocr.is_some() {
+                        HoverReq::Hide
+                    } else if matches!(s.session.tool, ToolKind::Pen | ToolKind::Highlighter) {
+                        let (color, width, alpha) = if s.session.tool == ToolKind::Pen {
+                            (s.session.pen_color, s.session.pen_width, 1.0)
+                        } else {
+                            (s.session.highlighter_color, s.session.highlighter_width, 0.55)
+                        };
+                        let r = (width * vp.scale * 0.5).max(2.0);
+                        let half = (r + 5.0).ceil();
+                        let size = (half as i32) * 2;
+                        let mx = (wx - half).round().max(0.0) as i32;
+                        let my = (wy - half).round().max(0.0) as i32;
+                        HoverReq::Show {
+                            mx,
+                            my,
+                            w: size,
+                            h: size,
+                            state: HoverOverlayState::PenTip {
+                                cx: wx - mx as f64,
+                                cy: wy - my as f64,
+                                radius: r,
+                                color,
+                                alpha,
+                            },
+                        }
+                    } else if s.session.tool == ToolKind::ColorPicker
+                        && s.session.doc.width() > 0
+                        && s.session.doc.height() > 0
+                    {
+                        if let Some(pt) = s.hover_img_pt {
+                            let ix_p = (pt.0.floor() as i32)
+                                .clamp(0, s.session.doc.width() as i32 - 1);
+                            let iy_p = (pt.1.floor() as i32)
+                                .clamp(0, s.session.doc.height() as i32 - 1);
+                            let sample = s
+                                .baked_for(None)
+                                .and_then(|(b, _, _, _)| sample_pixel(&b, ix_p, iy_p))
+                                .or_else(|| sample_pixel(&s.session.doc.base, ix_p, iy_p));
+                            if let Some((r, g, b, _)) = sample {
+                                let (sx, sy) = vp.image_to_widget(pt);
+                                let mx = (sx + 18.0).clamp(0.0, (widget_w - 104.0).max(0.0)) as i32;
+                                let my = (sy - 38.0).clamp(0.0, (widget_h - 34.0).max(0.0)) as i32;
+                                HoverReq::Show {
+                                    mx,
+                                    my,
+                                    w: 104,
+                                    h: 34,
+                                    state: HoverOverlayState::Loupe {
+                                        r,
+                                        g,
+                                        b,
+                                        hex: format_hex(r, g, b),
+                                    },
+                                }
+                            } else {
+                                HoverReq::Hide
+                            }
+                        } else {
+                            HoverReq::Hide
+                        }
+                    } else {
+                        HoverReq::Hide
+                    }
+                };
+                match req {
+                    HoverReq::Hide => {
+                        *hs.borrow_mut() = HoverOverlayState::Hidden;
+                        if hw.is_visible() {
+                            hw.set_visible(false);
+                        }
+                    }
+                    HoverReq::Show {
+                        mx,
+                        my,
+                        w,
+                        h,
+                        state,
+                    } => {
+                        *hs.borrow_mut() = state;
+                        hw.set_size_request(w, h);
+                        hw.set_margin_start(mx);
+                        hw.set_margin_top(my);
+                        if !hw.is_visible() {
+                            hw.set_visible(true);
+                        }
+                        hw.queue_draw();
+                    }
+                }
+            })
+        };
 
-        // Motion tracking (for ColorPicker loupe, pen tip, shape, text layer & crop cursor hints)
+        // Motion tracking (shape, text layer & crop cursors + separate hover_widget for pen/loupe)
         let motion = gtk::EventControllerMotion::new();
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
+            let shw = Rc::clone(&sync_hover_widget);
             motion.connect_motion(move |_, x, y| {
-                let (cursor_name, redraw) = {
+                let (cursor_name, need_canvas_redraw) = {
                     let mut s = st.borrow_mut();
                     let vp = viewport_for(&s, &da_ref);
                     let img_pt = vp.widget_to_image((x, y));
@@ -624,17 +965,13 @@ impl EditorCanvas {
                     };
 
                     s.hovered_text_idx = next_hover;
-                    let need_redraw = prev_hover != next_hover
-                        || matches!(
-                            s.session.tool,
-                            ToolKind::ColorPicker | ToolKind::Pen | ToolKind::Highlighter
-                        );
-                    (cursor, need_redraw)
+                    (cursor, prev_hover != next_hover)
                 };
                 if let Some(name) = cursor_name {
                     da_ref.set_cursor_from_name(Some(name));
                 }
-                if redraw {
+                shw(x, y);
+                if need_canvas_redraw {
                     da_ref.queue_draw();
                 }
             });
@@ -642,13 +979,21 @@ impl EditorCanvas {
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
+            let hw = hover_widget.clone();
+            let hs = Rc::clone(&hover_state);
             motion.connect_leave(move |_| {
-                {
+                let need_redraw = {
                     let mut s = st.borrow_mut();
                     s.hover_img_pt = None;
-                    s.hovered_text_idx = None;
+                    s.hovered_text_idx.take().is_some()
+                };
+                *hs.borrow_mut() = HoverOverlayState::Hidden;
+                if hw.is_visible() {
+                    hw.set_visible(false);
                 }
-                da_ref.queue_draw();
+                if need_redraw {
+                    da_ref.queue_draw();
+                }
             });
         }
         da.add_controller(motion);
@@ -1006,8 +1351,8 @@ impl EditorCanvas {
                 if res.needs_redraw {
                     da_ref.queue_draw();
                 }
-                if res.modified || is_select_tool {
-                    (cb.on_state_changed)(res.modified);
+                if (res.modified && !st.borrow().is_drawing()) || is_select_tool {
+                    (cb.on_state_changed)(res.modified && !st.borrow().is_drawing());
                 }
             });
         }
@@ -1018,6 +1363,7 @@ impl EditorCanvas {
             let tb_ref = text_buf.clone();
             let w_start = Rc::clone(&drag_start_widget);
             let cb = callbacks.clone();
+            let shw = Rc::clone(&sync_hover_widget);
 
             drag.connect_drag_update(move |g, dx, dy| {
                 let shift = g
@@ -1150,6 +1496,7 @@ impl EditorCanvas {
                         }
                     }
                 };
+                shw(wx, wy);
                 match outcome {
                     DragUpdateOutcome::TextMargins(wpos) => {
                         tv_ref.set_margin_start(
@@ -1178,9 +1525,6 @@ impl EditorCanvas {
                         }
                         if let Some(crop) = res.crop_changed {
                             (cb.on_crop_changed)(Some(crop));
-                        }
-                        if res.modified {
-                            (cb.on_state_changed)(true);
                         }
                     }
                 }
@@ -1367,6 +1711,10 @@ impl EditorCanvas {
     pub fn set_tool(&self, tool: ToolKind) {
         self.commit_pending_text();
         self.state.borrow_mut().session.set_tool(tool);
+        *self.hover_state.borrow_mut() = HoverOverlayState::Hidden;
+        if self.hover_widget.is_visible() {
+            self.hover_widget.set_visible(false);
+        }
         self.da.set_cursor_from_name(Some(cursor_for_tool(tool)));
         self.da.queue_draw();
     }
@@ -1406,8 +1754,56 @@ fn cursor_for_tool(tool: ToolKind) -> &'static str {
 const MIN_ZOOM: f64 = 0.2;
 const MAX_ZOOM: f64 = 8.0;
 
-fn viewport_for(s: &CanvasState, da: &gtk::DrawingArea) -> ViewportTransform {
+fn viewport_for(s: &CanvasState, da: &CanvasView) -> ViewportTransform {
     s.viewport(da.width() as f64, da.height() as f64)
+}
+
+fn paint_hover_widget(cr: &cairo::Context, state: &HoverOverlayState) {
+    match state {
+        HoverOverlayState::Hidden => {}
+        HoverOverlayState::PenTip {
+            cx,
+            cy,
+            radius,
+            color,
+            alpha,
+        } => {
+            cr.arc(*cx, *cy, *radius, 0.0, std::f64::consts::TAU);
+            cr.set_source_rgba(color.r, color.g, color.b, *alpha);
+            let _ = cr.fill_preserve();
+            cr.set_line_width(2.5);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+            let _ = cr.stroke_preserve();
+            cr.set_line_width(1.0);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+            let _ = cr.stroke();
+        }
+        HoverOverlayState::Loupe { r, g, b, hex } => {
+            trace_rounded_rect(cr, 2.0, 2.0, 98.0, 28.0, 8.0);
+            cr.set_source_rgba(0.08, 0.09, 0.13, 0.92);
+            let _ = cr.fill_preserve();
+            cr.set_line_width(1.0);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.2);
+            let _ = cr.stroke();
+
+            cr.set_source_rgb(*r as f64 / 255.0, *g as f64 / 255.0, *b as f64 / 255.0);
+            cr.arc(17.0, 16.0, 7.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill_preserve();
+            cr.set_line_width(1.2);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+            let _ = cr.stroke();
+
+            cr.select_font_face(
+                "Monospace",
+                cairo::FontSlant::Normal,
+                cairo::FontWeight::Bold,
+            );
+            cr.set_font_size(11.5);
+            cr.move_to(30.0, 20.0);
+            cr.set_source_rgb(0.96, 0.97, 0.99);
+            let _ = cr.show_text(hex);
+        }
+    }
 }
 
 fn live_redaction_patch(baked: &RgbaBuffer, ann: &Annotation) -> Option<(RgbaBuffer, RectI)> {
@@ -1445,126 +1841,443 @@ fn cursor_for_handle(h: CropHandle) -> &'static str {
     }
 }
 
-pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h: f64) {
+fn border_key(b: Option<BorderStyle>) -> Option<(u32, [u8; 4])> {
+    b.map(|s| {
+        (
+            s.width,
+            [
+                (s.color.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (s.color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (s.color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (s.color.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ],
+        )
+    })
+}
+
+fn layer_state_keys(s: &CanvasState) -> (Option<usize>, Option<usize>, Option<usize>, Option<(u32, [u8; 4])>) {
+    let exclude_idx = s.session.active_redaction_drag_index();
+    let active_edit_idx = s.active_text.as_ref().and_then(|e| match e.target {
+        TextEditTarget::Edit(i) => Some(i),
+        TextEditTarget::New => None,
+    });
+    let selected_non_text = if s.session.tool == ToolKind::Select {
+        s.session.doc.selected.filter(|&idx| {
+            s.session.doc.annotations.get(idx).is_some_and(|a| {
+                a.handles().is_empty() && !matches!(a, Annotation::Text { .. })
+            })
+        })
+    } else {
+        None
+    };
+    (exclude_idx, active_edit_idx, selected_non_text, border_key(s.border))
+}
+
+fn ann_layers_gsk(
+    s: &CanvasState,
+    baked: &RgbaBuffer,
+    iw: f64,
+    ih: f64,
+) -> (Option<gdk::Texture>, Option<gdk::Texture>) {
+    let ds = s.device_scale.max(0.25);
+    let dev_w = (iw * ds).ceil().clamp(1.0, 4096.0) as i32;
+    let dev_h = (ih * ds).ceil().clamp(1.0, 4096.0) as i32;
+    let (exclude_idx, active_edit_idx, selected_non_text, bkey) = layer_state_keys(s);
+    let doc_len = s.session.doc.annotations.len();
+
+    let mut cache = s.ann_cache.borrow_mut();
+    let ann_rev = if let Some(prev) = cache.as_ref() {
+        if exclude_idx.is_some()
+            && prev.key.exclude_idx == exclude_idx
+            && prev.key.annotations_len == doc_len
+            && prev.key.base_rev == s.session.doc.base_rev()
+        {
+            prev.key.annotations_rev
+        } else {
+            s.session.doc.annotations_rev()
+        }
+    } else {
+        s.session.doc.annotations_rev()
+    };
+
+    let key = AnnLayerKey {
+        base_rev: s.session.doc.base_rev(),
+        exclude_idx,
+        annotations_rev: ann_rev,
+        annotations_len: doc_len,
+        active_edit_idx,
+        selected_non_text,
+        border: bkey,
+        dev_w,
+        dev_h,
+    };
+    if let Some(c) = cache.as_ref() {
+        if c.key == key {
+            return (c.ink_tex.clone(), c.hl_tex.clone());
+        }
+    }
+
+    let doc_w = (s.session.doc.width() as f64).max(1.0);
+    let doc_h = (s.session.doc.height() as f64).max(1.0);
+    let sx = dev_w as f64 / doc_w;
+    let sy = dev_h as f64 / doc_h;
+
+    let mut has_hl = false;
+    let mut has_ink = s.border.is_some();
+    for (idx, ann) in s.session.doc.annotations.iter().enumerate() {
+        if active_edit_idx == Some(idx) || exclude_idx == Some(idx) {
+            continue;
+        }
+        match ann {
+            Annotation::Highlighter { points, .. }
+                if is_light_bg_highlighter(Some(baked), points) =>
+            {
+                has_hl = true;
+            }
+            Annotation::Blur { .. } | Annotation::Pixelate { .. } => {}
+            _ => {
+                has_ink = true;
+            }
+        }
+    }
+
+    let hl_tex = if has_hl {
+        cairo::ImageSurface::create(cairo::Format::ARgb32, dev_w, dev_h)
+            .ok()
+            .and_then(|mut surf| {
+                if let Ok(cr) = cairo::Context::new(&surf) {
+                    cr.scale(sx, sy);
+                    for (idx, ann) in s.session.doc.annotations.iter().enumerate() {
+                        if active_edit_idx == Some(idx) || exclude_idx == Some(idx) {
+                            continue;
+                        }
+                        if let Annotation::Highlighter { points, color, width } = ann {
+                            if is_light_bg_highlighter(Some(baked), points) {
+                                paint_highlighter_mask(&cr, points, *color, *width);
+                            }
+                        }
+                    }
+                }
+                cairo_surface_to_memory_texture(&mut surf)
+            })
+    } else {
+        None
+    };
+
+    let ink_tex = if has_ink {
+        cairo::ImageSurface::create(cairo::Format::ARgb32, dev_w, dev_h)
+            .ok()
+            .and_then(|mut surf| {
+                if let Ok(cr) = cairo::Context::new(&surf) {
+                    cr.scale(sx, sy);
+                    for (idx, ann) in s.session.doc.annotations.iter().enumerate() {
+                        if active_edit_idx == Some(idx) || exclude_idx == Some(idx) {
+                            continue;
+                        }
+                        if let Annotation::Highlighter { points, .. } = ann {
+                            if is_light_bg_highlighter(Some(baked), points) {
+                                continue;
+                            }
+                        }
+                        let show_sel = selected_non_text == Some(idx);
+                        let _ = paint_annotation(&cr, ann, show_sel, Some(baked));
+                    }
+                    if let Some(border) = s.border {
+                        paint_border(&cr, doc_w, doc_h, border);
+                    }
+                }
+                cairo_surface_to_memory_texture(&mut surf)
+            })
+    } else {
+        None
+    };
+
+    *cache = Some(AnnLayerCache {
+        key,
+        ink_tex: ink_tex.clone(),
+        hl_tex: hl_tex.clone(),
+    });
+    (ink_tex, hl_tex)
+}
+
+fn tight_img_widget_rect(
+    r: RectF,
+    pad: f64,
+    vp: &ViewportTransform,
+    clip_bounds: (f64, f64, f64, f64),
+) -> Option<(graphene::Rect, RectF)> {
+    let (wx0, wy0) = vp.image_to_widget((r.x, r.y));
+    let (wx1, wy1) = vp.image_to_widget((r.x + r.w, r.y + r.h));
+    let x0 = (wx0.min(wx1) - pad).max(clip_bounds.0);
+    let y0 = (wy0.min(wy1) - pad).max(clip_bounds.1);
+    let x1 = (wx0.max(wx1) + pad).min(clip_bounds.0 + clip_bounds.2);
+    let y1 = (wy0.max(wy1) + pad).min(clip_bounds.1 + clip_bounds.3);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((
+        graphene::Rect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32),
+        RectF {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        },
+    ))
+}
+
+fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, widget_h: f64) {
     let vp = s.viewport(widget_w, widget_h);
     let (ix, iy, iw, ih) = vp.image_rect_on_widget();
+    let img_rect = graphene::Rect::new(ix as f32, iy as f32, iw as f32, ih as f32);
 
-    // Soft drop shadow behind the photo
-    for i in 1..=12 {
-        let grow = i as f64 * 1.5;
-        trace_rounded_rect(
-            cr,
-            ix - grow,
-            iy - grow + 3.0 + grow * 0.25,
-            iw + grow * 2.0,
-            ih + grow * 2.0,
-            grow + 1.0,
+    // GPU-accelerated drop shadow outside the photo
+    let shadow_rrect = gsk::RoundedRect::from_rect(img_rect, 1.0);
+    snapshot.append_outset_shadow(
+        &shadow_rrect,
+        &gdk::RGBA::new(0.0, 0.0, 0.0, 0.24),
+        0.0,
+        5.0,
+        0.0,
+        14.0,
+    );
+
+    let exclude_idx = s.session.active_redaction_drag_index();
+    let (baked, baked_tex, has_transparency) = s.baked_for_gsk(exclude_idx);
+    let (ink_tex, hl_tex) = ann_layers_gsk(s, &baked, iw, ih);
+    let ds = s.device_scale.max(0.25);
+    let filter = if vp.scale * ds > 4.0 {
+        gsk::ScalingFilter::Nearest
+    } else {
+        gsk::ScalingFilter::Trilinear
+    };
+
+    let live_hl_is_multiply = matches!(
+        &s.session.preview,
+        Some(Annotation::Highlighter { points, .. }) if is_light_bg_highlighter(Some(&baked), points)
+    );
+
+    snapshot.push_clip(&img_rect);
+
+    // Checkerboard only when the photo actually has transparency (e.g. freeform crop), via GPU repeat
+    if has_transparency {
+        snapshot.append_color(&gdk::RGBA::new(0.16, 0.17, 0.21, 1.0), &img_rect);
+        let tile = graphene::Rect::new(ix as f32, iy as f32, 20.0, 20.0);
+        let c2 = gdk::RGBA::new(0.22, 0.23, 0.28, 1.0);
+        snapshot.push_repeat(&img_rect, Some(&tile));
+        snapshot.append_color(&c2, &graphene::Rect::new(ix as f32, iy as f32, 10.0, 10.0));
+        snapshot.append_color(
+            &c2,
+            &graphene::Rect::new(ix as f32 + 10.0, iy as f32 + 10.0, 10.0, 10.0),
         );
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.016);
-        let _ = cr.fill();
+        snapshot.pop();
     }
 
-    let _ = cr.save();
-    cr.rectangle(ix, iy, iw, ih);
-    cr.clip();
-    draw_checkerboard(cr, ix, iy, iw, ih, 10.0);
+    let append_base_and_layers = |snap: &gtk::Snapshot| {
+        let append_photo_and_drag_patch = |sp: &gtk::Snapshot| {
+            sp.append_scaled_texture(&baked_tex, filter, &img_rect);
+            if let Some(idx) = exclude_idx {
+                if let Some(ann) = s.session.doc.annotations.get(idx) {
+                    if let Some((patch, r)) = live_redaction_patch(&baked, ann) {
+                        let ptex = rgba_to_gdk_texture(&patch);
+                        let (px0, py0) = vp.image_to_widget((r.x as f64, r.y as f64));
+                        let (px1, py1) = vp.image_to_widget(((r.x + r.w) as f64, (r.y + r.h) as f64));
+                        sp.append_scaled_texture(
+                            &ptex,
+                            filter,
+                            &graphene::Rect::new(
+                                px0 as f32,
+                                py0 as f32,
+                                (px1 - px0) as f32,
+                                (py1 - py0) as f32,
+                            ),
+                        );
+                    }
+                }
+            }
+            if let Some(prev) = &s.session.preview {
+                if let Some((patch, r)) = live_redaction_patch(&baked, prev) {
+                    let ptex = rgba_to_gdk_texture(&patch);
+                    let (px0, py0) = vp.image_to_widget((r.x as f64, r.y as f64));
+                    let (px1, py1) = vp.image_to_widget(((r.x + r.w) as f64, (r.y + r.h) as f64));
+                    let prect = graphene::Rect::new(
+                        px0 as f32,
+                        py0 as f32,
+                        (px1 - px0) as f32,
+                        (py1 - py0) as f32,
+                    );
+                    sp.append_scaled_texture(&ptex, filter, &prect);
+                    if let Some((cb, _)) = tight_img_widget_rect(
+                        RectF {
+                            x: r.x as f64,
+                            y: r.y as f64,
+                            w: r.w as f64,
+                            h: r.h as f64,
+                        },
+                        4.0,
+                        &vp,
+                        (ix, iy, iw, ih),
+                    ) {
+                        let cr = sp.append_cairo(&cb);
+                        cr.translate(ix, iy);
+                        cr.scale(vp.scale, vp.scale);
+                        cr.set_line_width(1.0 / vp.scale);
+                        cr.set_dash(&[4.0 / vp.scale, 3.0 / vp.scale], 0.0);
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+                        cr.rectangle(r.x as f64, r.y as f64, r.w as f64, r.h as f64);
+                        let _ = cr.stroke();
+                    }
+                }
+            }
+        };
 
-    let baked_pair = s.baked();
-    if let Some((baked, surf)) = &baked_pair {
-        let _ = cr.save();
+        if let Some(hl) = &hl_tex {
+            snap.push_blend(gsk::BlendMode::Multiply);
+            append_photo_and_drag_patch(snap);
+            snap.pop();
+            snap.append_texture(hl, &img_rect);
+            snap.pop();
+        } else {
+            append_photo_and_drag_patch(snap);
+        }
+
+        if let Some(ink) = &ink_tex {
+            snap.append_texture(ink, &img_rect);
+        }
+    };
+
+    if live_hl_is_multiply {
+        if let Some(Annotation::Highlighter { points, color, width }) = &s.session.preview {
+            let mut bb = s.session.preview.as_ref().unwrap().bounding_box();
+            bb.w += width;
+            bb.h += width;
+            snapshot.push_blend(gsk::BlendMode::Multiply);
+            append_base_and_layers(snapshot);
+            snapshot.pop();
+            if let Some((crect, _)) = tight_img_widget_rect(bb, OVERLAY_PAD_PX, &vp, (ix, iy, iw, ih)) {
+                let cr = snapshot.append_cairo(&crect);
+                cr.translate(ix, iy);
+                cr.scale(vp.scale, vp.scale);
+                paint_highlighter_mask(&cr, points, *color, *width);
+            }
+            snapshot.pop();
+        }
+    } else {
+        append_base_and_layers(snapshot);
+        if let Some(prev) = &s.session.preview {
+            if !matches!(prev, Annotation::Blur { .. } | Annotation::Pixelate { .. }) {
+                if let Some((crect, _)) = tight_img_widget_rect(
+                    prev.bounding_box(),
+                    OVERLAY_PAD_PX,
+                    &vp,
+                    (ix, iy, iw, ih),
+                ) {
+                    let cr = snapshot.append_cairo(&crect);
+                    cr.translate(ix, iy);
+                    cr.scale(vp.scale, vp.scale);
+                    let _ = paint_annotation(&cr, prev, false, Some(&baked));
+                }
+            }
+        }
+    }
+
+    if let Some(edit) = &s.active_text {
+        let frame = measure_text_box_detached(edit.pos, &edit.text, edit.font_size);
+        if let Some((crect, _)) = tight_img_widget_rect(frame, OVERLAY_PAD_PX, &vp, (ix, iy, iw, ih)) {
+            let cr = snapshot.append_cairo(&crect);
+            cr.translate(ix, iy);
+            cr.scale(vp.scale, vp.scale);
+            draw_live_text_overlay(&cr, edit, vp.scale);
+        }
+    }
+
+    if let Some(ocr) = &s.ocr {
+        let cr = snapshot.append_cairo(&img_rect);
         cr.translate(ix, iy);
         cr.scale(vp.scale, vp.scale);
-        let _ = cr.set_source_surface(surf, 0.0, 0.0);
-        if vp.scale * s.device_scale > 4.0 {
-            // Zoomed far in: show honest, sharp pixels instead of a smeared picture.
-            cr.source().set_filter(cairo::Filter::Nearest);
-        }
-        let _ = cr.paint();
-        if let Some(prev) = &s.session.preview {
-            if let Some((patch, r)) = live_redaction_patch(baked, prev) {
-                if let Ok(psurf) = rgba_to_cairo_surface(&patch) {
-                    let _ = cr.set_source_surface(&psurf, r.x as f64, r.y as f64);
-                    cr.rectangle(r.x as f64, r.y as f64, r.w as f64, r.h as f64);
-                    let _ = cr.fill();
-                }
-                cr.set_line_width(1.0 / vp.scale);
-                cr.set_dash(&[4.0 / vp.scale, 3.0 / vp.scale], 0.0);
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
-                cr.rectangle(r.x as f64, r.y as f64, r.w as f64, r.h as f64);
-                let _ = cr.stroke();
-                cr.set_dash(&[], 0.0);
-            }
-        }
-        for (idx, ann) in s.session.doc.annotations.iter().enumerate() {
-            if matches!(&s.active_text, Some(edit) if edit.target == TextEditTarget::Edit(idx)) {
-                continue;
-            }
-            let show_sel = s.session.tool == ToolKind::Select
-                && s.session.doc.selected == Some(idx)
-                && ann.handles().is_empty()
-                && !matches!(ann, Annotation::Text { .. });
-            let _ = paint_annotation(cr, ann, show_sel, Some(baked));
-        }
-        if let Some(prev) = &s.session.preview {
-            let _ = paint_annotation(cr, prev, false, Some(baked));
-        }
-        if let Some(edit) = &s.active_text {
-            draw_live_text_overlay(cr, edit, vp.scale);
-        }
-        if let Some(border) = s.border {
-            paint_border(
-                cr,
-                s.session.doc.width() as f64,
-                s.session.doc.height() as f64,
-                border,
-            );
-        }
-        if let Some(ocr) = &s.ocr {
-            for (i, w) in ocr.doc.words.iter().enumerate() {
-                let is_sel = ocr.selected.contains(&i);
-                trace_rounded_rect(
-                    cr,
-                    w.rect.x - 2.0,
-                    w.rect.y - 2.0,
-                    w.rect.w + 4.0,
-                    w.rect.h + 4.0,
-                    4.0,
-                );
-                if is_sel {
-                    cr.set_source_rgba(0.24, 0.49, 0.94, 0.36);
-                    let _ = cr.fill_preserve();
-                    cr.set_line_width(1.5 / vp.scale.max(0.5));
-                    cr.set_source_rgba(0.24, 0.49, 0.94, 0.92);
-                    let _ = cr.stroke();
-                } else {
-                    cr.set_source_rgba(0.24, 0.49, 0.94, 0.14);
-                    let _ = cr.fill_preserve();
-                    cr.set_line_width(1.0 / vp.scale.max(0.5));
-                    cr.set_source_rgba(0.24, 0.49, 0.94, 0.42);
-                    let _ = cr.stroke();
-                }
-            }
-            if let Some(dr) = ocr.drag_rect {
-                cr.set_source_rgba(0.24, 0.49, 0.94, 0.14);
-                cr.rectangle(dr.x, dr.y, dr.w, dr.h);
-                let _ = cr.fill_preserve();
-                cr.set_line_width(1.5 / vp.scale.max(0.5));
-                cr.set_source_rgba(0.24, 0.49, 0.94, 0.85);
-                let _ = cr.stroke();
-            }
-        }
-        let _ = cr.restore();
+        paint_ocr_overlay(&cr, ocr, vp.scale);
     }
-    let _ = cr.restore();
 
-    // Hairline around the photo
-    cr.set_line_width(1.0);
-    cr.set_source_rgba(0.5, 0.5, 0.55, 0.35);
-    cr.rectangle(ix - 0.5, iy - 0.5, iw + 1.0, ih + 1.0);
-    let _ = cr.stroke();
+    snapshot.pop(); // end img_rect clip
+
+    // Crisp GPU hairline around the photo
+    let border_rect = graphene::Rect::new(
+        ix as f32 - 0.5,
+        iy as f32 - 0.5,
+        iw as f32 + 1.0,
+        ih as f32 + 1.0,
+    );
+    snapshot.append_border(
+        &gsk::RoundedRect::from_rect(border_rect, 0.0),
+        &[1.0; 4],
+        &[gdk::RGBA::new(0.5, 0.5, 0.55, 0.35); 4],
+    );
+
+    // Selection handles, active text frame, or crop guides (skipped completely when idle!)
+    let handles = s.session.visible_handles();
+    let has_text_chrome = s.active_text.is_some()
+        || (s.session.tool == ToolKind::Select
+            && s.session
+                .doc
+                .selected
+                .and_then(|i| s.session.doc.annotations.get(i))
+                .is_some_and(|a| matches!(a, Annotation::Text { .. })))
+        || s.hovered_text_idx.is_some();
+    let has_crop = s.session.tool == ToolKind::Crop && s.session.crop_rect.is_some();
+
+    if !handles.is_empty() || has_text_chrome || has_crop {
+        let full = graphene::Rect::new(0.0, 0.0, widget_w as f32, widget_h as f32);
+        let cr = snapshot.append_cairo(&full);
+        paint_widget_overlays(&cr, s, &vp, &handles, (ix, iy, iw, ih));
+    }
+}
+
+fn paint_ocr_overlay(cr: &cairo::Context, ocr: &OcrOverlayState, vp_scale: f64) {
+    for (i, w) in ocr.doc.words.iter().enumerate() {
+        let is_sel = ocr.selected.contains(&i);
+        trace_rounded_rect(
+            cr,
+            w.rect.x - 2.0,
+            w.rect.y - 2.0,
+            w.rect.w + 4.0,
+            w.rect.h + 4.0,
+            4.0,
+        );
+        if is_sel {
+            cr.set_source_rgba(0.24, 0.49, 0.94, 0.36);
+            let _ = cr.fill_preserve();
+            cr.set_line_width(1.5 / vp_scale.max(0.5));
+            cr.set_source_rgba(0.24, 0.49, 0.94, 0.92);
+            let _ = cr.stroke();
+        } else {
+            cr.set_source_rgba(0.24, 0.49, 0.94, 0.14);
+            let _ = cr.fill_preserve();
+            cr.set_line_width(1.0 / vp_scale.max(0.5));
+            cr.set_source_rgba(0.24, 0.49, 0.94, 0.42);
+            let _ = cr.stroke();
+        }
+    }
+    if let Some(dr) = ocr.drag_rect {
+        cr.set_source_rgba(0.24, 0.49, 0.94, 0.14);
+        cr.rectangle(dr.x, dr.y, dr.w, dr.h);
+        let _ = cr.fill_preserve();
+        cr.set_line_width(1.5 / vp_scale.max(0.5));
+        cr.set_source_rgba(0.24, 0.49, 0.94, 0.85);
+        let _ = cr.stroke();
+    }
+}
+
+fn paint_widget_overlays(
+    cr: &cairo::Context,
+    s: &CanvasState,
+    vp: &ViewportTransform,
+    handles: &[(f64, f64)],
+    img_bounds: (f64, f64, f64, f64),
+) {
+    let (ix, iy, iw, ih) = img_bounds;
 
     // Grab-handles on the selected shape
-    for (hx, hy) in s.session.visible_handles() {
+    for &(hx, hy) in handles {
         let (wx, wy) = vp.image_to_widget((hx, hy));
         cr.arc(wx, wy, 5.5, 0.0, std::f64::consts::TAU);
         cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
@@ -1574,17 +2287,17 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
         let _ = cr.stroke();
     }
 
-    // Active / selected / hovered text layer frame & handles (widget coordinates)
+    // Active / selected / hovered text layer frame & handles
     if let Some(edit) = &s.active_text {
         let frame = measure_text_box_detached(edit.pos, &edit.text, edit.font_size);
-        draw_text_frame_widget(cr, &vp, frame, true, true);
+        draw_text_frame_widget(cr, vp, frame, true, true);
     } else if s.session.tool == ToolKind::Select {
         if let Some(idx) = s.session.doc.selected {
             if let Some(Annotation::Text { pos, text, font_size, .. }) =
                 s.session.doc.annotations.get(idx)
             {
                 let frame = measure_text_box_detached(*pos, text, *font_size);
-                draw_text_frame_widget(cr, &vp, frame, true, false);
+                draw_text_frame_widget(cr, vp, frame, true, false);
             }
         }
     }
@@ -1598,30 +2311,8 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
                 s.session.doc.annotations.get(hidx)
             {
                 let frame = measure_text_box_detached(*pos, text, *font_size);
-                draw_text_hover_outline(cr, &vp, frame);
+                draw_text_hover_outline(cr, vp, frame);
             }
-        }
-    }
-
-    // Pen / highlighter tip
-    if matches!(s.session.tool, ToolKind::Pen | ToolKind::Highlighter) {
-        if let Some(pt) = s.hover_img_pt {
-            let (wx, wy) = vp.image_to_widget(pt);
-            let (color, width, alpha) = if s.session.tool == ToolKind::Pen {
-                (s.session.pen_color, s.session.pen_width, 1.0)
-            } else {
-                (s.session.highlighter_color, s.session.highlighter_width, 0.55)
-            };
-            let r = (width * vp.scale * 0.5).max(2.0);
-            cr.arc(wx, wy, r, 0.0, std::f64::consts::TAU);
-            cr.set_source_rgba(color.r, color.g, color.b, alpha);
-            let _ = cr.fill_preserve();
-            cr.set_line_width(2.5);
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
-            let _ = cr.stroke_preserve();
-            cr.set_line_width(1.0);
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
-            let _ = cr.stroke();
         }
     }
 
@@ -1633,7 +2324,6 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
             let cw = cx1 - cx0;
             let ch = cy1 - cy0;
 
-            // Dim outside crop rectangle
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.52);
             cr.rectangle(ix, iy, iw, (cy0 - iy).max(0.0));
             cr.rectangle(ix, cy1, iw, (iy + ih - cy1).max(0.0));
@@ -1641,7 +2331,6 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
             cr.rectangle(cx1, cy0, (ix + iw - cx1).max(0.0), ch);
             let _ = cr.fill();
 
-            // Rule-of-thirds dashed guides (dark halo + light line = crisp on white AND dark pictures)
             for (lw, rgba) in [(2.0, (0.0, 0.0, 0.0, 0.24)), (1.0, (1.0, 1.0, 1.0, 0.58))] {
                 cr.set_line_width(lw);
                 cr.set_source_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
@@ -1656,13 +2345,11 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
             }
             cr.set_dash(&[], 0.0);
 
-            // Crisp crop border
             cr.set_line_width(2.0);
             cr.set_source_rgba(0.38, 0.65, 0.98, 0.98);
             cr.rectangle(cx0, cy0, cw, ch);
             let _ = cr.stroke();
 
-            // 8 white/blue circular handles
             let xm = cx0 + cw * 0.5;
             let ym = cy0 + ch * 0.5;
             for (hx, hy) in [
@@ -1684,51 +2371,179 @@ pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h
             }
         }
     }
+}
 
-    // Color picker magnified loupe (sampled from baked pixels so hidden areas stay hidden)
-    if s.session.tool == ToolKind::ColorPicker {
-        if let Some(pt) = s.hover_img_pt {
-            if s.session.doc.width() > 0 && s.session.doc.height() > 0 {
-                let ix_p = (pt.0.floor() as i32).clamp(0, s.session.doc.width() as i32 - 1);
-                let iy_p = (pt.1.floor() as i32).clamp(0, s.session.doc.height() as i32 - 1);
-                let sample = baked_pair
-                    .as_ref()
-                    .and_then(|(b, _)| sample_pixel(b, ix_p, iy_p))
-                    .or_else(|| sample_pixel(&s.session.doc.base, ix_p, iy_p));
-                if let Some((r, g, b, _)) = sample {
-                    let (wx, wy) = vp.image_to_widget(pt);
-                    let hex = format_hex(r, g, b);
-                    let px = (wx + 18.0).min(widget_w - 110.0);
-                    let py = (wy - 38.0).max(10.0);
-                    trace_rounded_rect(cr, px, py, 98.0, 28.0, 8.0);
-                    cr.set_source_rgba(0.08, 0.09, 0.13, 0.92);
-                    let _ = cr.fill_preserve();
-                    cr.set_line_width(1.0);
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.2);
-                    let _ = cr.stroke();
+/// Cached CPU / Cairo renderer (fast O(viewport) steady-state blits for benchmarks & fallback).
+#[cfg(test)]
+pub fn draw_canvas(cr: &cairo::Context, s: &CanvasState, widget_w: f64, widget_h: f64) {
+    let vp = s.viewport(widget_w, widget_h);
+    let (ix, iy, iw, ih) = vp.image_rect_on_widget();
+    let ds = s.device_scale.max(0.25);
+    let dev_w = (widget_w * ds).ceil().max(1.0) as i32;
+    let dev_h = (widget_h * ds).ceil().max(1.0) as i32;
+    let (exclude_idx, active_edit_idx, selected_non_text, bkey) = layer_state_keys(s);
+    let doc_len = s.session.doc.annotations.len();
 
-                    cr.set_source_rgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
-                    cr.arc(px + 15.0, py + 14.0, 7.0, 0.0, std::f64::consts::TAU);
-                    let _ = cr.fill_preserve();
-                    cr.set_line_width(1.2);
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
-                    let _ = cr.stroke();
+    let baked_pair = s.baked_for(exclude_idx);
+    let Some((baked, Some(surf), _, has_transparency)) = &baked_pair else {
+        return;
+    };
 
-                    cr.select_font_face(
-                        "Monospace",
-                        cairo::FontSlant::Normal,
-                        cairo::FontWeight::Bold,
+    let cached_surface = {
+        let mut cache = s.vp_cairo_cache.borrow_mut();
+        let ann_rev = if let Some(prev) = cache.as_ref() {
+            if exclude_idx.is_some()
+                && prev.key.exclude_idx == exclude_idx
+                && prev.key.annotations_len == doc_len
+                && prev.key.base_rev == s.session.doc.base_rev()
+            {
+                prev.key.annotations_rev
+            } else {
+                s.session.doc.annotations_rev()
+            }
+        } else {
+            s.session.doc.annotations_rev()
+        };
+        let key = ViewportCairoKey {
+            base_rev: s.session.doc.base_rev(),
+            exclude_idx,
+            annotations_rev: ann_rev,
+            annotations_len: doc_len,
+            active_edit_idx,
+            selected_non_text,
+            border: bkey,
+            dev_w,
+            dev_h,
+            scale_bits: vp.scale.to_bits(),
+            ix_bits: ix.to_bits(),
+            iy_bits: iy.to_bits(),
+            ds_bits: ds.to_bits(),
+        };
+        let hit = cache.as_ref().filter(|c| c.key == key).map(|c| c.surface.clone());
+        if let Some(s_hit) = hit {
+            s_hit
+        } else {
+            let Ok(bg_surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, dev_w, dev_h) else {
+                return;
+            };
+            bg_surf.set_device_scale(ds, ds);
+            if let Ok(bcr) = cairo::Context::new(&bg_surf) {
+                // Soft drop shadow clipped to outer ring only (inner opaque photo excluded via EvenOdd)
+                let _ = bcr.save();
+                bcr.set_fill_rule(cairo::FillRule::EvenOdd);
+                bcr.rectangle(0.0, 0.0, widget_w, widget_h);
+                bcr.rectangle(ix, iy, iw, ih);
+                bcr.clip();
+                bcr.set_fill_rule(cairo::FillRule::Winding);
+                for i in 1..=12 {
+                    let grow = i as f64 * 1.5;
+                    trace_rounded_rect(
+                        &bcr,
+                        ix - grow,
+                        iy - grow + 3.0 + grow * 0.25,
+                        iw + grow * 2.0,
+                        ih + grow * 2.0,
+                        grow + 1.0,
                     );
-                    cr.set_font_size(11.5);
-                    cr.move_to(px + 28.0, py + 18.0);
-                    cr.set_source_rgb(0.96, 0.97, 0.99);
-                    let _ = cr.show_text(&hex);
+                    bcr.set_source_rgba(0.0, 0.0, 0.0, 0.016);
+                    let _ = bcr.fill();
+                }
+                let _ = bcr.restore();
+
+                let _ = bcr.save();
+                bcr.rectangle(ix, iy, iw, ih);
+                bcr.clip();
+                if *has_transparency {
+                    draw_checkerboard(&bcr, ix, iy, iw, ih, 10.0);
+                }
+                bcr.translate(ix, iy);
+                bcr.scale(vp.scale, vp.scale);
+                let _ = bcr.set_source_surface(surf, 0.0, 0.0);
+                if vp.scale * ds > 4.0 {
+                    bcr.source().set_filter(cairo::Filter::Nearest);
+                }
+                let _ = bcr.paint();
+                for (idx, ann) in s.session.doc.annotations.iter().enumerate() {
+                    if active_edit_idx == Some(idx) || exclude_idx == Some(idx) {
+                        continue;
+                    }
+                    let _ = paint_annotation(&bcr, ann, selected_non_text == Some(idx), Some(baked));
+                }
+                if let Some(border) = s.border {
+                    paint_border(
+                        &bcr,
+                        s.session.doc.width() as f64,
+                        s.session.doc.height() as f64,
+                        border,
+                    );
+                }
+                let _ = bcr.restore();
+
+                bcr.set_line_width(1.0);
+                bcr.set_source_rgba(0.5, 0.5, 0.55, 0.35);
+                bcr.rectangle(ix - 0.5, iy - 0.5, iw + 1.0, ih + 1.0);
+                let _ = bcr.stroke();
+            }
+            *cache = Some(ViewportCairoCache {
+                key,
+                surface: bg_surf.clone(),
+            });
+            bg_surf
+        }
+    };
+
+    // Blit pre-rendered viewport background 1:1 (zero scaling!)
+    let _ = cr.save();
+    let _ = cr.set_source_surface(&cached_surface, 0.0, 0.0);
+    let _ = cr.paint();
+    let _ = cr.restore();
+
+    // Paint only live per-frame deltas (dragged redaction patch, preview stroke, active text, OCR)
+    let _ = cr.save();
+    cr.rectangle(ix, iy, iw, ih);
+    cr.clip();
+    cr.translate(ix, iy);
+    cr.scale(vp.scale, vp.scale);
+    if let Some(idx) = exclude_idx {
+        if let Some(ann) = s.session.doc.annotations.get(idx) {
+            if let Some((patch, r)) = live_redaction_patch(baked, ann) {
+                if let Ok(psurf) = rgba_to_cairo_surface(&patch) {
+                    let _ = cr.set_source_surface(&psurf, r.x as f64, r.y as f64);
+                    cr.rectangle(r.x as f64, r.y as f64, r.w as f64, r.h as f64);
+                    let _ = cr.fill();
                 }
             }
         }
     }
+    if let Some(prev) = &s.session.preview {
+        if let Some((patch, r)) = live_redaction_patch(baked, prev) {
+            if let Ok(psurf) = rgba_to_cairo_surface(&patch) {
+                let _ = cr.set_source_surface(&psurf, r.x as f64, r.y as f64);
+                cr.rectangle(r.x as f64, r.y as f64, r.w as f64, r.h as f64);
+                let _ = cr.fill();
+            }
+            cr.set_line_width(1.0 / vp.scale);
+            cr.set_dash(&[4.0 / vp.scale, 3.0 / vp.scale], 0.0);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+            cr.rectangle(r.x as f64, r.y as f64, r.w as f64, r.h as f64);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+        }
+        let _ = paint_annotation(cr, prev, false, Some(baked));
+    }
+    if let Some(edit) = &s.active_text {
+        draw_live_text_overlay(cr, edit, vp.scale);
+    }
+    if let Some(ocr) = &s.ocr {
+        paint_ocr_overlay(cr, ocr, vp.scale);
+    }
+    let _ = cr.restore();
+
+    let handles = s.session.visible_handles();
+    paint_widget_overlays(cr, s, &vp, &handles, (ix, iy, iw, ih));
 }
 
+#[cfg(test)]
 fn draw_checkerboard(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, cell: f64) {
     cr.set_source_rgb(0.16, 0.17, 0.21);
     cr.rectangle(x, y, w, h);
@@ -2064,4 +2879,99 @@ fn draw_text_hover_outline(cr: &cairo::Context, vp: &ViewportTransform, frame: R
     let _ = cr.stroke();
     cr.set_dash(&[], 0.0);
     let _ = cr.restore();
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn frame_time_budget_4k_50_strokes() {
+        let img = RgbaBuffer::from_rgba(3840, 2160, vec![220u8; 3840 * 2160 * 4])
+            .expect("4K test buffer");
+        let mut doc = SnipDocument::new(img);
+        for i in 0..50 {
+            let y = 80.0 + (i as f64) * 36.0;
+            doc.push_annotation(Annotation::Pen {
+                points: vec![(80.0, y), (600.0, y + 12.0), (1400.0, y - 6.0)],
+                color: Color::rgb(0.9, 0.2, 0.2),
+                width: 4.0,
+            });
+        }
+        doc.push_annotation(Annotation::Blur {
+            rect: RectF {
+                x: 400.0,
+                y: 400.0,
+                w: 180.0,
+                h: 90.0,
+            },
+            radius: 14,
+        });
+        let mut state = CanvasState::new(doc);
+        state.device_scale = 1.25;
+        let logical_w = 2400.0; // 3000 device px at 125 % scaling
+        let logical_h = 1352.0; // 1690 device px at 125 % scaling
+
+        let target = cairo::ImageSurface::create(cairo::Format::ARgb32, 3000, 1690).unwrap();
+        target.set_device_scale(1.25, 1.25);
+        let cr = cairo::Context::new(&target).unwrap();
+
+        // Warm caches on frame 0 (first frame builds viewport background + baked texture)
+        state.session.pointer_down((100.0, 100.0), false, 8.0, 8.0, 1);
+        draw_canvas(&cr, &state, logical_w, logical_h);
+
+        let mut samples_ms = Vec::with_capacity(20);
+        for f in 0..20 {
+            let x = 120.0 + (f as f64) * 18.0;
+            state.session.pointer_move((x, 140.0 + (f as f64) * 4.0), false, 8.0);
+            let t0 = Instant::now();
+            draw_canvas(&cr, &state, logical_w, logical_h);
+            target.flush();
+            samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        state.session.pointer_up();
+        samples_ms.sort_by(|a, b| a.total_cmp(b));
+        let median_ms = samples_ms[samples_ms.len() / 2];
+        let max_ms = *samples_ms.last().unwrap();
+        eprintln!(
+            "4K 3000x1690 (50 strokes + live preview) frame time: median={median_ms:.2} ms, max={max_ms:.2} ms"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            median_ms <= 8.0,
+            "4K frame median {median_ms:.2} ms exceeded 8.0 ms guardrail"
+        );
+
+        // Also benchmark moving an existing Blur box on 4K (partial redaction only)
+        state.session.set_tool(ToolKind::Select);
+        state.session.pointer_down((480.0, 440.0), false, 11.0, 8.0, 1);
+        assert_eq!(state.session.active_redaction_drag_index(), Some(50));
+        // Frame 0 of blur drag caches the background excluding blur #50
+        state.session.pointer_move((492.0, 446.0), false, 8.0);
+        draw_canvas(&cr, &state, logical_w, logical_h);
+
+        let mut blur_ms = Vec::with_capacity(10);
+        for f in 0..10 {
+            state
+                .session
+                .pointer_move((500.0 + (f as f64) * 8.0, 450.0 + (f as f64) * 4.0), false, 8.0);
+            let t0 = Instant::now();
+            draw_canvas(&cr, &state, logical_w, logical_h);
+            target.flush();
+            blur_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        state.session.pointer_up();
+        blur_ms.sort_by(|a, b| a.total_cmp(b));
+        let blur_median_ms = blur_ms[blur_ms.len() / 2];
+        let blur_max_ms = *blur_ms.last().unwrap();
+        eprintln!(
+            "4K 3000x1690 (blur drag) frame time: median={blur_median_ms:.2} ms, max={blur_max_ms:.2} ms"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            blur_median_ms <= 8.0,
+            "4K blur drag median {blur_median_ms:.2} ms exceeded 8.0 ms guardrail"
+        );
+    }
 }

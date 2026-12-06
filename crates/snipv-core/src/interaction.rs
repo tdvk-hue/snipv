@@ -39,6 +39,7 @@ pub struct EditorSession {
     pub shape_fill: Option<Color>,
     pub highlighter_color: Color,
     pub highlighter_width: f64,
+    pub highlighter_straight: bool,
     pub blur_radius: u32,
     pub pixelate_block_size: u32,
     pub font_size: f64,
@@ -63,6 +64,7 @@ impl EditorSession {
             shape_fill: None,
             highlighter_color: Color::rgba(1.0, 0.92, 0.23, 0.48),
             highlighter_width: 24.0,
+            highlighter_straight: true,
             blur_radius: 14,
             pixelate_block_size: 16,
             font_size: 24.0,
@@ -79,6 +81,23 @@ impl EditorSession {
 
     pub fn is_interacting(&self) -> bool {
         !matches!(self.drag, DragState::None) || self.preview.is_some()
+    }
+
+    /// Returns the index of a committed `Blur` or `Pixelate` annotation currently being moved
+    /// or resized, so the UI can blur only that box until the drag finishes.
+    pub fn active_redaction_drag_index(&self) -> Option<usize> {
+        if !matches!(
+            self.drag,
+            DragState::Moving { .. } | DragState::Reshaping { .. }
+        ) {
+            return None;
+        }
+        let idx = self.doc.selected?;
+        matches!(
+            self.doc.annotations.get(idx),
+            Some(Annotation::Blur { .. } | Annotation::Pixelate { .. })
+        )
+        .then_some(idx)
     }
 
     pub fn has_visible_selection(&self) -> bool {
@@ -314,8 +333,8 @@ impl EditorSession {
                 out.needs_redraw = true;
             }
             ToolKind::Highlighter => {
-                self.shift_straight_latched = shift_held;
-                self.freehand_started_free = !shift_held;
+                self.shift_straight_latched = shift_held || self.highlighter_straight;
+                self.freehand_started_free = !self.shift_straight_latched;
                 self.drag = DragState::Drawing;
                 self.preview = Some(Annotation::Highlighter {
                     points: vec![clamped],
@@ -464,7 +483,6 @@ impl EditorSession {
                 if self.doc.erase_at_in_drag(curr_img, hit_tol) {
                     self.did_mutate = true;
                     out.needs_redraw = true;
-                    out.modified = true;
                 }
                 return out;
             }
@@ -479,9 +497,28 @@ impl EditorSession {
         let max_h = self.doc.height() as f64;
         if let Some(prev) = self.preview.as_mut() {
             match prev {
-                Annotation::Pen { points, .. } | Annotation::Highlighter { points, .. } => {
+                Annotation::Pen { points, .. } => {
                     if straight_ink {
                         let end = constrain_shift_line(start_img, curr_img);
+                        *points = vec![
+                            start_img,
+                            (end.0.clamp(0.0, max_w), end.1.clamp(0.0, max_h)),
+                        ];
+                    } else if let Some(&last) = points.last() {
+                        if (curr_img.0 - last.0).powi(2) + (curr_img.1 - last.1).powi(2) >= 2.25 {
+                            points.push(curr_img);
+                        }
+                    }
+                }
+                Annotation::Highlighter { points, .. } => {
+                    if shift_held {
+                        let end = constrain_shift_line(start_img, curr_img);
+                        *points = vec![
+                            start_img,
+                            (end.0.clamp(0.0, max_w), end.1.clamp(0.0, max_h)),
+                        ];
+                    } else if straight_ink {
+                        let end = constrain_straight_highlighter(start_img, curr_img);
                         *points = vec![
                             start_img,
                             (end.0.clamp(0.0, max_w), end.1.clamp(0.0, max_h)),
@@ -613,6 +650,24 @@ fn constrain_shift_rect_in_bounds(
     };
     let side = dx.abs().max(dy.abs()).min(avail_x).min(avail_y);
     (anchor.0 + side * sx, anchor.1 + side * sy)
+}
+
+/// Keeps highlighter lines straight while forgiving slight hand tremor: strokes within ±12° of
+/// horizontal or vertical snap flat along that axis; steeper strokes draw a clean straight diagonal.
+pub fn constrain_straight_highlighter(start: (f64, f64), curr: (f64, f64)) -> (f64, f64) {
+    let dx = curr.0 - start.0;
+    let dy = curr.1 - start.1;
+    if dx.hypot(dy) <= 4.0 {
+        return curr;
+    }
+    const TAN_12_DEG: f64 = 0.2126;
+    if dy.abs() <= dx.abs() * TAN_12_DEG {
+        (curr.0, start.1)
+    } else if dx.abs() <= dy.abs() * TAN_12_DEG {
+        (start.0, curr.1)
+    } else {
+        curr
+    }
 }
 
 /// Tools in which the handles of the selected shape can be grabbed to adjust it.

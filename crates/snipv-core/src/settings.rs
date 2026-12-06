@@ -36,6 +36,8 @@ pub struct SnipSettings {
     pub shape_fill_hex: Option<String>,
     pub highlighter_color_hex: String,
     pub highlighter_width: f64,
+    #[serde(default = "default_true")]
+    pub highlighter_straight: bool,
     pub blur_radius: u32,
     pub pixelate_block_size: u32,
     pub show_window_outline: bool,
@@ -67,6 +69,7 @@ impl Default for SnipSettings {
             shape_fill_hex: None,
             highlighter_color_hex: "#FFEB3B7A".to_string(),
             highlighter_width: 24.0,
+            highlighter_straight: true,
             blur_radius: 14,
             pixelate_block_size: 16,
             show_window_outline: true,
@@ -166,6 +169,10 @@ impl SnipSettings {
         Color::from_hex(&self.highlighter_color_hex)
             .unwrap_or(Color::rgba(1.0, 0.92, 0.23, 0.48))
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_pictures_dir() -> PathBuf {

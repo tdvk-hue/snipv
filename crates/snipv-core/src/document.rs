@@ -37,6 +37,8 @@ pub struct SnipDocument {
     /// Changes every time the base pixels are replaced (new snip, crop, undo/redo),
     /// so the UI can cache expensive per-image work between redraws.
     base_rev: u64,
+    /// Incremented whenever `annotations` changes, so UI layers cache rendered ink cleanly.
+    annotations_rev: u64,
     /// Multi-event move/reshape batch undo state.
     move_batch: BatchUndo,
     /// Continuous eraser drag batch undo state.
@@ -55,6 +57,7 @@ impl SnipDocument {
             selected: None,
             next_step: 1,
             base_rev: next_base_rev(),
+            annotations_rev: 1,
             move_batch: BatchUndo::Inactive,
             erase_batch: BatchUndo::Inactive,
             undo_stack: Vec::new(),
@@ -72,6 +75,14 @@ impl SnipDocument {
 
     pub fn base_rev(&self) -> u64 {
         self.base_rev
+    }
+
+    pub fn annotations_rev(&self) -> u64 {
+        self.annotations_rev
+    }
+
+    fn bump_annotations_rev(&mut self) {
+        self.annotations_rev = self.annotations_rev.wrapping_add(1);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -107,6 +118,7 @@ impl SnipDocument {
         self.annotations = snap.annotations;
         self.next_step = snap.next_step;
         self.selected = None;
+        self.bump_annotations_rev();
     }
 
     pub fn push_annotation(&mut self, ann: Annotation) {
@@ -116,6 +128,7 @@ impl SnipDocument {
         }
         self.annotations.push(ann);
         self.selected = Some(self.annotations.len() - 1);
+        self.bump_annotations_rev();
     }
 
     pub fn push_annotations_batch(&mut self, items: Vec<Annotation>) -> bool {
@@ -130,6 +143,7 @@ impl SnipDocument {
             self.annotations.push(ann);
         }
         self.selected = None;
+        self.bump_annotations_rev();
         true
     }
 
@@ -145,6 +159,7 @@ impl SnipDocument {
         self.push_undo();
         self.annotations.remove(idx);
         self.selected = None;
+        self.bump_annotations_rev();
         true
     }
 
@@ -174,6 +189,7 @@ impl SnipDocument {
         }
         self.annotations.remove(idx);
         self.selected = None;
+        self.bump_annotations_rev();
         true
     }
 
@@ -188,6 +204,7 @@ impl SnipDocument {
         self.push_undo();
         self.annotations.retain(|a| !a.is_ink());
         self.selected = None;
+        self.bump_annotations_rev();
         true
     }
 
@@ -210,6 +227,7 @@ impl SnipDocument {
         self.push_undo();
         self.annotations.remove(idx);
         self.selected = None;
+        self.bump_annotations_rev();
         true
     }
 
@@ -246,6 +264,7 @@ impl SnipDocument {
             BatchUndo::Recorded => {}
         }
         self.annotations[idx].translate(dx, dy);
+        self.bump_annotations_rev();
         true
     }
 
@@ -268,6 +287,7 @@ impl SnipDocument {
             BatchUndo::Recorded => {}
         }
         self.annotations[idx] = next;
+        self.bump_annotations_rev();
         true
     }
 
@@ -299,6 +319,7 @@ impl SnipDocument {
             *pos = new_pos;
             *font_size = new_font_size;
         }
+        self.bump_annotations_rev();
         true
     }
 
@@ -360,6 +381,7 @@ impl SnipDocument {
         }
         self.push_undo();
         self.annotations[idx] = next;
+        self.bump_annotations_rev();
         true
     }
 
@@ -416,6 +438,7 @@ impl SnipDocument {
                 Some(s) if s > idx => Some(s - 1),
                 other => other,
             };
+            self.bump_annotations_rev();
             return true;
         }
         if (pos.0 - new_pos.0).abs() < 1e-6
@@ -443,6 +466,7 @@ impl SnipDocument {
             *pill_bg = new_pill_bg;
         }
         self.selected = Some(idx);
+        self.bump_annotations_rev();
         true
     }
 
@@ -480,6 +504,7 @@ impl SnipDocument {
         }
         self.annotations = kept;
         self.selected = None;
+        self.bump_annotations_rev();
         true
     }
 
