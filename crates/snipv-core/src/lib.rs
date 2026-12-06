@@ -22,7 +22,7 @@ pub use interaction::{
 pub use ocr::{OcrDocument, OcrWord, parse_tesseract_tsv, sample_ocr_document};
 pub use pixel_ops::{
     RectI, RgbaBuffer, box_blur_region, crop_rgba, format_hex, freeform_mask_crop,
-    pixelate_region, sample_pixel,
+    pixelate_region, resample_rgba_lanczos3, sample_pixel,
 };
 pub use recording::{
     AudioTrack, CaptureKind, RecordArea, RecordingAudio, TrimRange, ffmpeg_gif_args,

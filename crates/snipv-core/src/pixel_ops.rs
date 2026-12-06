@@ -369,3 +369,147 @@ pub fn sample_pixel(buf: &RgbaBuffer, x: i32, y: i32) -> Option<(u8, u8, u8, u8)
 pub fn format_hex(r: u8, g: u8, b: u8) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
+
+#[inline]
+fn lanczos3_weight(dist: f64, inv_radius: f64) -> f64 {
+    let ax = dist.abs();
+    if ax < 1e-9 {
+        return 1.0;
+    }
+    let t = ax * 3.0 * inv_radius;
+    if t >= 3.0 {
+        return 0.0;
+    }
+    let pi_t = std::f64::consts::PI * t;
+    let pi_t_3 = pi_t / 3.0;
+    (pi_t.sin() / pi_t) * (pi_t_3.sin() / pi_t_3)
+}
+
+struct ResampleTap {
+    start: usize,
+    weights: Vec<f32>,
+}
+
+fn build_lanczos3_taps(src_len: usize, dst_len: usize) -> Vec<ResampleTap> {
+    let scale = (dst_len as f64 / src_len as f64).min(1.0);
+    let radius = (3.0 / scale).min(32.0);
+    let inv_radius = 1.0 / radius;
+    let ratio = src_len as f64 / dst_len as f64;
+    let max_idx = (src_len - 1) as isize;
+
+    let mut taps = Vec::with_capacity(dst_len);
+    for d in 0..dst_len {
+        let center = (d as f64 + 0.5) * ratio - 0.5;
+        let first = (center - radius).ceil() as isize;
+        let last = (center + radius).floor() as isize;
+        let start = first.clamp(0, max_idx);
+        let end = last.clamp(start, max_idx);
+
+        let mut raw = Vec::with_capacity((end - start + 1) as usize);
+        let mut sum = 0.0f64;
+        for i in start..=end {
+            let w = lanczos3_weight(i as f64 - center, inv_radius);
+            raw.push(w);
+            sum += w;
+        }
+        let inv_sum = if sum.abs() > 1e-12 { 1.0 / sum } else { 0.0 };
+        let weights: Vec<f32> = if inv_sum == 0.0 {
+            let mut fallback = vec![0.0f32; raw.len()];
+            let nearest = (center.round() as isize).clamp(start, end) - start;
+            fallback[nearest as usize] = 1.0;
+            fallback
+        } else {
+            raw.into_iter().map(|w| (w * inv_sum) as f32).collect()
+        };
+        taps.push(ResampleTap {
+            start: start as usize,
+            weights,
+        });
+    }
+    taps
+}
+
+/// Resamples `src` to `dst_w × dst_h` using separable premultiplied-alpha Lanczos-3 filtering
+/// for sharp downscaled display without GPU trilinear mipmap muddiness or dark alpha fringes.
+pub fn resample_rgba_lanczos3(src: &RgbaBuffer, dst_w: u32, dst_h: u32) -> Option<RgbaBuffer> {
+    if src.is_empty() || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let src_expected = (src.width as usize)
+        .checked_mul(src.height as usize)
+        .and_then(|n| n.checked_mul(4))?;
+    if src.data.len() < src_expected {
+        return None;
+    }
+    let dst_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|n| n.checked_mul(4))?;
+
+    if src.width == dst_w && src.height == dst_h {
+        return Some(RgbaBuffer {
+            width: src.width,
+            height: src.height,
+            data: src.data[..src_expected].to_vec(),
+        });
+    }
+
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    let x_taps = build_lanczos3_taps(sw, dw);
+    let y_taps = build_lanczos3_taps(sh, dh);
+
+    // Horizontal pass -> premultiplied [r*a, g*a, b*a, a] in f32 (a in 0..=1, rgb*a in 0..=255).
+    let mut horiz = vec![[0.0f32; 4]; dw * sh];
+    for y in 0..sh {
+        let src_row = y * sw * 4;
+        let dst_row = y * dw;
+        for (dx, tap) in x_taps.iter().enumerate() {
+            let mut acc = [0.0f32; 4];
+            for (k, &w) in tap.weights.iter().enumerate() {
+                let s_off = src_row + (tap.start + k) * 4;
+                let a = src.data[s_off + 3] as f32 * (1.0 / 255.0);
+                acc[0] += src.data[s_off] as f32 * a * w;
+                acc[1] += src.data[s_off + 1] as f32 * a * w;
+                acc[2] += src.data[s_off + 2] as f32 * a * w;
+                acc[3] += a * w;
+            }
+            horiz[dst_row + dx] = acc;
+        }
+    }
+
+    // Vertical pass -> un-premultiplied RGBA8.
+    let mut out_data = vec![0u8; dst_len];
+    for (dy, tap) in y_taps.iter().enumerate() {
+        let out_row = dy * dw * 4;
+        for dx in 0..dw {
+            let mut acc = [0.0f32; 4];
+            for (k, &w) in tap.weights.iter().enumerate() {
+                let h = horiz[(tap.start + k) * dw + dx];
+                acc[0] += h[0] * w;
+                acc[1] += h[1] * w;
+                acc[2] += h[2] * w;
+                acc[3] += h[3] * w;
+            }
+            let a = acc[3].clamp(0.0, 1.0);
+            let dst_off = out_row + dx * 4;
+            if a <= 1e-4 {
+                out_data[dst_off..dst_off + 4].fill(0);
+            } else {
+                let inv_a = 1.0 / a;
+                out_data[dst_off] = (acc[0] * inv_a).round().clamp(0.0, 255.0) as u8;
+                out_data[dst_off + 1] = (acc[1] * inv_a).round().clamp(0.0, 255.0) as u8;
+                out_data[dst_off + 2] = (acc[2] * inv_a).round().clamp(0.0, 255.0) as u8;
+                out_data[dst_off + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    Some(RgbaBuffer {
+        width: dst_w,
+        height: dst_h,
+        data: out_data,
+    })
+}

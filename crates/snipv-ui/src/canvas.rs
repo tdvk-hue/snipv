@@ -10,14 +10,16 @@ use gtk::{cairo, gdk, glib, graphene, gsk};
 use snipv_core::{
     Annotation, Color, CropHandle, EditorSession, OcrDocument, RectF, RectI, RgbaBuffer,
     SnipDocument, ToolKind, ViewportTransform, box_blur_region, clamp_safe, crop_rgba, format_hex,
-    hit_test_crop_handle, pixelate_region, sample_pixel, tool_edits_shapes,
+    hit_test_crop_handle, pixelate_region, resample_rgba_lanczos3, sample_pixel, tool_edits_shapes,
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 pub const CANVAS_PADDING: f64 = 0.0;
-/// How far a small picture may be enlarged to fill the window.
-pub const FILL_MAX_UPSCALE: f64 = 4.0;
+/// Never auto-upscale screenshots past 100 % native display pixels when enlarging the window.
+pub const FILL_MAX_UPSCALE: f64 = 1.0;
 const HANDLE_GRAB_PX: f64 = 11.0;
 const OVERLAY_PAD_PX: f64 = 24.0;
 
@@ -43,10 +45,20 @@ mod imp {
     use super::*;
 
     #[derive(Default)]
+    pub struct LanczosScheduler {
+        pub epoch: u64,
+        pub last_req_at: Option<Instant>,
+        pub desired_key: Option<ScaledBaseKey>,
+        pub debounce_source: Option<glib::SourceId>,
+        pub inflight_key: Option<ScaledBaseKey>,
+    }
+
+    #[derive(Default)]
     pub struct CanvasView {
         pub state: OnceCell<Rc<RefCell<CanvasState>>>,
         pub on_resize: OnceCell<Rc<dyn Fn()>>,
         last_alloc: Cell<(i32, i32)>,
+        pub lanczos: RefCell<LanczosScheduler>,
     }
 
     #[glib::object_subclass]
@@ -56,7 +68,13 @@ mod imp {
         type ParentType = gtk::Widget;
     }
 
-    impl ObjectImpl for CanvasView {}
+    impl ObjectImpl for CanvasView {
+        fn dispose(&self) {
+            if let Some(src) = self.lanczos.borrow_mut().debounce_source.take() {
+                src.remove();
+            }
+        }
+    }
 
     impl WidgetImpl for CanvasView {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
@@ -77,8 +95,13 @@ mod imp {
             if let Ok(mut s) = st.try_borrow_mut() {
                 s.device_scale = ds;
             }
-            let s = st.borrow();
-            snapshot_canvas(snapshot, &s, w, h);
+            let pending = {
+                let s = st.borrow();
+                snapshot_canvas(snapshot, &s, w, h)
+            };
+            if let Some((key, baked)) = pending {
+                obj.schedule_lanczos(key, baked, st);
+            }
         }
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
@@ -111,6 +134,111 @@ impl CanvasView {
         obj.set_focusable(true);
         obj.set_cursor_from_name(Some("crosshair"));
         obj
+    }
+
+    fn schedule_lanczos(
+        &self,
+        key: ScaledBaseKey,
+        baked: Rc<RgbaBuffer>,
+        st: &Rc<RefCell<CanvasState>>,
+    ) {
+        let mut sched = self.imp().lanczos.borrow_mut();
+        if sched.inflight_key.as_ref() == Some(&key) || sched.desired_key.as_ref() == Some(&key) {
+            return;
+        }
+        sched.epoch = sched.epoch.wrapping_add(1);
+        let epoch = sched.epoch;
+        sched.desired_key = Some(key.clone());
+        if let Some(src) = sched.debounce_source.take() {
+            src.remove();
+        }
+        let rapid_resize = sched
+            .last_req_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(120));
+        sched.last_req_at = Some(Instant::now());
+        if rapid_resize {
+            let weak = self.downgrade();
+            let st_c = Rc::clone(st);
+            let id = glib::timeout_add_local_once(Duration::from_millis(45), move || {
+                if let Some(view) = weak.upgrade() {
+                    view.imp().lanczos.borrow_mut().debounce_source = None;
+                    view.spawn_lanczos_worker(key, baked, &st_c, epoch);
+                }
+            });
+            sched.debounce_source = Some(id);
+        } else {
+            drop(sched);
+            self.spawn_lanczos_worker(key, baked, st, epoch);
+        }
+    }
+
+    fn spawn_lanczos_worker(
+        &self,
+        key: ScaledBaseKey,
+        baked: Rc<RgbaBuffer>,
+        st: &Rc<RefCell<CanvasState>>,
+        epoch: u64,
+    ) {
+        {
+            let mut sched = self.imp().lanczos.borrow_mut();
+            if sched.epoch != epoch {
+                return;
+            }
+            sched.inflight_key = Some(key.clone());
+        }
+        let buf_for_worker = (*baked).clone();
+        let (tx, rx) = mpsc::channel::<Option<RgbaBuffer>>();
+        let dw = key.dev_w;
+        let dh = key.dev_h;
+        std::thread::spawn(move || {
+            let _ = tx.send(resample_rgba_lanczos3(&buf_for_worker, dw, dh));
+        });
+
+        let weak = self.downgrade();
+        let st_c = Rc::clone(st);
+        glib::timeout_add_local(Duration::from_millis(12), move || match rx.try_recv() {
+            Ok(res) => {
+                if let Some(view) = weak.upgrade() {
+                    let is_current = {
+                        let mut sched = view.imp().lanczos.borrow_mut();
+                        if sched.inflight_key.as_ref() == Some(&key) {
+                            sched.inflight_key = None;
+                        }
+                        if sched.desired_key.as_ref() == Some(&key) {
+                            sched.desired_key = None;
+                        }
+                        sched.epoch == epoch
+                    };
+                    if is_current {
+                        if let Some(buf) = res {
+                            let still_matches =
+                                st_c.borrow().session.doc.base_rev() == key.base_rev;
+                            if still_matches {
+                                let tex = rgba_to_gdk_texture(&buf);
+                                *st_c.borrow().scaled_base_cache.borrow_mut() = Some(
+                                    ScaledBaseCache {
+                                        key: key.clone(),
+                                        texture: tex,
+                                    },
+                                );
+                                view.queue_draw();
+                            }
+                        }
+                    }
+                }
+                glib::ControlFlow::Break
+            }
+            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(view) = weak.upgrade() {
+                    let mut sched = view.imp().lanczos.borrow_mut();
+                    if sched.inflight_key.as_ref() == Some(&key) {
+                        sched.inflight_key = None;
+                    }
+                }
+                glib::ControlFlow::Break
+            }
+        });
     }
 }
 
@@ -206,6 +334,8 @@ pub struct CanvasState {
     bake_cache: RefCell<Option<BakeCache>>,
     /// Cached GPU textures of committed annotations & borders (rebuilt only when ink changes).
     ann_cache: RefCell<Option<AnnLayerCache>>,
+    /// Sharp Lanczos-3 downscaled photo cache for non-1:1 window sizes.
+    scaled_base_cache: RefCell<Option<ScaledBaseCache>>,
     /// Cached viewport-sized Cairo frame (used by CPU fallback & release 4K frame-time guardrail).
     #[cfg(test)]
     vp_cairo_cache: RefCell<Option<ViewportCairoCache>>,
@@ -263,6 +393,19 @@ struct AnnLayerCache {
     key: AnnLayerKey,
     ink_tex: Option<gdk::Texture>,
     hl_tex: Option<gdk::Texture>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ScaledBaseKey {
+    base_rev: u64,
+    redactions: Vec<RedactionKey>,
+    dev_w: u32,
+    dev_h: u32,
+}
+
+struct ScaledBaseCache {
+    key: ScaledBaseKey,
+    texture: gdk::Texture,
 }
 
 #[cfg(test)]
@@ -344,6 +487,7 @@ impl CanvasState {
             device_scale: 1.0,
             bake_cache: RefCell::new(None),
             ann_cache: RefCell::new(None),
+            scaled_base_cache: RefCell::new(None),
             #[cfg(test)]
             vp_cairo_cache: RefCell::new(None),
         }
@@ -2052,8 +2196,8 @@ fn ann_layers_gsk(
     ih: f64,
 ) -> (Option<gdk::Texture>, Option<gdk::Texture>) {
     let ds = s.device_scale.max(0.25);
-    let dev_w = (iw * ds).ceil().clamp(1.0, 4096.0) as i32;
-    let dev_h = (ih * ds).ceil().clamp(1.0, 4096.0) as i32;
+    let dev_w = (iw * ds).round().clamp(1.0, 4096.0) as i32;
+    let dev_h = (ih * ds).round().clamp(1.0, 4096.0) as i32;
     let (exclude_idx, active_edit_idx, selected_non_text, bkey) = layer_state_keys(s);
     let doc_len = s.session.doc.annotations.len();
 
@@ -2198,13 +2342,36 @@ fn tight_img_widget_rect(
     ))
 }
 
-fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, widget_h: f64) {
+fn snapshot_canvas(
+    snapshot: &gtk::Snapshot,
+    s: &CanvasState,
+    widget_w: f64,
+    widget_h: f64,
+) -> Option<(ScaledBaseKey, Rc<RgbaBuffer>)> {
     let vp = s.viewport(widget_w, widget_h);
     let (ix, iy, iw, ih) = vp.image_rect_on_widget();
-    let img_rect = graphene::Rect::new(ix as f32, iy as f32, iw as f32, ih as f32);
+    let ds = s.device_scale.max(0.25);
+    let px0 = (ix * ds).round();
+    let py0 = (iy * ds).round();
+    let dev_w = (iw * ds).round().clamp(1.0, 16384.0) as u32;
+    let dev_h = (ih * ds).round().clamp(1.0, 16384.0) as u32;
+    let snapped_ix = px0 / ds;
+    let snapped_iy = py0 / ds;
+    let snapped_iw = dev_w as f64 / ds;
+    let snapped_ih = dev_h as f64 / ds;
+    let img_rect = graphene::Rect::new(
+        snapped_ix as f32,
+        snapped_iy as f32,
+        snapped_iw as f32,
+        snapped_ih as f32,
+    );
 
     // GPU-accelerated drop shadow only when padding/aspect leaves empty canvas around the photo
-    if ix > 0.5 || iy > 0.5 || iw < widget_w - 1.0 || ih < widget_h - 1.0 {
+    if snapped_ix > 0.5
+        || snapped_iy > 0.5
+        || snapped_iw < widget_w - 1.0
+        || snapped_ih < widget_h - 1.0
+    {
         let shadow_rrect = gsk::RoundedRect::from_rect(img_rect, 1.0);
         snapshot.append_outset_shadow(
             &shadow_rrect,
@@ -2218,10 +2385,39 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
 
     let exclude_idx = s.session.active_redaction_drag_index();
     let (baked, baked_tex, has_transparency) = s.baked_for_gsk(exclude_idx);
-    let (ink_tex, hl_tex) = ann_layers_gsk(s, &baked, iw, ih);
-    let ds = s.device_scale.max(0.25);
-    let filter = if vp.scale * ds > 4.0 {
+    let (ink_tex, hl_tex) = ann_layers_gsk(s, &baked, snapped_iw, snapped_ih);
+
+    let phys_scale = (dev_w as f64 / (baked.width.max(1) as f64))
+        .min(dev_h as f64 / (baked.height.max(1) as f64));
+    let is_exact_native = dev_w == baked.width && dev_h == baked.height;
+    let is_downscaled = dev_w < baked.width || dev_h < baked.height;
+
+    let mut pending_lanczos: Option<(ScaledBaseKey, Rc<RgbaBuffer>)> = None;
+    let cached_scaled_tex = if is_downscaled && exclude_idx.is_none() {
+        let key = ScaledBaseKey {
+            base_rev: s.session.doc.base_rev(),
+            redactions: redaction_keys_excluding(&s.session.doc.annotations, None),
+            dev_w,
+            dev_h,
+        };
+        let hit = s
+            .scaled_base_cache
+            .borrow()
+            .as_ref()
+            .filter(|c| c.key == key)
+            .map(|c| c.texture.clone());
+        if hit.is_none() && dev_w <= 4096 && dev_h <= 4096 {
+            pending_lanczos = Some((key, Rc::clone(&baked)));
+        }
+        hit
+    } else {
+        None
+    };
+
+    let patch_filter = if is_exact_native || phys_scale >= 2.0 {
         gsk::ScalingFilter::Nearest
+    } else if phys_scale >= 0.55 {
+        gsk::ScalingFilter::Linear
     } else {
         gsk::ScalingFilter::Trilinear
     };
@@ -2236,20 +2432,29 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
     // Checkerboard only when the photo actually has transparency (e.g. freeform crop), via GPU repeat
     if has_transparency {
         snapshot.append_color(&gdk::RGBA::new(0.16, 0.17, 0.21, 1.0), &img_rect);
-        let tile = graphene::Rect::new(ix as f32, iy as f32, 20.0, 20.0);
+        let tile = graphene::Rect::new(snapped_ix as f32, snapped_iy as f32, 20.0, 20.0);
         let c2 = gdk::RGBA::new(0.22, 0.23, 0.28, 1.0);
         snapshot.push_repeat(&img_rect, Some(&tile));
-        snapshot.append_color(&c2, &graphene::Rect::new(ix as f32, iy as f32, 10.0, 10.0));
         snapshot.append_color(
             &c2,
-            &graphene::Rect::new(ix as f32 + 10.0, iy as f32 + 10.0, 10.0, 10.0),
+            &graphene::Rect::new(snapped_ix as f32, snapped_iy as f32, 10.0, 10.0),
+        );
+        snapshot.append_color(
+            &c2,
+            &graphene::Rect::new(snapped_ix as f32 + 10.0, snapped_iy as f32 + 10.0, 10.0, 10.0),
         );
         snapshot.pop();
     }
 
     let append_base_and_layers = |snap: &gtk::Snapshot| {
         let append_photo_and_drag_patch = |sp: &gtk::Snapshot| {
-            sp.append_scaled_texture(&baked_tex, filter, &img_rect);
+            if is_exact_native {
+                sp.append_scaled_texture(&baked_tex, gsk::ScalingFilter::Nearest, &img_rect);
+            } else if let Some(ref sharp_tex) = cached_scaled_tex {
+                sp.append_scaled_texture(sharp_tex, gsk::ScalingFilter::Nearest, &img_rect);
+            } else {
+                sp.append_scaled_texture(&baked_tex, patch_filter, &img_rect);
+            }
             if let Some(idx) = exclude_idx {
                 if let Some(ann) = s.session.doc.annotations.get(idx) {
                     if let Some((patch, r)) = live_redaction_patch(&baked, ann) {
@@ -2258,7 +2463,7 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
                         let (px1, py1) = vp.image_to_widget(((r.x + r.w) as f64, (r.y + r.h) as f64));
                         sp.append_scaled_texture(
                             &ptex,
-                            filter,
+                            patch_filter,
                             &graphene::Rect::new(
                                 px0 as f32,
                                 py0 as f32,
@@ -2280,7 +2485,7 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
                         (px1 - px0) as f32,
                         (py1 - py0) as f32,
                     );
-                    sp.append_scaled_texture(&ptex, filter, &prect);
+                    sp.append_scaled_texture(&ptex, patch_filter, &prect);
                     if let Some((cb, _)) = tight_img_widget_rect(
                         RectF {
                             x: r.x as f64,
@@ -2290,7 +2495,7 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
                         },
                         4.0,
                         &vp,
-                        (ix, iy, iw, ih),
+                        (snapped_ix, snapped_iy, snapped_iw, snapped_ih),
                     ) {
                         let cr = sp.append_cairo(&cb);
                         cr.translate(ix, iy);
@@ -2306,17 +2511,27 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
         };
 
         if let Some(hl) = &hl_tex {
+            let hl_filter = if hl.width() as u32 == dev_w && hl.height() as u32 == dev_h {
+                gsk::ScalingFilter::Nearest
+            } else {
+                gsk::ScalingFilter::Linear
+            };
             snap.push_blend(gsk::BlendMode::Multiply);
             append_photo_and_drag_patch(snap);
             snap.pop();
-            snap.append_texture(hl, &img_rect);
+            snap.append_scaled_texture(hl, hl_filter, &img_rect);
             snap.pop();
         } else {
             append_photo_and_drag_patch(snap);
         }
 
         if let Some(ink) = &ink_tex {
-            snap.append_texture(ink, &img_rect);
+            let ink_filter = if ink.width() as u32 == dev_w && ink.height() as u32 == dev_h {
+                gsk::ScalingFilter::Nearest
+            } else {
+                gsk::ScalingFilter::Linear
+            };
+            snap.append_scaled_texture(ink, ink_filter, &img_rect);
         }
     };
 
@@ -2328,7 +2543,12 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
             snapshot.push_blend(gsk::BlendMode::Multiply);
             append_base_and_layers(snapshot);
             snapshot.pop();
-            if let Some((crect, _)) = tight_img_widget_rect(bb, OVERLAY_PAD_PX, &vp, (ix, iy, iw, ih)) {
+            if let Some((crect, _)) = tight_img_widget_rect(
+                bb,
+                OVERLAY_PAD_PX,
+                &vp,
+                (snapped_ix, snapped_iy, snapped_iw, snapped_ih),
+            ) {
                 let cr = snapshot.append_cairo(&crect);
                 cr.translate(ix, iy);
                 cr.scale(vp.scale, vp.scale);
@@ -2344,7 +2564,7 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
                     prev.bounding_box(),
                     OVERLAY_PAD_PX,
                     &vp,
-                    (ix, iy, iw, ih),
+                    (snapped_ix, snapped_iy, snapped_iw, snapped_ih),
                 ) {
                     let cr = snapshot.append_cairo(&crect);
                     cr.translate(ix, iy);
@@ -2357,7 +2577,12 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
 
     if let Some(edit) = &s.active_text {
         let frame = measure_text_box_detached(edit.pos, &edit.text, edit.font_size);
-        if let Some((crect, _)) = tight_img_widget_rect(frame, OVERLAY_PAD_PX, &vp, (ix, iy, iw, ih)) {
+        if let Some((crect, _)) = tight_img_widget_rect(
+            frame,
+            OVERLAY_PAD_PX,
+            &vp,
+            (snapped_ix, snapped_iy, snapped_iw, snapped_ih),
+        ) {
             let cr = snapshot.append_cairo(&crect);
             cr.translate(ix, iy);
             cr.scale(vp.scale, vp.scale);
@@ -2390,8 +2615,15 @@ fn snapshot_canvas(snapshot: &gtk::Snapshot, s: &CanvasState, widget_w: f64, wid
     if !handles.is_empty() || has_text_chrome || has_hovered_shape || has_crop {
         let full = graphene::Rect::new(0.0, 0.0, widget_w as f32, widget_h as f32);
         let cr = snapshot.append_cairo(&full);
-        paint_widget_overlays(&cr, s, &vp, &handles, (ix, iy, iw, ih));
+        paint_widget_overlays(
+            &cr,
+            s,
+            &vp,
+            &handles,
+            (snapped_ix, snapped_iy, snapped_iw, snapped_ih),
+        );
     }
+    pending_lanczos
 }
 
 fn paint_ocr_overlay(cr: &cairo::Context, ocr: &OcrOverlayState, vp_scale: f64) {
@@ -3166,5 +3398,21 @@ mod perf_tests {
             blur_median_ms <= 8.0,
             "4K blur drag median {blur_median_ms:.2} ms exceeded 8.0 ms guardrail"
         );
+    }
+
+    #[test]
+    fn large_window_keeps_native_100_percent_dpi_without_blurry_upscaling() {
+        let img = RgbaBuffer::new_empty(600, 400);
+        let mut state = CanvasState::new(SnipDocument::new(img));
+        state.device_scale = 1.25;
+
+        // Window larger than image (e.g., 1600x900 logical = 2000x1125 physical): stays at 100 % DPI.
+        let vp = state.viewport(1600.0, 900.0);
+        assert_eq!(state.zoom_percent(1600.0, 900.0), 100);
+        assert!((vp.scale * state.device_scale - 1.0).abs() < 1e-6);
+
+        // Offset is snapped to the 1.25 physical pixel grid.
+        assert!(((vp.offset_x * 1.25) - (vp.offset_x * 1.25).round()).abs() < 1e-9);
+        assert!(((vp.offset_y * 1.25) - (vp.offset_y * 1.25).round()).abs() < 1e-9);
     }
 }

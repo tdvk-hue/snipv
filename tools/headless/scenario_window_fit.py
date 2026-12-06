@@ -44,7 +44,7 @@ check('second snip while open: window refits', d['win'] != base['win'], d['win']
 snip(); resize_win(1500, 950); wait(0.6); m0 = state(); say('hand-resized', m0)
 m = crop([(0.0, 0.0, 0.3, 0.3)], 'w06-crop-after-hand-resize')
 check('hand-sized window kept after crop', m['win'] == m0['win'], m['win'])
-check('crop fills the hand-sized window', m['zoom'] > 100, m['zoom'])
+check('crop stays crisp at 100 % native DPI in hand-sized window', m['zoom'] == 100, m['zoom'])
 key('ctrl', 'z'); wait(0.9); m2 = state(); say('undo after hand-resize', m2); shot('w07-undo-after-hand-resize')
 check('hand-sized window kept after undo', m2['win'] == m0['win'], m2['win'])
 snip(); m3 = state()

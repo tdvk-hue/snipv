@@ -482,3 +482,64 @@ fn thick_arrow_bounding_box_and_hit_test_cover_head_wings() {
         let _ = short.hit_test((101.0, 200.0), 4.0);
     }
 }
+
+#[test]
+fn lanczos3_downscale_preserves_solid_colors_sharp_edges_and_alpha() {
+    use snipv_core::resample_rgba_lanczos3;
+
+    // 0x0 and truncated buffers reject cleanly.
+    assert!(resample_rgba_lanczos3(&RgbaBuffer::new_empty(0, 10), 10, 10).is_none());
+    assert!(resample_rgba_lanczos3(&RgbaBuffer::new_empty(10, 10), 0, 10).is_none());
+    let truncated = RgbaBuffer {
+        width: 10,
+        height: 10,
+        data: vec![0; 12],
+    };
+    assert!(resample_rgba_lanczos3(&truncated, 5, 5).is_none());
+
+    // Solid color remains exact after arbitrary non-integer downscaling.
+    let mut solid = RgbaBuffer::new_empty(200, 120);
+    for y in 0..120 {
+        for x in 0..200 {
+            solid.set_pixel(x, y, [37, 148, 219, 255]);
+        }
+    }
+    let same = resample_rgba_lanczos3(&solid, 200, 120).unwrap();
+    assert_eq!(same, solid);
+
+    let down = resample_rgba_lanczos3(&solid, 137, 83).unwrap();
+    assert_eq!((down.width, down.height), (137, 83));
+    for y in 0..83 {
+        for x in 0..137 {
+            assert_eq!(down.pixel(x, y), [37, 148, 219, 255]);
+        }
+    }
+
+    // Sharp black/white vertical edge stays crisp well away from boundary.
+    let mut split = RgbaBuffer::new_empty(200, 80);
+    for y in 0..80 {
+        for x in 0..200 {
+            let v = if x < 100 { 0 } else { 255 };
+            split.set_pixel(x, y, [v, v, v, 255]);
+        }
+    }
+    let split_down = resample_rgba_lanczos3(&split, 120, 48).unwrap();
+    assert!(split_down.pixel(30, 24)[0] < 5);
+    assert!(split_down.pixel(90, 24)[0] > 250);
+
+    // Premultiplied alpha: semi-edge between pure red and empty transparent has no dark halo.
+    let mut edge = RgbaBuffer::new_empty(100, 40);
+    for y in 0..40 {
+        for x in 0..50 {
+            edge.set_pixel(x, y, [255, 0, 0, 255]);
+        }
+    }
+    let edge_down = resample_rgba_lanczos3(&edge, 60, 24).unwrap();
+    for x in 0..60 {
+        let p = edge_down.pixel(x, 12);
+        if p[3] > 20 {
+            assert_eq!(p[1], 0, "unexpected dark/green bleed at x={x}: {p:?}");
+            assert_eq!(p[2], 0, "unexpected dark/blue bleed at x={x}: {p:?}");
+        }
+    }
+}
