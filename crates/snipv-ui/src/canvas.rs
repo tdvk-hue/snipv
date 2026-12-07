@@ -54,11 +54,30 @@ mod imp {
     }
 
     #[derive(Default)]
+    pub enum ViewAnim {
+        #[default]
+        None,
+        Spring {
+            tick_id: Option<gtk::TickCallbackId>,
+        },
+        Inertia {
+            tick_id: Option<gtk::TickCallbackId>,
+        },
+    }
+
+    #[derive(Default)]
+    pub struct ViewAnimState {
+        pub epoch: u64,
+        pub kind: ViewAnim,
+    }
+
+    #[derive(Default)]
     pub struct CanvasView {
         pub state: OnceCell<Rc<RefCell<CanvasState>>>,
         pub on_resize: OnceCell<Rc<dyn Fn()>>,
         last_alloc: Cell<(i32, i32)>,
         pub lanczos: RefCell<LanczosScheduler>,
+        pub anim: RefCell<ViewAnimState>,
     }
 
     #[glib::object_subclass]
@@ -72,6 +91,12 @@ mod imp {
         fn dispose(&self) {
             if let Some(src) = self.lanczos.borrow_mut().debounce_source.take() {
                 src.remove();
+            }
+            let prev = std::mem::take(&mut self.anim.borrow_mut().kind);
+            match prev {
+                ViewAnim::Spring { tick_id: Some(id) }
+                | ViewAnim::Inertia { tick_id: Some(id) } => id.remove(),
+                _ => {}
             }
         }
     }
@@ -257,6 +282,178 @@ impl CanvasView {
             }
         });
     }
+
+    pub fn cancel_view_anim(&self, st: &Rc<RefCell<CanvasState>>) {
+        let mut anim = self.imp().anim.borrow_mut();
+        anim.epoch = anim.epoch.wrapping_add(1);
+        match std::mem::take(&mut anim.kind) {
+            imp::ViewAnim::Spring { tick_id: Some(id) }
+            | imp::ViewAnim::Inertia { tick_id: Some(id) } => id.remove(),
+            _ => {}
+        }
+        if let Ok(mut s) = st.try_borrow_mut() {
+            s.is_animating_view = false;
+        }
+    }
+
+    pub fn start_spring_snapback(
+        &self,
+        st: &Rc<RefCell<CanvasState>>,
+        on_done_state: Rc<dyn Fn(bool)>,
+        target_zoom: f64,
+        target_pan: (f64, f64),
+    ) {
+        self.cancel_view_anim(st);
+        let (start_zoom, start_pan) = {
+            let mut s = st.borrow_mut();
+            s.is_animating_view = true;
+            (s.zoom.max(1e-4), s.pan)
+        };
+        let target_zoom = target_zoom.max(1e-4);
+        let ratio = target_zoom / start_zoom;
+
+        let epoch = {
+            let mut anim = self.imp().anim.borrow_mut();
+            anim.epoch = anim.epoch.wrapping_add(1);
+            anim.epoch
+        };
+
+        let st_c = Rc::clone(st);
+        let start_us: Cell<Option<i64>> = Cell::new(None);
+        const DURATION_US: f64 = 220_000.0;
+
+        let tick_id = self.add_tick_callback(move |view, clock| {
+            if !st_c.borrow().is_animating_view || view.imp().anim.borrow().epoch != epoch {
+                return glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            let t0 = match start_us.get() {
+                Some(t0) => t0,
+                None => {
+                    start_us.set(Some(now));
+                    now
+                }
+            };
+            let t = ((now - t0).max(0) as f64 / DURATION_US).clamp(0.0, 1.0);
+            // Ease-out quartic curve for natural Apple-like settle with zero bounce oscillation
+            let eased = 1.0 - (1.0 - t).powi(4);
+
+            {
+                let mut s = st_c.borrow_mut();
+                if t >= 1.0 {
+                    s.zoom = target_zoom;
+                    s.pan = target_pan;
+                    s.is_animating_view = false;
+                } else {
+                    s.zoom = start_zoom * ratio.powf(eased);
+                    s.pan = (
+                        start_pan.0 + (target_pan.0 - start_pan.0) * eased,
+                        start_pan.1 + (target_pan.1 - start_pan.1) * eased,
+                    );
+                }
+            }
+            view.queue_draw();
+            on_done_state(false);
+
+            if t >= 1.0 {
+                let mut anim = view.imp().anim.borrow_mut();
+                if anim.epoch == epoch {
+                    anim.kind = imp::ViewAnim::None;
+                }
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+
+        let mut anim = self.imp().anim.borrow_mut();
+        if anim.epoch == epoch {
+            anim.kind = imp::ViewAnim::Spring {
+                tick_id: Some(tick_id),
+            };
+        } else {
+            tick_id.remove();
+        }
+    }
+
+    pub fn start_pan_inertia(&self, st: &Rc<RefCell<CanvasState>>, vx: f64, vy: f64) {
+        self.cancel_view_anim(st);
+        st.borrow_mut().is_animating_view = true;
+
+        let epoch = {
+            let mut anim = self.imp().anim.borrow_mut();
+            anim.epoch = anim.epoch.wrapping_add(1);
+            anim.epoch
+        };
+
+        let st_c = Rc::clone(st);
+        let last_us: Cell<Option<i64>> = Cell::new(None);
+        let vel: Cell<(f64, f64)> = Cell::new((vx, vy));
+
+        let tick_id = self.add_tick_callback(move |view, clock| {
+            if !st_c.borrow().is_animating_view || view.imp().anim.borrow().epoch != epoch {
+                return glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            let prev = last_us.replace(Some(now)).unwrap_or(now);
+            let dt = ((now - prev).max(0) as f64 / 1_000_000.0).min(0.05);
+
+            let w = view.width().max(1) as f64;
+            let h = view.height().max(1) as f64;
+            let (mut cvx, mut cvy) = vel.get();
+            let done = {
+                let mut s = st_c.borrow_mut();
+                let (max_px, max_py) = s.pan_limits(w, h);
+                if max_px <= 0.5 && max_py <= 0.5 {
+                    s.is_animating_view = false;
+                    true
+                } else {
+                    let prev_pan = s.pan;
+                    s.pan.0 += cvx * dt;
+                    s.pan.1 += cvy * dt;
+                    s.clamp_pan(w, h);
+                    // Zero velocity along an axis that reaches a boundary wall
+                    if (s.pan.0 - prev_pan.0).abs() < 0.01 && s.pan.0.abs() >= max_px - 0.5 {
+                        cvx = 0.0;
+                    }
+                    if (s.pan.1 - prev_pan.1).abs() < 0.01 && s.pan.1.abs() >= max_py - 0.5 {
+                        cvy = 0.0;
+                    }
+                    let decay = (-5.5 * dt).exp();
+                    cvx *= decay;
+                    cvy *= decay;
+                    vel.set((cvx, cvy));
+                    if cvx.hypot(cvy) < 12.0 {
+                        s.is_animating_view = false;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+
+            view.queue_draw();
+
+            if done {
+                let mut anim = view.imp().anim.borrow_mut();
+                if anim.epoch == epoch {
+                    anim.kind = imp::ViewAnim::None;
+                }
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+
+        let mut anim = self.imp().anim.borrow_mut();
+        if anim.epoch == epoch {
+            anim.kind = imp::ViewAnim::Inertia {
+                tick_id: Some(tick_id),
+            };
+        } else {
+            tick_id.remove();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -336,6 +533,7 @@ pub struct CanvasState {
     pub session: EditorSession,
     pub zoom: f64,
     pub pan: (f64, f64),
+    pub is_animating_view: bool,
     pub hover_img_pt: Option<(f64, f64)>,
     pub border: Option<BorderStyle>,
     pub ocr: Option<OcrOverlayState>,
@@ -493,6 +691,7 @@ impl CanvasState {
             session: EditorSession::new(doc),
             zoom: 1.0,
             pan: (0.0, 0.0),
+            is_animating_view: false,
             hover_img_pt: None,
             border: None,
             ocr: None,
@@ -571,6 +770,14 @@ impl CanvasState {
     }
 
     pub fn viewport(&self, widget_w: f64, widget_h: f64) -> ViewportTransform {
+        self.viewport_with_pan(widget_w, widget_h, self.pan)
+    }
+
+    fn viewport_unpanned(&self, widget_w: f64, widget_h: f64) -> ViewportTransform {
+        self.viewport_with_pan(widget_w, widget_h, (0.0, 0.0))
+    }
+
+    fn viewport_with_pan(&self, widget_w: f64, widget_h: f64, pan: (f64, f64)) -> ViewportTransform {
         let ds = self.device_scale.max(0.25);
         let mut vp = ViewportTransform::compute_with_max_fit(
             self.session.doc.width(),
@@ -579,9 +786,9 @@ impl CanvasState {
             widget_h.max(1.0),
             CANVAS_PADDING,
             self.zoom,
-            self.pan,
+            pan,
             // The picture fills the window like in Windows Snipping Tool: a small snip or
-            // crop is enlarged (up to FILL_MAX_UPSCALE), a large one is shrunk to fit.
+            // crop stays at native DPI (FILL_MAX_UPSCALE), a large one is shrunk to fit.
             FILL_MAX_UPSCALE / ds,
         );
         // Nearly true size anyway (within 8 %)? Then show exactly 100 %: perfectly sharp
@@ -595,7 +802,7 @@ impl CanvasState {
                 widget_h.max(1.0),
                 CANVAS_PADDING,
                 self.zoom,
-                self.pan,
+                pan,
                 1.0 / ds,
             );
         }
@@ -603,6 +810,27 @@ impl CanvasState {
         vp.offset_x = (vp.offset_x * ds).round() / ds;
         vp.offset_y = (vp.offset_y * ds).round() / ds;
         vp
+    }
+
+    /// Resting minimum zoom: prevents shrinking a screenshot into a tiny postage stamp.
+    pub fn min_rest_zoom(&self, widget_w: f64, widget_h: f64) -> f64 {
+        let saved_zoom = self.zoom;
+        let ds = self.device_scale.max(0.25);
+        let fit_vp = ViewportTransform::compute_with_max_fit(
+            self.session.doc.width(),
+            self.session.doc.height(),
+            widget_w.max(1.0),
+            widget_h.max(1.0),
+            CANVAS_PADDING,
+            1.0,
+            (0.0, 0.0),
+            FILL_MAX_UPSCALE / ds,
+        );
+        let _ = saved_zoom;
+        let fit_long = (fit_vp.img_w * fit_vp.scale)
+            .max(fit_vp.img_h * fit_vp.scale)
+            .max(1.0);
+        MIN_REST_ZOOM.max((MIN_VISIBLE_LONG_SIDE / fit_long).min(1.0))
     }
 
     /// Switches between "fill the window" and true size (one picture pixel per screen pixel).
@@ -614,7 +842,7 @@ impl CanvasState {
             let actual = 1.0 / self.device_scale.max(0.25);
             // Already at true size when filling (picture is as big as the window allows).
             if (fill_scale - actual).abs() > 1e-3 {
-                self.zoom = (actual / fill_scale).clamp(MIN_ZOOM, MAX_ZOOM);
+                self.zoom = (actual / fill_scale).clamp(self.min_rest_zoom(widget_w, widget_h), MAX_REST_ZOOM);
             }
         }
     }
@@ -627,31 +855,32 @@ impl CanvasState {
     pub fn reset_view(&mut self) {
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
+        self.is_animating_view = false;
         // The picture just changed size or place; the remembered pointer spot no longer
         // matches, so the pen tip must not be drawn there until the pointer moves again.
         self.hover_img_pt = None;
         self.pending_text_pt = None;
     }
 
-    pub fn clamp_pan(&mut self, widget_w: f64, widget_h: f64) {
-        let saved = self.pan;
-        self.pan = (0.0, 0.0);
-        let vp = self.viewport(widget_w, widget_h);
+    /// Maximum horizontal and vertical pan offsets while keeping the photo strictly inside the
+    /// viewport (when zoomed in, pan scrolls edges into view; when zoomed out, pan glides the
+    /// photo across the empty canvas margin without losing it off-screen).
+    pub fn pan_limits(&self, widget_w: f64, widget_h: f64) -> (f64, f64) {
+        let vp = self.viewport_unpanned(widget_w, widget_h);
         let draw_w = vp.img_w * vp.scale;
         let draw_h = vp.img_h * vp.scale;
-        let px = if draw_w <= widget_w {
-            0.0
-        } else {
-            let max_px = (draw_w - widget_w) * 0.5;
-            saved.0.clamp(-max_px, max_px)
-        };
-        let py = if draw_h <= widget_h {
-            0.0
-        } else {
-            let max_py = (draw_h - widget_h) * 0.5;
-            saved.1.clamp(-max_py, max_py)
-        };
-        self.pan = (px, py);
+        (
+            ((draw_w - widget_w).abs() * 0.5).max(0.0),
+            ((draw_h - widget_h).abs() * 0.5).max(0.0),
+        )
+    }
+
+    pub fn clamp_pan(&mut self, widget_w: f64, widget_h: f64) {
+        let (max_px, max_py) = self.pan_limits(widget_w, widget_h);
+        self.pan = (
+            self.pan.0.clamp(-max_px, max_px),
+            self.pan.1.clamp(-max_py, max_py),
+        );
     }
 
     pub fn set_zoom_around(
@@ -661,12 +890,47 @@ impl CanvasState {
         widget_w: f64,
         widget_h: f64,
     ) {
+        let min_z = self.min_rest_zoom(widget_w, widget_h);
         let img_pt = self.viewport(widget_w, widget_h).widget_to_image(focal_widget);
-        self.zoom = target_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom = target_zoom.clamp(min_z, MAX_REST_ZOOM);
         self.pan = (0.0, 0.0);
-        let (wx_now, wy_now) = self.viewport(widget_w, widget_h).image_to_widget(img_pt);
+        let vp_now = self.viewport(widget_w, widget_h);
+        let draw_w = vp_now.img_w * vp_now.scale;
+        let draw_h = vp_now.img_h * vp_now.scale;
+        if (self.zoom - 1.0).abs() < 1e-6 && draw_w <= widget_w + 0.5 && draw_h <= widget_h + 0.5 {
+            self.pan = (0.0, 0.0);
+            return;
+        }
+        let (wx_now, wy_now) = vp_now.image_to_widget(img_pt);
         self.pan = (focal_widget.0 - wx_now, focal_widget.1 - wy_now);
         self.clamp_pan(widget_w, widget_h);
+    }
+
+    /// Computes resting `(target_zoom, target_pan)` for spring snapback after a pinch release.
+    pub fn compute_pinch_snapback(&self, widget_w: f64, widget_h: f64) -> (f64, (f64, f64)) {
+        let min_z = self.min_rest_zoom(widget_w, widget_h);
+        let mut target_zoom = self.zoom.clamp(min_z, MAX_REST_ZOOM);
+        if (target_zoom - 1.0).abs() <= SNAP_ONE_DETENT {
+            target_zoom = 1.0;
+        }
+        let mut probe = CanvasState::new(self.session.doc.clone());
+        probe.device_scale = self.device_scale;
+        probe.zoom = target_zoom;
+        let vp = probe.viewport_unpanned(widget_w, widget_h);
+        let draw_w = vp.img_w * vp.scale;
+        let draw_h = vp.img_h * vp.scale;
+
+        if (target_zoom - 1.0).abs() < 1e-6 && draw_w <= widget_w + 0.5 && draw_h <= widget_h + 0.5
+        {
+            return (1.0, (0.0, 0.0));
+        }
+        let ratio = (target_zoom / self.zoom.max(1e-4)).clamp(0.25, 4.0);
+        let (max_px, max_py) = probe.pan_limits(widget_w, widget_h);
+        let target_pan = (
+            (self.pan.0 * ratio).clamp(-max_px, max_px),
+            (self.pan.1 * ratio).clamp(-max_py, max_py),
+        );
+        (target_zoom, target_pan)
     }
 
     pub fn is_drawing(&self) -> bool {
@@ -1892,7 +2156,9 @@ impl EditorCanvas {
         {
             let st = Rc::clone(&state);
             let ps = Rc::clone(&pan_start);
+            let da_ref = da.clone();
             pan_drag.connect_drag_begin(move |_, _, _| {
+                da_ref.cancel_view_anim(&st);
                 *ps.borrow_mut() = st.borrow().pan;
             });
         }
@@ -1913,9 +2179,18 @@ impl EditorCanvas {
         }
         da.add_controller(pan_drag);
 
-        // Ctrl+Scroll zoom & plain scroll pan (handles discrete mouse wheel AND continuous touchpad pixels)
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        // Ctrl+Scroll zoom & two-finger touchpad / wheel pan (with kinetic deceleration)
+        let scroll = gtk::EventControllerScroll::new(
+            gtk::EventControllerScrollFlags::BOTH_AXES | gtk::EventControllerScrollFlags::KINETIC,
+        );
         scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let st = Rc::clone(&state);
+            let da_ref = da.clone();
+            scroll.connect_scroll_begin(move |_| {
+                da_ref.cancel_view_anim(&st);
+            });
+        }
         {
             let st = Rc::clone(&state);
             let da_ref = da.clone();
@@ -1923,6 +2198,7 @@ impl EditorCanvas {
             let lpw = Rc::clone(&last_pointer_widget);
             let hw = hover_widget.clone();
             scroll.connect_scroll(move |ctrl, dx, dy| {
+                da_ref.cancel_view_anim(&st);
                 let mods = ctrl.current_event_state();
                 let unit = ctrl.unit();
                 let w = da_ref.width().max(1) as f64;
@@ -1949,8 +2225,8 @@ impl EditorCanvas {
                 }
                 let pan_moved = {
                     let mut s = st.borrow_mut();
-                    let vp = s.viewport(w, h);
-                    if vp.img_w * vp.scale > w + 0.5 || vp.img_h * vp.scale > h + 0.5 {
+                    let (max_px, max_py) = s.pan_limits(w, h);
+                    if max_px > 0.5 || max_py > 0.5 {
                         if unit == gdk::ScrollUnit::Surface {
                             s.pan.0 -= dx;
                             s.pan.1 -= dy;
@@ -1976,11 +2252,42 @@ impl EditorCanvas {
                 glib::Propagation::Proceed
             });
         }
+        {
+            let st = Rc::clone(&state);
+            let da_ref = da.clone();
+            scroll.connect_decelerate(move |ctrl, vx, vy| {
+                if !vx.is_finite() || !vy.is_finite() || vx.hypot(vy) < 25.0 {
+                    return;
+                }
+                if ctrl.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
+                    return;
+                }
+                let w = da_ref.width().max(1) as f64;
+                let h = da_ref.height().max(1) as f64;
+                let can_inertia = {
+                    let s = st.borrow();
+                    if s.is_drawing() || s.is_animating_view {
+                        false
+                    } else {
+                        let (max_px, max_py) = s.pan_limits(w, h);
+                        max_px > 0.5 || max_py > 0.5
+                    }
+                };
+                if can_inertia {
+                    da_ref.start_pan_inertia(&st, -vx, -vy);
+                }
+            });
+        }
         da.add_controller(scroll);
 
-        // Two-finger touchpad / touchscreen pinch-to-zoom anchored at pinch center / pointer
-        let pinch_anchor: Rc<RefCell<Option<(f64, (f64, f64), (f64, f64))>>> =
-            Rc::new(RefCell::new(None));
+        // Two-finger touchpad / touchscreen pinch-to-zoom with rubber-banding and spring snapback
+        #[derive(Clone, Copy)]
+        struct PinchAnchor {
+            z0: f64,
+            anchor_img: (f64, f64),
+            start_focal: (f64, f64),
+        }
+        let pinch_anchor: Rc<RefCell<Option<PinchAnchor>>> = Rc::new(RefCell::new(None));
         let zoom_gesture = gtk::GestureZoom::new();
         zoom_gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
@@ -1990,10 +2297,10 @@ impl EditorCanvas {
             let lpw = Rc::clone(&last_pointer_widget);
             let hw = hover_widget.clone();
             zoom_gesture.connect_begin(move |g, _| {
-                let s = st.borrow();
-                if s.is_drawing() {
+                if st.borrow().is_drawing() {
                     return;
                 }
+                da_ref.cancel_view_anim(&st);
                 g.set_state(gtk::EventSequenceState::Claimed);
                 hw.set_visible(false);
                 let w = da_ref.width().max(1) as f64;
@@ -2002,7 +2309,14 @@ impl EditorCanvas {
                     .bounding_box_center()
                     .or_else(|| *lpw.borrow())
                     .unwrap_or((w * 0.5, h * 0.5));
-                *pa.borrow_mut() = Some((s.zoom, s.pan, focal));
+                let mut s = st.borrow_mut();
+                let anchor_img = s.viewport(w, h).widget_to_image(focal);
+                s.is_animating_view = true;
+                *pa.borrow_mut() = Some(PinchAnchor {
+                    z0: s.zoom,
+                    anchor_img,
+                    start_focal: focal,
+                });
             });
         }
         {
@@ -2018,48 +2332,87 @@ impl EditorCanvas {
                 }
                 let w = da_ref.width().max(1) as f64;
                 let h = da_ref.height().max(1) as f64;
-                let (z0, p0, focal) = {
+                let anchor = {
                     let mut anchor_guard = pa.borrow_mut();
-                    if let Some(anchor) = *anchor_guard {
-                        anchor
+                    if let Some(a) = *anchor_guard {
+                        a
                     } else {
-                        let s = st.borrow();
-                        if s.is_drawing() {
+                        if st.borrow().is_drawing() {
                             return;
                         }
+                        da_ref.cancel_view_anim(&st);
                         g.set_state(gtk::EventSequenceState::Claimed);
                         hw.set_visible(false);
                         let focal = g
                             .bounding_box_center()
                             .or_else(|| *lpw.borrow())
                             .unwrap_or((w * 0.5, h * 0.5));
-                        let anchor = (s.zoom, s.pan, focal);
-                        *anchor_guard = Some(anchor);
-                        anchor
+                        let mut s = st.borrow_mut();
+                        let anchor_img = s.viewport(w, h).widget_to_image(focal);
+                        s.is_animating_view = true;
+                        let a = PinchAnchor {
+                            z0: s.zoom,
+                            anchor_img,
+                            start_focal: focal,
+                        };
+                        *anchor_guard = Some(a);
+                        a
                     }
                 };
-                let live_focal = g.bounding_box_center().unwrap_or(focal);
+                let live_focal = g.bounding_box_center().unwrap_or(anchor.start_focal);
                 {
                     let mut s = st.borrow_mut();
-                    s.zoom = z0;
-                    s.pan = p0;
-                    s.set_zoom_around(z0 * scale, live_focal, w, h);
+                    let min_z = s.min_rest_zoom(w, h);
+                    s.zoom = rubber_band_zoom(anchor.z0 * scale, min_z, MAX_REST_ZOOM);
+                    s.pan = (0.0, 0.0);
+                    let (wx_now, wy_now) = s.viewport(w, h).image_to_widget(anchor.anchor_img);
+                    let raw_px = live_focal.0 - wx_now;
+                    let raw_py = live_focal.1 - wy_now;
+                    let (max_px, max_py) = s.pan_limits(w, h);
+                    s.pan = (
+                        rubber_band_axis(raw_px, max_px),
+                        rubber_band_axis(raw_py, max_py),
+                    );
                 }
                 da_ref.queue_draw();
                 (cb.on_state_changed)(false);
             });
         }
         {
+            let st = Rc::clone(&state);
+            let da_ref = da.clone();
+            let cb = callbacks.clone();
             let pa = Rc::clone(&pinch_anchor);
-            zoom_gesture.connect_end(move |_, _| {
-                *pa.borrow_mut() = None;
+            let finish_pinch = Rc::new(move || {
+                if pa.borrow_mut().take().is_none() {
+                    return;
+                }
+                let w = da_ref.width().max(1) as f64;
+                let h = da_ref.height().max(1) as f64;
+                let (cur_z, cur_p, target_z, target_p) = {
+                    let s = st.borrow();
+                    let (tz, tp) = s.compute_pinch_snapback(w, h);
+                    (s.zoom, s.pan, tz, tp)
+                };
+                if (target_z - cur_z).abs() > 1e-4
+                    || (target_p.0 - cur_p.0).abs() > 0.5
+                    || (target_p.1 - cur_p.1).abs() > 0.5
+                {
+                    da_ref.start_spring_snapback(
+                        &st,
+                        Rc::clone(&cb.on_state_changed),
+                        target_z,
+                        target_p,
+                    );
+                } else {
+                    st.borrow_mut().is_animating_view = false;
+                    da_ref.queue_draw();
+                    (cb.on_state_changed)(false);
+                }
             });
-        }
-        {
-            let pa = Rc::clone(&pinch_anchor);
-            zoom_gesture.connect_cancel(move |_, _| {
-                *pa.borrow_mut() = None;
-            });
+            let fp_end = Rc::clone(&finish_pinch);
+            zoom_gesture.connect_end(move |_, _| fp_end());
+            zoom_gesture.connect_cancel(move |_, _| finish_pinch());
         }
         da.add_controller(zoom_gesture);
 
@@ -2176,11 +2529,15 @@ impl EditorCanvas {
     }
 
     pub fn zoom_by(&self, factor: f64) {
+        self.da.cancel_view_anim(&self.state);
         let w = self.da.width().max(1) as f64;
         let h = self.da.height().max(1) as f64;
         {
             let mut s = self.state.borrow_mut();
-            let next_z = s.zoom * factor;
+            let mut next_z = s.zoom * factor;
+            if (next_z - 1.0).abs() <= 0.04 {
+                next_z = 1.0;
+            }
             s.set_zoom_around(next_z, (w * 0.5, h * 0.5), w, h);
         }
         self.da.queue_draw();
@@ -2235,8 +2592,44 @@ fn cursor_for_tool(tool: ToolKind) -> &'static str {
     }
 }
 
-const MIN_ZOOM: f64 = 0.2;
-const MAX_ZOOM: f64 = 16.0;
+const MIN_REST_ZOOM: f64 = 0.55;
+const MAX_REST_ZOOM: f64 = 12.0;
+const MIN_VISIBLE_LONG_SIDE: f64 = 240.0;
+const SNAP_ONE_DETENT: f64 = 0.06;
+
+/// Smooth logarithmic rubber-band resistance beyond `[min_z, max_z]`.
+fn rubber_band_zoom(raw_zoom: f64, min_z: f64, max_z: f64) -> f64 {
+    let raw = if raw_zoom.is_finite() {
+        raw_zoom.max(1e-4)
+    } else {
+        1.0
+    };
+    if raw < min_z {
+        const BAND_LO: f64 = 0.30;
+        let over = (min_z / raw).ln();
+        let damped = BAND_LO * (1.0 - (-over / BAND_LO).exp());
+        min_z * (-damped).exp()
+    } else if raw > max_z {
+        const BAND_HI: f64 = 0.28;
+        let over = (raw / max_z).ln();
+        let damped = BAND_HI * (1.0 - (-over / BAND_HI).exp());
+        max_z * damped.exp()
+    } else {
+        raw
+    }
+}
+
+/// Soft rubber-band pan displacement beyond `[-limit, limit]`.
+fn rubber_band_axis(val: f64, limit: f64) -> f64 {
+    let limit = limit.max(0.0);
+    let abs = val.abs();
+    if abs <= limit {
+        val
+    } else {
+        const PAN_SLACK: f64 = 72.0;
+        val.signum() * (limit + PAN_SLACK * (1.0 - (-(abs - limit) / PAN_SLACK).exp()))
+    }
+}
 
 fn viewport_for(s: &CanvasState, da: &CanvasView) -> ViewportTransform {
     s.viewport(da.width() as f64, da.height() as f64)
@@ -2598,7 +2991,7 @@ fn snapshot_canvas(
             .as_ref()
             .filter(|c| c.key == key)
             .map(|c| c.texture.clone());
-        if hit.is_none() && dev_w <= 4096 && dev_h <= 4096 {
+        if hit.is_none() && dev_w <= 4096 && dev_h <= 4096 && !s.is_animating_view {
             pending_lanczos = Some((key, Rc::clone(&baked)));
         }
         hit
@@ -3625,5 +4018,84 @@ mod perf_tests {
         // Zooming back out to <= 1.0 centers and clamps pan to zero.
         state.set_zoom_around(1.0, focal, w, h);
         assert_eq!(state.pan, (0.0, 0.0));
+    }
+
+    #[test]
+    fn rubber_band_zoom_is_smooth_bounded_and_exact_inside_limits() {
+        let (min_z, max_z) = (0.55, 12.0);
+        assert_eq!(rubber_band_zoom(1.0, min_z, max_z), 1.0);
+        assert_eq!(rubber_band_zoom(0.55, min_z, max_z), 0.55);
+        assert_eq!(rubber_band_zoom(12.0, min_z, max_z), 12.0);
+
+        // Below min: resists smoothly, stays monotonically decreasing, never collapses to <= 0.1.
+        let r1 = rubber_band_zoom(0.45, min_z, max_z);
+        let r2 = rubber_band_zoom(0.10, min_z, max_z);
+        let r3 = rubber_band_zoom(0.01, min_z, max_z);
+        assert!(r1 < min_z && r2 < r1 && r3 < r2);
+        assert!(r3 > 0.35, "extreme zoom-out collapsed too small: {r3}");
+
+        // Above max: resists smoothly, never exceeds geometry.rs MAX 16.0.
+        let hi = rubber_band_zoom(80.0, min_z, max_z);
+        assert!(hi > max_z && hi < 16.0, "upper rubber-band overflowed: {hi}");
+    }
+
+    #[test]
+    fn min_rest_zoom_prevents_tiny_postage_stamp_and_scales_for_small_snips() {
+        let big = CanvasState::new(SnipDocument::new(RgbaBuffer::new_empty(1920, 1080)));
+        assert!((big.min_rest_zoom(1000.0, 600.0) - MIN_REST_ZOOM).abs() < 1e-6);
+
+        // Tiny 260x180 snip at 1.0 scale: cannot shrink below ~240 px (~0.92).
+        let small = CanvasState::new(SnipDocument::new(RgbaBuffer::new_empty(260, 180)));
+        let small_min = small.min_rest_zoom(1000.0, 600.0);
+        assert!(small_min > 0.90 && small_min <= 1.0, "got {small_min}");
+
+        // Very tiny 120x80 snip: already < 240 px so resting min zoom stops at 1.0.
+        let tiny = CanvasState::new(SnipDocument::new(RgbaBuffer::new_empty(120, 80)));
+        assert!((tiny.min_rest_zoom(1000.0, 600.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pan_limits_allow_two_finger_panning_both_zoomed_in_and_zoomed_out() {
+        let mut state = CanvasState::new(SnipDocument::new(RgbaBuffer::new_empty(1600, 900)));
+        let (w, h) = (1000.0, 600.0);
+
+        // Zoomed out (< 1.0): draw area is smaller than window -> user can glide the photo
+        // cleanly inside the window margin, clamped so it never leaves the viewport.
+        state.zoom = 0.6;
+        let (mx, my) = state.pan_limits(w, h);
+        assert!(mx > 150.0 && my > 100.0, "pan limits too tight when zoomed out: ({mx}, {my})");
+        state.pan = (9999.0, -9999.0);
+        state.clamp_pan(w, h);
+        assert_eq!(state.pan, (mx, -my));
+
+        // Zoomed in (> 1.0): standard pan inside enlarged image.
+        state.zoom = 2.0;
+        let (zx, zy) = state.pan_limits(w, h);
+        assert!(zx > 400.0 && zy > 200.0);
+    }
+
+    #[test]
+    fn pinch_snapback_target_snaps_overshoot_and_100_percent_detent() {
+        let mut state = CanvasState::new(SnipDocument::new(RgbaBuffer::new_empty(1600, 900)));
+        let (w, h) = (1000.0, 600.0);
+
+        // Undershooting min_rest_zoom snaps back cleanly to min_rest_zoom (never 0.2).
+        state.zoom = 0.42;
+        state.pan = (80.0, 40.0);
+        let (tz, tp) = state.compute_pinch_snapback(w, h);
+        assert!((tz - MIN_REST_ZOOM).abs() < 1e-6, "got {tz}");
+        assert!(tp.0.abs() <= state.pan_limits(w, h).0 + 1e-6);
+
+        // Overshooting MAX_REST_ZOOM snaps back to MAX_REST_ZOOM.
+        state.zoom = 14.5;
+        let (tz_hi, _) = state.compute_pinch_snapback(w, h);
+        assert!((tz_hi - MAX_REST_ZOOM).abs() < 1e-6);
+
+        // Releasing within the 100 % detent snaps crisply to exact 1.0 & centered.
+        state.zoom = 1.03;
+        state.pan = (18.0, -12.0);
+        let (tz_det, tp_det) = state.compute_pinch_snapback(w, h);
+        assert_eq!(tz_det, 1.0);
+        assert_eq!(tp_det, (0.0, 0.0));
     }
 }
