@@ -29,7 +29,13 @@ Windows 11 Snipping Tool for GNOME on Wayland — same workflow, only better. Ru
 ![Floating recording bar with timer, audio status, Stop and Discard](docs/screenshots/recording-bar.png)
 *Floating recording bar kept outside the recorded area (Win + Shift + R starts and stops).*
 
-Install: `./install.sh` (then log out and in once). Remove: `./uninstall.sh`.
+Install: `./install.sh`. Remove: `./uninstall.sh`. The same installer works on both desktops
+and picks the right variant itself:
+
+- **GNOME** (Wayland): the capture screen is a GNOME Shell layer. Log out and in once after installing.
+- **Hyprland / Omarchy**: the capture screen is Omarchy's own area picker (drag an area, click a
+  window, or click the bar for the whole screen), recording uses `gpu-screen-recorder`, and the
+  editor floats and steps aside when another window is clicked. See `hyprland/`.
 
 How it is built, the rules for changing it, how it is tested without touching the real screen,
 and what is still missing compared with Windows: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).

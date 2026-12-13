@@ -1,6 +1,12 @@
 #!/bin/sh
+# One installer for every desktop: it picks the variant that fits the session
+# it is run in. GNOME (below) or Hyprland / Omarchy (hyprland/install.sh).
 set -e
 cd "$(dirname "$0")"
+
+if [ -n "$HYPRLAND_INSTANCE_SIGNATURE" ]; then
+    exec sh hyprland/install.sh "$@"
+fi
 
 UUID="snipv@thomasdavik"
 EXT="$HOME/.local/share/gnome-shell/extensions/$UUID"

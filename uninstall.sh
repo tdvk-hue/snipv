@@ -6,6 +6,14 @@ EXT="$HOME/.local/share/gnome-shell/extensions/$UUID"
 BIN="$HOME/.local/bin/snipv"
 
 pkill -x snipv 2>/dev/null || true
+
+# Hyprland / Omarchy variant: its capture script, rules and the line that loads them.
+rm -f "$HOME/.local/bin/snipv-hypr-capture" "$HOME/.config/hypr/snipv.lua"
+if [ -f "$HOME/.config/hypr/hyprland.lua" ]; then
+    sed -i '/^require("hypr.snipv")$/d' "$HOME/.config/hypr/hyprland.lua"
+    hyprctl reload >/dev/null 2>&1 || true
+fi
+
 gnome-extensions disable "$UUID" 2>/dev/null || true
 rm -rf "$EXT" \
     "$BIN" \

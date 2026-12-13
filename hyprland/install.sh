@@ -14,6 +14,14 @@ cd "$(dirname "$0")/.."
 PATH="$HOME/.cargo/bin:$PATH"
 BIN="$HOME/.local/bin"
 
+for arg in "$@"; do
+    case "$arg" in
+        --skip-tests) ;;   # accepted for the shared ./install.sh; this variant runs none
+        -h|--help) echo "Usage: ./install.sh"; exit 0 ;;
+        *) echo "Unknown option: $arg" >&2; exit 1 ;;
+    esac
+done
+
 for p in cargo grim slurp jq hyprctl omarchy-capture-region gpu-screen-recorder ffmpeg pw-record; do
     command -v "$p" >/dev/null || { echo "Missing: $p" >&2; exit 1; }
 done
