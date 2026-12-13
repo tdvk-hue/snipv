@@ -1556,6 +1556,14 @@ impl EditorWindow {
         self.request_window_size(w, h);
     }
 
+    /// Puts the window out of the way without closing anything: the picture, its drawings
+    /// and undo history stay as they are and come back with `present()`.
+    pub fn tuck_away(&self) {
+        self.video_review.pause();
+        self.stop_glass();
+        self.win.set_visible(false);
+    }
+
     pub fn stop_glass(&self) {
         if let Some(g) = &self.glass {
             g.stop();

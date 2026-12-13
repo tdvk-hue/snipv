@@ -20,6 +20,24 @@ o.window({ class = "^local\\.snipv\\.ui$", title = "^Snippit Recording$" }, {
   move = { "(monitor_w-window_w)/2", "monitor_h-window_h-24" },
 })
 
+-- Click any other window and Snippit steps aside. It is only hidden: the
+-- picture and everything drawn on it come back when Snippit is opened again
+-- (app launcher) or a new snip is taken. Its own windows and the file
+-- dialogs it opens do not count as "another window".
+hl.bind("mouse:272", function()
+  local active = hl.get_active_window()
+  local class = active and active.class or ""
+  if class == "" or class == "local.snipv.ui" or string.find(class, "portal", 1, true) then
+    return
+  end
+  for _, window in ipairs(hl.get_windows()) do
+    if window.class == "local.snipv.ui" and window.title ~= "Snippit Recording" then
+      hl.exec_cmd("snipv --tuck-away")
+      return
+    end
+  end
+end, { non_consuming = true })
+
 -- Snippit draws its own title bar; without this, a second one sits on top
 -- whenever Hyprland's title-bar plugin is on. Applied once the session is up
 -- and on every reload, since the plugin has to be loaded for the rule to exist.

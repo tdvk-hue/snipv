@@ -153,6 +153,10 @@ fn main() -> glib::ExitCode {
                     ui.capture_cancelled();
                     return glib::ExitCode::SUCCESS;
                 }
+                if cmd_args.iter().any(|a| a == "--tuck-away") {
+                    ui.tuck_away();
+                    return glib::ExitCode::SUCCESS;
+                }
                 if cmd_args.iter().any(|a| a == "--home") {
                     ui.show_home_or_present();
                 } else if cmd_args.iter().any(|a| a == "--capture-video") {
@@ -221,6 +225,9 @@ struct SnipVApp {
     editor_hidden_for_capture: std::cell::Cell<bool>,
     /// Generation counter so a shortcut press cancels any pending delayed `New` capture.
     capture_delay_gen: std::cell::Cell<u64>,
+    /// The editor was put out of the way because the user clicked another window
+    /// (`--tuck-away`); opening Snippit again brings the same picture back.
+    editor_tucked_away: std::cell::Cell<bool>,
     /// Set while the screen is being recorded.
     recording: RefCell<Option<RecordingHandle>>,
 }
@@ -243,6 +250,7 @@ impl SnipVApp {
             editor: RefCell::new(None),
             editor_hidden_for_capture: std::cell::Cell::new(false),
             capture_delay_gen: std::cell::Cell::new(0),
+            editor_tucked_away: std::cell::Cell::new(false),
             recording: RefCell::new(None),
         });
         me.register_actions();
@@ -332,7 +340,25 @@ impl SnipVApp {
         ed
     }
 
+    /// The user clicked another window: the editor steps aside (hidden, nothing lost).
+    /// Not while a capture is being picked, and never the Home window's first start.
+    fn tuck_away(&self) {
+        if self.editor_hidden_for_capture.get() {
+            return;
+        }
+        if let Some(ed) = self.editor.borrow().as_ref().filter(|ed| ed.win.is_visible()) {
+            ed.tuck_away();
+            self.editor_tucked_away.set(true);
+        }
+    }
+
     fn show_home_or_present(self: &Rc<Self>) {
+        if self.editor_tucked_away.replace(false) {
+            if let Some(ed) = self.editor.borrow().as_ref().filter(|ed| !ed.win.is_visible()) {
+                ed.present();
+                return;
+            }
+        }
         if let Some(ed) = self.editor.borrow().as_ref() {
             if ed.win.is_visible() && !ed.is_home() {
                 ed.present();
