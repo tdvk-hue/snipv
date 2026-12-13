@@ -10,6 +10,125 @@ const PATH: &str = "/local/SnipV/Shell";
 const SCREENCAST_BUS: &str = "org.gnome.Shell.Screencast";
 const SCREENCAST_PATH: &str = "/org/gnome/Shell/Screencast";
 
+/// Hyprland (Omarchy) has no GNOME Shell bridge. There the capture screen is Omarchy's own
+/// area picker (run by the `snipv-hypr-capture` script, which hands the result back with
+/// `--shell-snip` / `--shell-record` / `--shell-cancel` exactly as the GNOME bridge does),
+/// pictures are grabbed with `grim` and the screen is recorded with `gpu-screen-recorder`.
+pub fn on_hyprland() -> bool {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+}
+
+/// The running `gpu-screen-recorder` on Hyprland (one recording at a time).
+static HYPR_RECORDER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+/// The capture script sits next to the program; `PATH` is the fallback.
+fn hypr_capture_script() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("snipv-hypr-capture")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from("snipv-hypr-capture"))
+}
+
+/// Name of the monitor the user is on, from Hyprland.
+fn hypr_focused_monitor() -> Option<String> {
+    let out = Command::new("hyprctl").args(["monitors", "-j"]).output().ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let list = json.as_array()?;
+    list.iter()
+        .find(|m| m["focused"].as_bool() == Some(true))
+        .or_else(|| list.first())
+        .and_then(|m| m["name"].as_str())
+        .map(str::to_string)
+}
+
+fn hypr_begin_capture(kind: &str) -> bool {
+    match Command::new(hypr_capture_script()).arg(kind).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(e) => {
+            eprintln!("snipv: could not start the capture picker: {e}");
+            false
+        }
+    }
+}
+
+fn hypr_capture_stage() -> Option<String> {
+    let dir = runtime_dir().join("stage");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("full-{}.png", glib::monotonic_time()));
+    let mut cmd = Command::new("grim");
+    if let Some(mon) = hypr_focused_monitor() {
+        cmd.args(["-o", &mon]);
+    }
+    let ok = cmd.arg(&path).status().map(|s| s.success()).unwrap_or(false);
+    (ok && path.exists()).then(|| path.to_string_lossy().into_owned())
+}
+
+fn hypr_start_screencast(area: Option<RecordArea>, file_template: &str) -> Result<String, String> {
+    let mut slot = HYPR_RECORDER.lock().map_err(|_| "Recorder state is broken".to_string())?;
+    if slot.is_some() {
+        return Err("A recording is already running".to_string());
+    }
+    let file = format!("{file_template}.mp4");
+    // Dies with the app, like the sound recorders (see recorder.rs).
+    let mut cmd = if std::path::Path::new("/usr/bin/setpriv").exists() {
+        let mut c = Command::new("/usr/bin/setpriv");
+        c.args(["--pdeathsig", "INT", "gpu-screen-recorder"]);
+        c
+    } else {
+        Command::new("gpu-screen-recorder")
+    };
+    match area {
+        // Logical pixels, the same space the picker reports; the recorder scales it itself.
+        Some(r) => {
+            cmd.args(["-w", "region", "-region", &format!("{}x{}+{}+{}", r.w, r.h, r.x, r.y)]);
+        }
+        None => {
+            let mon = hypr_focused_monitor().ok_or_else(|| "No monitor found".to_string())?;
+            cmd.args(["-w", &mon]);
+        }
+    }
+    cmd.args([
+        "-k", "auto", "-f", "60", "-fm", "cfr", "-cursor", "yes",
+        "-fallback-cpu-encoding", "yes", "-o", &file,
+    ]);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start gpu-screen-recorder: {e}"))?;
+    // A recorder that cannot capture quits at once; catch that here, not when saving.
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    if let Ok(Some(status)) = child.try_wait() {
+        return Err(format!("gpu-screen-recorder stopped right away ({status})"));
+    }
+    *slot = Some(child);
+    Ok(file)
+}
+
+fn hypr_stop_screencast() -> bool {
+    let Some(mut child) = HYPR_RECORDER.lock().ok().and_then(|mut s| s.take()) else {
+        return false;
+    };
+    // Ctrl+C makes it finish the file properly.
+    let _ = Command::new("kill").args(["-INT", &child.id().to_string()]).status();
+    for _ in 0..100 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    true
+}
+
 #[derive(Clone)]
 pub struct ShellBridge {
     bus: Option<gio::DBusConnection>,
@@ -148,6 +267,9 @@ impl ShellBridge {
     /// Asks the Shell to show its capture layer (`kind`: "photo" or "video"). Returns false
     /// if the Shell helper is not there to ask.
     pub fn begin_capture(&self, kind: &str) -> bool {
+        if on_hyprland() {
+            return hypr_begin_capture(kind);
+        }
         let Some(bus) = &self.bus else { return false };
         bus.call_sync(
             Some(BUS),
@@ -166,6 +288,9 @@ impl ShellBridge {
     /// Asks the Shell to grab the full stage immediately (used when "Full screen" mode is
     /// chosen in the editor's area selector before clicking + New).
     pub fn capture_stage(&self) -> Option<String> {
+        if on_hyprland() {
+            return hypr_capture_stage();
+        }
         let bus = self
             .bus
             .clone()
@@ -211,6 +336,9 @@ impl ShellBridge {
         area: Option<RecordArea>,
         file_template: &str,
     ) -> Result<String, String> {
+        if on_hyprland() {
+            return hypr_start_screencast(area, file_template);
+        }
         let bus = self
             .bus
             .clone()
@@ -267,6 +395,9 @@ impl ShellBridge {
     }
 
     pub fn stop_screencast(&self) -> bool {
+        if on_hyprland() {
+            return hypr_stop_screencast();
+        }
         let Some(bus) = self
             .bus
             .clone()

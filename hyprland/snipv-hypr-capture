@@ -1,0 +1,60 @@
+#!/bin/bash
+# The capture screen on Hyprland / Omarchy, started by Snippit itself
+# (`snipv --capture`, `snipv --capture-video`, or the New button).
+#
+#   snipv-hypr-capture photo|photo-freeze|video
+#
+# Uses Omarchy's own area picker: drag for an area, click a window, or click
+# open space (bar, gaps) for the whole screen. Esc cancels. The result goes
+# back to Snippit the same way the GNOME bridge hands it over.
+kind=${1:-photo}
+SNIPV=${SNIPV_BIN:-$(dirname "$(readlink -f "$0")")/snipv}
+[ -x "$SNIPV" ] || SNIPV=snipv
+# Hands the result to Snippit. The lock (fd 9) is closed first: if Snippit was
+# not running yet, this very process becomes the app and would hold it forever.
+hand() { exec "$SNIPV" "$@" 9>&-; }
+stage="${XDG_RUNTIME_DIR:-/tmp}/snipv/stage"
+mkdir -p "$stage" && chmod 700 "${XDG_RUNTIME_DIR:-/tmp}/snipv" 2>/dev/null
+
+# One picker at a time: a second press of the hotkey closes the first.
+lock="${XDG_RUNTIME_DIR:-/tmp}/snipv/capture.lock"
+exec 9>"$lock"
+if ! flock -n 9; then
+    pkill -x slurp 2>/dev/null
+    exit 0
+fi
+
+if [ "$kind" = video ]; then
+    target=$(omarchy-capture-region smart --match-monitor 9>&-) || hand --shell-cancel
+    read -r sw sh < <(hyprctl monitors -j | jq -r '.[] | select(.focused) |
+        if ((.transform // 0) % 2) == 1 then "\(.height / .scale | floor) \(.width / .scale | floor)"
+        else "\(.width / .scale | floor) \(.height / .scale | floor)" end' | head -1)
+    sys=${SNIPV_RECORD_SYSTEM_AUDIO:-1}
+    mic=${SNIPV_RECORD_MIC:-0}
+    if [[ $target == monitor:* ]]; then
+        hand --shell-record 0 0 0 0 "$sys" "$mic" "${sw:-0}" "${sh:-0}"
+    fi
+    [[ $target =~ ^(-?[0-9]+),(-?[0-9]+)[[:space:]]([0-9]+)x([0-9]+)$ ]] || hand --shell-cancel
+    hand --shell-record "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" \
+        "$sys" "$mic" "${sw:-0}" "${sh:-0}"
+fi
+
+# Photo: the picker freezes the screen; keep it frozen until the picture is
+# taken, so the snip is exactly what was on screen when the hotkey was pressed.
+out=$(omarchy-capture-region smart --keep-freeze 9>&-)
+ok=$?
+freeze=$(sed -n 1p <<<"$out")
+geom=$(sed -n 2p <<<"$out")
+unfreeze() { [[ $freeze =~ ^[0-9]+$ ]] && kill "$freeze" 2>/dev/null; }
+if [ $ok -ne 0 ] || [ -z "$geom" ]; then
+    unfreeze
+    hand --shell-cancel
+fi
+png="$stage/snip-$$-$(date +%s%N).png"
+if grim -g "$geom" "$png"; then
+    unfreeze
+    hand --shell-snip "$png"
+fi
+unfreeze
+rm -f "$png"
+hand --shell-cancel
